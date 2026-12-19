@@ -668,13 +668,15 @@ export class VaultDb {
               for (const sr of shareRows) {
                 nameCounts.set(sr.node_name, (nameCounts.get(sr.node_name) ?? 0) + 1);
               }
-              const matched = shareRows.find((sr) => {
-                const disp =
-                  (nameCounts.get(sr.node_name) ?? 0) > 1
-                    ? `${sr.node_name} (${sr.owner_username})`
-                    : sr.node_name;
-                return disp === segs[1] || sr.node_name === segs[1];
-              });
+              // Match strictly on exact legacy display name first (before any literal fallback)
+              const matched =
+                shareRows.find((sr) => {
+                  const disp =
+                    (nameCounts.get(sr.node_name) ?? 0) > 1
+                      ? `${sr.node_name} (${sr.owner_username})`
+                      : sr.node_name;
+                  return disp === segs[1];
+                }) ?? shareRows.find((sr) => sr.node_name === segs[1]);
               if (matched) {
                 let currId = matched.node_id;
                 let resolved = true;

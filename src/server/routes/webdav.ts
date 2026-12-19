@@ -135,15 +135,64 @@ function extractIfTokens(ifHeader: string | undefined): string[] {
 
 // --- XML parsing helpers for PROPFIND & PROPPATCH ---
 
-function extractNamespaces(xml: string): Map<string, string> {
+/**
+ * Proper XML attribute tokenizer that parses distinct `name="value"` / `name='value'` attributes
+ * so text like `xmlns:A='urn:wrong'` inside another attribute's quoted value is NEVER treated as a namespace declaration.
+ */
+function extractNamespaces(attrString: string): Map<string, string> {
   const ns = new Map<string, string>();
-  const attrRegex = /xmlns(?::([A-Za-z_][A-Za-z0-9._-]*))?\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-  let m: RegExpExecArray | null;
-  while ((m = attrRegex.exec(xml)) !== null) {
-    const prefix = m[1] ?? "";
-    const uri = m[2] ?? m[3] ?? "";
-    ns.set(prefix, uri);
+  let pos = 0;
+  const len = attrString.length;
+
+  while (pos < len) {
+    // Skip whitespace
+    while (pos < len && /\s/.test(attrString[pos]!)) pos++;
+    if (pos >= len) break;
+
+    // Parse attribute name
+    const nameStart = pos;
+    while (pos < len && /[A-Za-z0-9._:-]/.test(attrString[pos]!)) pos++;
+    const attrName = attrString.slice(nameStart, pos);
+    if (!attrName) {
+      pos++;
+      continue;
+    }
+
+    // Skip whitespace before '='
+    while (pos < len && /\s/.test(attrString[pos]!)) pos++;
+    if (pos >= len || attrString[pos] !== "=") continue;
+    pos++; // consume '='
+
+    // Skip whitespace after '='
+    while (pos < len && /\s/.test(attrString[pos]!)) pos++;
+    if (pos >= len) break;
+
+    const quote = attrString[pos];
+    if (quote !== '"' && quote !== "'") {
+      // Unquoted value fallback
+      const valStart = pos;
+      while (pos < len && !/\s/.test(attrString[pos]!)) pos++;
+      const val = attrString.slice(valStart, pos);
+      if (attrName === "xmlns") ns.set("", val);
+      else if (attrName.startsWith("xmlns:")) ns.set(attrName.slice(6), val);
+      continue;
+    }
+
+    pos++; // consume opening quote
+    const valStart = pos;
+    const closeIdx = attrString.indexOf(quote, pos);
+    if (closeIdx === -1) break;
+    const val = attrString.slice(valStart, closeIdx);
+    pos = closeIdx + 1; // consume closing quote
+
+    if (attrName === "xmlns") {
+      ns.set("", val);
+    } else if (attrName.startsWith("xmlns:")) {
+      const prefix = attrName.slice(6);
+      if (prefix) ns.set(prefix, val);
+    }
   }
+
   return ns;
 }
 
@@ -1426,7 +1475,7 @@ export function createWebDavRoutes(
         }
 
         const commitLockCheck = (conflict: NodeRecord | null): void => {
-          // Re-resolve live destination (and source for MOVE) canonical keys INSIDE commit transaction
+          // Re-resolve live source & destination canonical keys INSIDE commit transaction
           if (method === "MOVE") {
             const freshSrc = resolveDavTarget(db, user, tokenCanWrite, segments);
             if (checkLockConflict(freshSrc.canonicalKey, freshSrc.ancestorKeys)) {
@@ -1441,6 +1490,15 @@ export function createWebDavRoutes(
             throw new FsError(423, "Locked");
           }
           if (freshDest.kind === "node" && checkSubtreeLockConflict(freshDest.node)) {
+            throw new FsError(423, "Locked");
+          }
+          // Also check the ACTUAL committed (targetParentId, targetName) in case an ancestor was renamed mid-staging!
+          const actualParentNode = targetParentId ? db.getNode(targetParentId) : null;
+          const actualOwnerId = actualParentNode ? actualParentNode.ownerId : user.id;
+          const actualParentKey = actualParentNode ? `node:${actualParentNode.id}` : `root:${actualOwnerId}`;
+          const actualPendingKey = `pending:${actualParentKey}/${targetName}`;
+          const actualAncestorKeys = buildParentChainKeys(db, actualOwnerId, actualParentNode);
+          if (checkLockConflict(actualPendingKey, actualAncestorKeys)) {
             throw new FsError(423, "Locked");
           }
           if (conflict) {

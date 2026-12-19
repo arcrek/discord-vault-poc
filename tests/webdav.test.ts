@@ -1041,12 +1041,12 @@ describe("WebDAV /dav/_Shared/ Virtual Namespace", () => {
       ).status
     ).toBe(423);
 
-    // 7. Nested namespace rebinding + XML comment & quoted '>' in opening tag attributes
+    // 7. Nested namespace rebinding + XML comment & quoted '>' / fake xmlns inside another attribute value
     const rebindPatch = await h.dav("PROPPATCH", "/dav/orig.txt", {
       auth: aliceAuth,
       body: `<?xml version="1.0" encoding="utf-8"?>
         <!-- <D:propertyupdate xmlns:D="DAV:" xmlns:A="urn:wrong-comment" xmlns:Z="urn:wrong-comment"> -->
-        <D:propertyupdate xmlns:D="DAV:" data-hint="a > b" xmlns:A="http://a.example/" xmlns:Z="urn:one">
+        <D:propertyupdate xmlns:D="DAV:" xmlns:A="http://a.example/" data-hint="a > b xmlns:A='urn:wrong'" xmlns:Z="urn:one">
           <D:set><D:prop><A:rebind><Z:first/><Z:second xmlns:Z="urn:two"/></A:rebind></D:prop></D:set>
         </D:propertyupdate>`,
     });
