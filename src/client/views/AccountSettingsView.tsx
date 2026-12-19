@@ -2,6 +2,8 @@ import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
 import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
 import LockResetRoundedIcon from "@mui/icons-material/LockResetRounded";
 import StorageRoundedIcon from "@mui/icons-material/StorageRounded";
+import VisibilityOffRoundedIcon from "@mui/icons-material/VisibilityOffRounded";
+import VisibilityRoundedIcon from "@mui/icons-material/VisibilityRounded";
 import WebhookRoundedIcon from "@mui/icons-material/WebhookRounded";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
@@ -9,6 +11,9 @@ import Button from "@mui/material/Button";
 import Card from "@mui/material/Card";
 import CardContent from "@mui/material/CardContent";
 import Chip from "@mui/material/Chip";
+import CircularProgress from "@mui/material/CircularProgress";
+import IconButton from "@mui/material/IconButton";
+import InputAdornment from "@mui/material/InputAdornment";
 import LinearProgress from "@mui/material/LinearProgress";
 import Stack from "@mui/material/Stack";
 import TextField from "@mui/material/TextField";
@@ -40,6 +45,8 @@ export function AccountSettingsView({
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmNewPassword, setConfirmNewPassword] = useState("");
+  const [showCurrentPassword, setShowCurrentPassword] = useState(false);
+  const [showNewPassword, setShowNewPassword] = useState(false);
   const [savingPassword, setSavingPassword] = useState(false);
   const [pwError, setPwError] = useState<string | null>(null);
 
@@ -136,14 +143,16 @@ export function AccountSettingsView({
     <Box sx={{ flex: 1, overflow: "auto", p: { xs: 2, md: 3 } }}>
       <Stack spacing={3} sx={{ maxWidth: 760 }}>
         <Box>
-          <Typography variant="h6">Cài đặt tài khoản</Typography>
+          <Typography component="h1" variant="h6">
+            Cài đặt tài khoản
+          </Typography>
           <Typography variant="body2" color="text.secondary">
             Quản lý dung lượng cá nhân, bảo mật mật khẩu và Discord Webhook riêng của bạn.
           </Typography>
         </Box>
 
         {/* Personal Quota Card */}
-        <Card sx={{ bgcolor: "surfaceContainer" }}>
+        <Card sx={{ bgcolor: "surfaceContainer", fontVariantNumeric: "tabular-nums" }}>
           <CardContent sx={{ p: 2.5 }}>
             <Stack direction="row" sx={{ alignItems: "center", justifyContent: "space-between", mb: 1.5 }}>
               <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
@@ -193,27 +202,72 @@ export function AccountSettingsView({
                   size="small"
                   fullWidth
                   required
-                  type="password"
+                  type={showCurrentPassword ? "text" : "password"}
+                  autoComplete="current-password"
                   label="Mật khẩu hiện tại"
                   value={currentPassword}
                   onChange={(e) => setCurrentPassword(e.target.value)}
-                  slotProps={{ htmlInput: { "data-testid": "settings-current-password" } }}
+                  slotProps={{
+                    htmlInput: { "data-testid": "settings-current-password" },
+                    input: {
+                      endAdornment: (
+                        <InputAdornment position="end">
+                          <IconButton
+                            edge="end"
+                            size="small"
+                            onClick={() => setShowCurrentPassword((v) => !v)}
+                            aria-label={
+                              showCurrentPassword ? "Ẩn mật khẩu hiện tại" : "Hiện mật khẩu hiện tại"
+                            }
+                          >
+                            {showCurrentPassword ? (
+                              <VisibilityOffRoundedIcon fontSize="small" />
+                            ) : (
+                              <VisibilityRoundedIcon fontSize="small" />
+                            )}
+                          </IconButton>
+                        </InputAdornment>
+                      ),
+                    },
+                  }}
                 />
                 <TextField
                   size="small"
                   fullWidth
                   required
-                  type="password"
+                  type={showNewPassword ? "text" : "password"}
+                  autoComplete="new-password"
                   label="Mật khẩu mới (tối thiểu 8 ký tự)"
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
-                  slotProps={{ htmlInput: { "data-testid": "settings-new-password" } }}
+                  slotProps={{
+                    htmlInput: { "data-testid": "settings-new-password" },
+                    input: {
+                      endAdornment: (
+                        <InputAdornment position="end">
+                          <IconButton
+                            edge="end"
+                            size="small"
+                            onClick={() => setShowNewPassword((v) => !v)}
+                            aria-label={showNewPassword ? "Ẩn mật khẩu mới" : "Hiện mật khẩu mới"}
+                          >
+                            {showNewPassword ? (
+                              <VisibilityOffRoundedIcon fontSize="small" />
+                            ) : (
+                              <VisibilityRoundedIcon fontSize="small" />
+                            )}
+                          </IconButton>
+                        </InputAdornment>
+                      ),
+                    },
+                  }}
                 />
                 <TextField
                   size="small"
                   fullWidth
                   required
-                  type="password"
+                  type={showNewPassword ? "text" : "password"}
+                  autoComplete="new-password"
                   label="Xác nhận mật khẩu mới"
                   value={confirmNewPassword}
                   onChange={(e) => setConfirmNewPassword(e.target.value)}
@@ -224,9 +278,10 @@ export function AccountSettingsView({
                     type="submit"
                     variant="contained"
                     disabled={savingPassword || !currentPassword || !newPassword}
+                    startIcon={savingPassword ? <CircularProgress size={16} color="inherit" /> : undefined}
                     data-testid="settings-change-password-btn"
                   >
-                    {savingPassword ? "Đang cập nhật..." : "Cập nhật mật khẩu"}
+                    {savingPassword ? "Đang cập nhật…" : "Cập nhật mật khẩu"}
                   </Button>
                 </Box>
               </Stack>
@@ -276,20 +331,28 @@ export function AccountSettingsView({
                   <TextField
                     size="small"
                     fullWidth
+                    type="url"
                     label="Discord Webhook URL"
-                    placeholder="https://discord.com/api/webhooks/..."
+                    placeholder="https://discord.com/api/webhooks/…"
                     value={webhookUrl}
                     onChange={(e) => setWebhookUrl(e.target.value)}
-                    slotProps={{ htmlInput: { "data-testid": "byo-webhook-input" } }}
+                    slotProps={{
+                      htmlInput: {
+                        "data-testid": "byo-webhook-input",
+                        spellCheck: false,
+                        autoCapitalize: "none",
+                      },
+                    }}
                   />
                   <Stack direction="row" spacing={1.25} useFlexGap sx={{ flexWrap: "wrap" }}>
                     <Button
                       type="submit"
                       variant="contained"
                       disabled={savingWebhook || !webhookUrl.trim()}
+                      startIcon={savingWebhook ? <CircularProgress size={16} color="inherit" /> : undefined}
                       data-testid="byo-webhook-save-btn"
                     >
-                      Lưu Webhook
+                      {savingWebhook ? "Đang lưu…" : "Lưu Webhook"}
                     </Button>
                     {user.byoWebhookConfigured && (
                       <>
@@ -297,9 +360,10 @@ export function AccountSettingsView({
                           variant="outlined"
                           onClick={() => void handleTestByoWebhook()}
                           disabled={testingWebhook}
+                          startIcon={testingWebhook ? <CircularProgress size={16} color="inherit" /> : undefined}
                           data-testid="byo-webhook-test-btn"
                         >
-                          {testingWebhook ? "Đang kiểm tra..." : "Kiểm tra kết nối"}
+                          {testingWebhook ? "Đang kiểm tra…" : "Kiểm tra kết nối"}
                         </Button>
                         <Button
                           variant="outlined"

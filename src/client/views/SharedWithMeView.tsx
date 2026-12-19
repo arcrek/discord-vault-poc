@@ -6,10 +6,12 @@ import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import VisibilityRoundedIcon from "@mui/icons-material/VisibilityRounded";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
+import Button from "@mui/material/Button";
+import ButtonBase from "@mui/material/ButtonBase";
 import Chip from "@mui/material/Chip";
-import CircularProgress from "@mui/material/CircularProgress";
 import Divider from "@mui/material/Divider";
 import IconButton from "@mui/material/IconButton";
+import Skeleton from "@mui/material/Skeleton";
 import Stack from "@mui/material/Stack";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
@@ -94,11 +96,21 @@ export function SharedWithMeView({ onOpenSharedFolder, onNotify }: SharedWithMeV
         renderCell: (params) => {
           const s = params.row;
           return (
-            <Stack
-              direction="row"
-              spacing={1.25}
-              sx={{ alignItems: "center", height: "100%", width: "100%", cursor: "pointer", minWidth: 0 }}
+            <ButtonBase
+              tabIndex={params.tabIndex}
               onClick={() => handleOpen(s)}
+              sx={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "flex-start",
+                gap: 1.25,
+                height: "100%",
+                width: "100%",
+                minWidth: 0,
+                px: 0.5,
+                borderRadius: 2,
+                textAlign: "left",
+              }}
             >
               <FileIcon
                 type={s.nodeType}
@@ -110,7 +122,7 @@ export function SharedWithMeView({ onOpenSharedFolder, onNotify }: SharedWithMeV
               <Typography variant="body2" noWrap sx={{ fontWeight: s.nodeType === "folder" ? 600 : 500 }}>
                 {s.nodeName}
               </Typography>
-            </Stack>
+            </ButtonBase>
           );
         },
       },
@@ -160,23 +172,35 @@ export function SharedWithMeView({ onOpenSharedFolder, onNotify }: SharedWithMeV
             <Stack direction="row" spacing={0.25} sx={{ alignItems: "center", justifyContent: "flex-end", height: "100%" }}>
               {s.nodeType === "folder" ? (
                 <Tooltip title="Mở thư mục">
-                  <IconButton size="small" onClick={() => handleOpen(s)}>
+                  <IconButton
+                    size="small"
+                    tabIndex={params.tabIndex}
+                    onClick={() => handleOpen(s)}
+                    aria-label={`Mở thư mục ${s.nodeName}`}
+                  >
                     <FolderOpenRoundedIcon fontSize="small" />
                   </IconButton>
                 </Tooltip>
               ) : (
                 <>
                   <Tooltip title="Xem trước">
-                    <IconButton size="small" onClick={() => handleOpen(s)}>
+                    <IconButton
+                      size="small"
+                      tabIndex={params.tabIndex}
+                      onClick={() => handleOpen(s)}
+                      aria-label={`Xem trước ${s.nodeName}`}
+                    >
                       <VisibilityRoundedIcon fontSize="small" />
                     </IconButton>
                   </Tooltip>
                   <Tooltip title="Tải xuống">
                     <IconButton
                       size="small"
+                      tabIndex={params.tabIndex}
                       component="a"
                       href={nodeContentUrl(s.nodeId, true)}
                       download={s.nodeName}
+                      aria-label={`Tải xuống ${s.nodeName}`}
                     >
                       <DownloadRoundedIcon fontSize="small" />
                     </IconButton>
@@ -184,7 +208,13 @@ export function SharedWithMeView({ onOpenSharedFolder, onNotify }: SharedWithMeV
                 </>
               )}
               <Tooltip title="Gỡ khỏi danh sách">
-                <IconButton size="small" color="error" onClick={() => void handleLeaveShare(s)}>
+                <IconButton
+                  size="small"
+                  tabIndex={params.tabIndex}
+                  color="error"
+                  onClick={() => void handleLeaveShare(s)}
+                  aria-label={`Gỡ chia sẻ ${s.nodeName}`}
+                >
                   <DeleteOutlineRoundedIcon fontSize="small" />
                 </IconButton>
               </Tooltip>
@@ -201,7 +231,9 @@ export function SharedWithMeView({ onOpenSharedFolder, onNotify }: SharedWithMeV
       <Box sx={{ px: { xs: 2, md: 3 }, pt: 2.5, pb: 1.5 }}>
         <Stack direction="row" sx={{ alignItems: "center", justifyContent: "space-between" }}>
           <Box>
-            <Typography variant="h6">Được chia sẻ với tôi</Typography>
+            <Typography component="h1" variant="h6">
+              Được chia sẻ với tôi
+            </Typography>
             <Typography variant="body2" color="text.secondary">
               Các tệp và thư mục được người dùng khác chia sẻ cho tài khoản của bạn
             </Typography>
@@ -218,19 +250,30 @@ export function SharedWithMeView({ onOpenSharedFolder, onNotify }: SharedWithMeV
 
       <Box sx={{ flex: 1, p: { xs: 1.5, md: 2.5 }, overflow: "auto" }}>
         {error && (
-          <Alert severity="error" sx={{ mb: 2, borderRadius: 3 }}>
+          <Alert
+            severity="error"
+            sx={{ mb: 2, borderRadius: 3 }}
+            action={
+              <Button color="inherit" size="small" onClick={() => void loadShares()}>
+                Thử lại
+              </Button>
+            }
+          >
             {error}
           </Alert>
         )}
 
         {loading ? (
-          <Stack sx={{ alignItems: "center", py: 8 }}>
-            <CircularProgress />
+          <Stack spacing={1.25} aria-busy="true" aria-label="Đang tải danh sách được chia sẻ">
+            <Skeleton variant="rounded" height={48} sx={{ borderRadius: 3 }} />
+            {[0, 1, 2, 3].map((k) => (
+              <Skeleton key={k} variant="rounded" height={52} sx={{ borderRadius: 2 }} />
+            ))}
           </Stack>
-        ) : shares.length === 0 ? (
+        ) : error && shares.length === 0 ? null : shares.length === 0 ? (
           <Stack
             spacing={1.5}
-            sx={{ alignItems: "center", py: 10, px: 3, borderRadius: 5, bgcolor: "surfaceContainer", textAlign: "center" }}
+            sx={{ alignItems: "center", py: 10, px: 3, borderRadius: 2, bgcolor: "surfaceContainer", textAlign: "center" }}
           >
             <GroupOutlinedIcon sx={{ fontSize: 52, color: "text.disabled" }} />
             <Typography variant="h6" color="text.secondary">
@@ -251,9 +294,10 @@ export function SharedWithMeView({ onOpenSharedFolder, onNotify }: SharedWithMeV
             initialState={{ pagination: { paginationModel: { pageSize: 25, page: 0 } } }}
             sx={{
               border: "none",
+              fontVariantNumeric: "tabular-nums",
               "& .MuiDataGrid-columnHeaders": {
                 bgcolor: "surfaceContainer",
-                borderRadius: 3,
+                borderRadius: 1,
               },
             }}
           />

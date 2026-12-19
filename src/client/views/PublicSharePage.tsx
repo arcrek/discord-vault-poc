@@ -6,6 +6,7 @@ import LightModeRoundedIcon from "@mui/icons-material/LightModeRounded";
 import LockRoundedIcon from "@mui/icons-material/LockRounded";
 import NavigateNextRoundedIcon from "@mui/icons-material/NavigateNextRounded";
 import ScheduleRoundedIcon from "@mui/icons-material/ScheduleRounded";
+import VisibilityOffRoundedIcon from "@mui/icons-material/VisibilityOffRounded";
 import VisibilityRoundedIcon from "@mui/icons-material/VisibilityRounded";
 import Alert from "@mui/material/Alert";
 import AppBar from "@mui/material/AppBar";
@@ -19,6 +20,7 @@ import CircularProgress from "@mui/material/CircularProgress";
 import Container from "@mui/material/Container";
 import Divider from "@mui/material/Divider";
 import IconButton from "@mui/material/IconButton";
+import InputAdornment from "@mui/material/InputAdornment";
 import Link from "@mui/material/Link";
 import List from "@mui/material/List";
 import ListItem from "@mui/material/ListItem";
@@ -62,6 +64,7 @@ export function PublicSharePage({ token }: PublicSharePageProps) {
   const [error, setError] = useState<string | null>(null);
 
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [unlocking, setUnlocking] = useState(false);
   const [unlockError, setUnlockError] = useState<string | null>(null);
 
@@ -170,7 +173,7 @@ export function PublicSharePage({ token }: PublicSharePageProps) {
   };
 
   return (
-    <Box sx={{ minHeight: "100vh", bgcolor: "background.default", display: "flex", flexDirection: "column" }}>
+    <Box sx={{ minHeight: "100dvh", bgcolor: "background.default", display: "flex", flexDirection: "column" }}>
       <AppBar position="sticky">
         <Toolbar sx={{ justifyContent: "space-between" }}>
           <Stack direction="row" spacing={1.25} sx={{ alignItems: "center" }}>
@@ -188,7 +191,9 @@ export function PublicSharePage({ token }: PublicSharePageProps) {
             >
               <CloudQueueRoundedIcon fontSize="small" />
             </Box>
-            <Typography variant="subtitle1">DiscordVault</Typography>
+            <Typography variant="subtitle1" translate="no">
+              DiscordVault
+            </Typography>
             <Chip size="small" label="Chia sẻ công khai" variant="outlined" />
           </Stack>
 
@@ -214,8 +219,8 @@ export function PublicSharePage({ token }: PublicSharePageProps) {
             <CircularProgress />
           </Stack>
         ) : error || !info ? (
-          <Card sx={{ borderRadius: 6, p: 4, textAlign: "center" }}>
-            <Alert severity="error" sx={{ mb: 2, borderRadius: 3 }}>
+          <Card sx={{ borderRadius: 2, p: 4, textAlign: "center" }}>
+            <Alert severity="error" sx={{ mb: 2, borderRadius: 2 }}>
               {error || "Liên kết chia sẻ không tồn tại hoặc đã hết hạn."}
             </Alert>
             <Button variant="outlined" href="/">
@@ -227,8 +232,8 @@ export function PublicSharePage({ token }: PublicSharePageProps) {
             sx={{
               maxWidth: 440,
               mx: "auto",
-              borderRadius: 7,
-              boxShadow: "0 12px 32px rgba(0, 0, 0, 0.08)",
+              borderRadius: 2,
+              boxShadow: "0 8px 28px rgba(0, 0, 0, 0.08)",
             }}
           >
             <CardContent sx={{ p: 4 }}>
@@ -237,7 +242,7 @@ export function PublicSharePage({ token }: PublicSharePageProps) {
                   sx={{
                     width: 56,
                     height: 56,
-                    borderRadius: 4,
+                    borderRadius: 3,
                     bgcolor: "primaryContainer",
                     color: "onPrimaryContainer",
                     display: "flex",
@@ -247,7 +252,7 @@ export function PublicSharePage({ token }: PublicSharePageProps) {
                 >
                   <LockRoundedIcon sx={{ fontSize: 28 }} />
                 </Box>
-                <Typography variant="h6" align="center">
+                <Typography component="h1" variant="h6" align="center">
                   Liên kết được bảo vệ bằng mật khẩu
                 </Typography>
                 <Typography variant="body2" color="text.secondary" align="center">
@@ -266,12 +271,30 @@ export function PublicSharePage({ token }: PublicSharePageProps) {
                   <TextField
                     fullWidth
                     autoFocus
-                    type="password"
+                    type={showPassword ? "text" : "password"}
                     label="Mật khẩu chia sẻ"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     slotProps={{
                       htmlInput: { "data-testid": "public-password-input" },
+                      input: {
+                        endAdornment: (
+                          <InputAdornment position="end">
+                            <IconButton
+                              edge="end"
+                              size="small"
+                              onClick={() => setShowPassword((v) => !v)}
+                              aria-label={showPassword ? "Ẩn mật khẩu" : "Hiện mật khẩu"}
+                            >
+                              {showPassword ? (
+                                <VisibilityOffRoundedIcon fontSize="small" />
+                              ) : (
+                                <VisibilityRoundedIcon fontSize="small" />
+                              )}
+                            </IconButton>
+                          </InputAdornment>
+                        ),
+                      },
                     }}
                   />
                   <Button
@@ -280,16 +303,17 @@ export function PublicSharePage({ token }: PublicSharePageProps) {
                     size="large"
                     fullWidth
                     disabled={unlocking || !password}
+                    startIcon={unlocking ? <CircularProgress size={18} color="inherit" /> : undefined}
                     data-testid="public-unlock-btn"
                   >
-                    {unlocking ? "Đang xác thực..." : "Mở khóa"}
+                    {unlocking ? "Đang xác thực…" : "Mở khóa"}
                   </Button>
                 </Stack>
               </Box>
             </CardContent>
           </Card>
         ) : (
-          <Card sx={{ borderRadius: 6, overflow: "hidden" }}>
+          <Card sx={{ borderRadius: 2, overflow: "hidden" }}>
             <CardContent sx={{ p: { xs: 2.5, md: 3.5 } }}>
               {/* Header */}
               <Stack
@@ -309,7 +333,7 @@ export function PublicSharePage({ token }: PublicSharePageProps) {
                     sx={{ fontSize: 36, flexShrink: 0 }}
                   />
                   <Box sx={{ minWidth: 0 }}>
-                    <Typography variant="h5" noWrap data-testid="public-node-name">
+                    <Typography component="h1" variant="h5" noWrap data-testid="public-node-name">
                       {info.nodeName}
                     </Typography>
                     <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: "wrap", mt: 0.5 }}>
@@ -361,7 +385,7 @@ export function PublicSharePage({ token }: PublicSharePageProps) {
                       sx={{
                         width: "100%",
                         p: 4,
-                        borderRadius: 4,
+                        borderRadius: 2,
                         bgcolor: "surfaceContainer",
                         display: "flex",
                         justifyContent: "center",
@@ -420,7 +444,7 @@ export function PublicSharePage({ token }: PublicSharePageProps) {
                   ) : (
                     <Stack
                       spacing={1.5}
-                      sx={{ alignItems: "center", py: 5, px: 3, borderRadius: 4, bgcolor: "surfaceContainer", width: "100%" }}
+                      sx={{ alignItems: "center", py: 5, px: 3, borderRadius: 2, bgcolor: "surfaceContainer", width: "100%" }}
                     >
                       <FileIcon
                         type="file"
@@ -481,6 +505,7 @@ export function PublicSharePage({ token }: PublicSharePageProps) {
                                 <Tooltip title="Xem trước">
                                   <IconButton
                                     size="small"
+                                    aria-label={`Xem trước ${child.name}`}
                                     onClick={() =>
                                       setPreviewTarget({
                                         name: child.name,
@@ -502,6 +527,7 @@ export function PublicSharePage({ token }: PublicSharePageProps) {
                                   <IconButton
                                     size="small"
                                     component="a"
+                                    aria-label={`Tải xuống ${child.name}`}
                                     href={publicLinkContentUrl(token, {
                                       nodeId: child.id,
                                       download: true,

@@ -4,11 +4,14 @@ import DarkModeRoundedIcon from "@mui/icons-material/DarkModeRounded";
 import LightModeRoundedIcon from "@mui/icons-material/LightModeRounded";
 import LockOutlinedIcon from "@mui/icons-material/LockOutlined";
 import PersonOutlineRoundedIcon from "@mui/icons-material/PersonOutlineRounded";
+import VisibilityOffRoundedIcon from "@mui/icons-material/VisibilityOffRounded";
+import VisibilityRoundedIcon from "@mui/icons-material/VisibilityRounded";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import Card from "@mui/material/Card";
 import CardContent from "@mui/material/CardContent";
+import CircularProgress from "@mui/material/CircularProgress";
 import IconButton from "@mui/material/IconButton";
 import InputAdornment from "@mui/material/InputAdornment";
 import Stack from "@mui/material/Stack";
@@ -18,7 +21,7 @@ import TextField from "@mui/material/TextField";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import { useColorScheme } from "@mui/material/styles";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useRef, useState } from "react";
 import type { UserPublic } from "../../shared/types.js";
 import { login, register, setupAdmin } from "../api.js";
 
@@ -40,8 +43,18 @@ export function AuthScreen({
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<{
+    username?: string;
+    password?: string;
+    confirmPassword?: string;
+  }>({});
+
+  const usernameRef = useRef<HTMLInputElement | null>(null);
+  const passwordRef = useRef<HTMLInputElement | null>(null);
+  const confirmRef = useRef<HTMLInputElement | null>(null);
 
   const isRegisterMode = !needsSetup && allowPublicSignup && tab === "register";
 
@@ -50,16 +63,37 @@ export function AuthScreen({
     setError(null);
 
     const trimmedUser = username.trim();
-    if (!trimmedUser || !password) {
-      setError("Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.");
-      return;
+    const nextFieldErrors: typeof fieldErrors = {};
+
+    if (!trimmedUser) {
+      nextFieldErrors.username = "Vui lòng nhập tên đăng nhập.";
+    } else if ((needsSetup || isRegisterMode) && !/^[A-Za-z0-9._-]{3,32}$/.test(trimmedUser)) {
+      nextFieldErrors.username = "Tên đăng nhập cần 3–32 ký tự (chữ cái, số, ., _, -).";
+    }
+
+    if (!password) {
+      nextFieldErrors.password = "Vui lòng nhập mật khẩu.";
+    } else if ((needsSetup || isRegisterMode) && password.length < 8) {
+      nextFieldErrors.password = "Mật khẩu cần tối thiểu 8 ký tự.";
     }
 
     if ((needsSetup || isRegisterMode) && confirmPassword && password !== confirmPassword) {
-      setError("Mật khẩu xác nhận không khớp.");
+      nextFieldErrors.confirmPassword = "Mật khẩu xác nhận không khớp.";
+    }
+
+    if (Object.keys(nextFieldErrors).length > 0) {
+      setFieldErrors(nextFieldErrors);
+      if (nextFieldErrors.username) {
+        usernameRef.current?.focus();
+      } else if (nextFieldErrors.password) {
+        passwordRef.current?.focus();
+      } else if (nextFieldErrors.confirmPassword) {
+        confirmRef.current?.focus();
+      }
       return;
     }
 
+    setFieldErrors({});
     setSubmitting(true);
     try {
       const result = needsSetup
@@ -69,7 +103,7 @@ export function AuthScreen({
           : await login(trimmedUser, password);
       onAuthenticated(result.user);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Đăng nhập thất bại");
+      setError(err instanceof Error ? err.message : "Đăng nhập thất bại. Vui lòng thử lại.");
     } finally {
       setSubmitting(false);
     }
@@ -77,8 +111,9 @@ export function AuthScreen({
 
   return (
     <Box
+      component="main"
       sx={{
-        minHeight: "100vh",
+        minHeight: "100dvh",
         display: "flex",
         alignItems: "center",
         justifyContent: "center",
@@ -102,18 +137,19 @@ export function AuthScreen({
         sx={{
           width: "100%",
           maxWidth: 440,
-          borderRadius: 7,
+          borderRadius: 2,
           bgcolor: "background.paper",
-          boxShadow: "0 12px 40px rgba(0, 0, 0, 0.08)",
+          boxShadow: "0 8px 28px rgba(0, 0, 0, 0.08)",
         }}
       >
         <CardContent sx={{ p: { xs: 3, sm: 4 } }}>
           <Stack spacing={1.5} sx={{ alignItems: "center", mb: 3 }}>
             <Box
+              aria-hidden="true"
               sx={{
                 width: 56,
                 height: 56,
-                borderRadius: 4,
+                borderRadius: 3,
                 bgcolor: "primaryContainer",
                 color: "onPrimaryContainer",
                 display: "flex",
@@ -127,7 +163,7 @@ export function AuthScreen({
                 <CloudQueueRoundedIcon sx={{ fontSize: 30 }} />
               )}
             </Box>
-            <Typography variant="h5" align="center">
+            <Typography component="h1" variant="h5" align="center" translate="no">
               DiscordVault
             </Typography>
             <Typography variant="body2" color="text.secondary" align="center">
@@ -144,7 +180,9 @@ export function AuthScreen({
               value={tab}
               onChange={(_, v) => {
                 setTab(v);
+                setShowPassword(false);
                 setError(null);
+                setFieldErrors({});
               }}
               variant="fullWidth"
               sx={{ mb: 2.5 }}
@@ -155,7 +193,7 @@ export function AuthScreen({
           )}
 
           {error && (
-            <Alert severity="error" sx={{ mb: 2, borderRadius: 3 }} data-testid="auth-error">
+            <Alert severity="error" role="alert" sx={{ mb: 2, borderRadius: 3 }} data-testid="auth-error">
               {error}
             </Alert>
           )}
@@ -165,22 +203,30 @@ export function AuthScreen({
               <TextField
                 fullWidth
                 required
+                name="username"
                 label="Tên đăng nhập"
                 autoComplete="username"
-                autoFocus
+                inputRef={usernameRef}
                 value={username}
-                onChange={(e) => setUsername(e.target.value)}
+                error={Boolean(fieldErrors.username)}
+                onChange={(e) => {
+                  setUsername(e.target.value);
+                  if (fieldErrors.username) setFieldErrors((f) => ({ ...f, username: undefined }));
+                }}
                 helperText={
-                  needsSetup || isRegisterMode
-                    ? "3-32 ký tự (chữ cái, số, ., _, -)"
-                    : undefined
+                  fieldErrors.username ??
+                  (needsSetup || isRegisterMode ? "3–32 ký tự (chữ cái, số, ., _, -)" : undefined)
                 }
                 slotProps={{
-                  htmlInput: { "data-testid": "auth-username" },
+                  htmlInput: {
+                    "data-testid": "auth-username",
+                    spellCheck: false,
+                    autoCapitalize: "none",
+                  },
                   input: {
                     startAdornment: (
                       <InputAdornment position="start">
-                        <PersonOutlineRoundedIcon fontSize="small" color="action" />
+                        <PersonOutlineRoundedIcon fontSize="small" color="action" aria-hidden="true" />
                       </InputAdornment>
                     ),
                   },
@@ -190,20 +236,43 @@ export function AuthScreen({
               <TextField
                 fullWidth
                 required
-                type="password"
+                name="password"
+                type={showPassword ? "text" : "password"}
                 label="Mật khẩu"
                 autoComplete={needsSetup || isRegisterMode ? "new-password" : "current-password"}
+                inputRef={passwordRef}
                 value={password}
-                onChange={(e) => setPassword(e.target.value)}
+                error={Boolean(fieldErrors.password)}
+                onChange={(e) => {
+                  setPassword(e.target.value);
+                  if (fieldErrors.password) setFieldErrors((f) => ({ ...f, password: undefined }));
+                }}
                 helperText={
-                  needsSetup || isRegisterMode ? "Tối thiểu 8 ký tự" : undefined
+                  fieldErrors.password ??
+                  (needsSetup || isRegisterMode ? "Tối thiểu 8 ký tự" : undefined)
                 }
                 slotProps={{
                   htmlInput: { "data-testid": "auth-password" },
                   input: {
                     startAdornment: (
                       <InputAdornment position="start">
-                        <LockOutlinedIcon fontSize="small" color="action" />
+                        <LockOutlinedIcon fontSize="small" color="action" aria-hidden="true" />
+                      </InputAdornment>
+                    ),
+                    endAdornment: (
+                      <InputAdornment position="end">
+                        <IconButton
+                          edge="end"
+                          size="small"
+                          onClick={() => setShowPassword((v) => !v)}
+                          aria-label={showPassword ? "Ẩn mật khẩu" : "Hiện mật khẩu"}
+                        >
+                          {showPassword ? (
+                            <VisibilityOffRoundedIcon fontSize="small" />
+                          ) : (
+                            <VisibilityRoundedIcon fontSize="small" />
+                          )}
+                        </IconButton>
                       </InputAdornment>
                     ),
                   },
@@ -213,17 +282,26 @@ export function AuthScreen({
               {(needsSetup || isRegisterMode) && (
                 <TextField
                   fullWidth
-                  type="password"
+                  name="confirmPassword"
+                  type={showPassword ? "text" : "password"}
                   label="Xác nhận mật khẩu (tuỳ chọn)"
                   autoComplete="new-password"
+                  inputRef={confirmRef}
                   value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  error={Boolean(fieldErrors.confirmPassword)}
+                  helperText={fieldErrors.confirmPassword}
+                  onChange={(e) => {
+                    setConfirmPassword(e.target.value);
+                    if (fieldErrors.confirmPassword) {
+                      setFieldErrors((f) => ({ ...f, confirmPassword: undefined }));
+                    }
+                  }}
                   slotProps={{
                     htmlInput: { "data-testid": "auth-confirm-password" },
                     input: {
                       startAdornment: (
                         <InputAdornment position="start">
-                          <LockOutlinedIcon fontSize="small" color="action" />
+                          <LockOutlinedIcon fontSize="small" color="action" aria-hidden="true" />
                         </InputAdornment>
                       ),
                     },
@@ -238,10 +316,11 @@ export function AuthScreen({
                 fullWidth
                 disabled={submitting}
                 data-testid="auth-submit"
+                startIcon={submitting ? <CircularProgress size={18} color="inherit" /> : undefined}
                 sx={{ py: 1.25, mt: 1 }}
               >
                 {submitting
-                  ? "Đang xử lý..."
+                  ? "Đang xử lý…"
                   : needsSetup
                     ? "Khởi tạo Quản trị viên"
                     : isRegisterMode

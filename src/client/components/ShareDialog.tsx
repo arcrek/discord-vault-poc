@@ -6,6 +6,8 @@ import LockRoundedIcon from "@mui/icons-material/LockRounded";
 import PeopleRoundedIcon from "@mui/icons-material/PeopleRounded";
 import PersonAddRoundedIcon from "@mui/icons-material/PersonAddRounded";
 import ScheduleRoundedIcon from "@mui/icons-material/ScheduleRounded";
+import VisibilityOffRoundedIcon from "@mui/icons-material/VisibilityOffRounded";
+import VisibilityRoundedIcon from "@mui/icons-material/VisibilityRounded";
 import Alert from "@mui/material/Alert";
 import Autocomplete from "@mui/material/Autocomplete";
 import Box from "@mui/material/Box";
@@ -18,6 +20,7 @@ import DialogTitle from "@mui/material/DialogTitle";
 import Divider from "@mui/material/Divider";
 import FormControl from "@mui/material/FormControl";
 import IconButton from "@mui/material/IconButton";
+import InputAdornment from "@mui/material/InputAdornment";
 import InputLabel from "@mui/material/InputLabel";
 import List from "@mui/material/List";
 import ListItem from "@mui/material/ListItem";
@@ -71,6 +74,7 @@ export function ShareDialog({ open, node, onClose, onNotify }: ShareDialogProps)
 
   // Public link creation form
   const [linkPassword, setLinkPassword] = useState("");
+  const [showLinkPassword, setShowLinkPassword] = useState(false);
   const [expiresAt, setExpiresAt] = useState<Dayjs | null>(null);
   const [creatingLink, setCreatingLink] = useState(false);
 
@@ -102,6 +106,7 @@ export function ShareDialog({ open, node, onClose, onNotify }: ShareDialogProps)
     if (open && node) {
       setTab(0);
       setLinkPassword("");
+      setShowLinkPassword(false);
       setExpiresAt(null);
       setTargetUsername("");
       setPermission("read");
@@ -193,7 +198,13 @@ export function ShareDialog({ open, node, onClose, onNotify }: ShareDialogProps)
           </IconButton>
         </Stack>
 
-        <Tabs value={tab} onChange={(_, v) => setTab(v)} sx={{ mt: 1.5 }}>
+        <Tabs
+          value={tab}
+          onChange={(_, v) => setTab(v)}
+          variant="scrollable"
+          scrollButtons="auto"
+          sx={{ mt: 1.5 }}
+        >
           <Tab
             icon={<LinkRoundedIcon fontSize="small" />}
             iconPosition="start"
@@ -226,7 +237,7 @@ export function ShareDialog({ open, node, onClose, onNotify }: ShareDialogProps)
               <Box
                 sx={{
                   p: 2,
-                  borderRadius: 4,
+                  borderRadius: 2,
                   bgcolor: "surfaceContainer",
                 }}
               >
@@ -238,12 +249,31 @@ export function ShareDialog({ open, node, onClose, onNotify }: ShareDialogProps)
                     size="small"
                     fullWidth
                     label="Mật khẩu bảo vệ (tuỳ chọn)"
-                    type="password"
+                    type={showLinkPassword ? "text" : "password"}
+                    autoComplete="new-password"
                     value={linkPassword}
                     onChange={(e) => setLinkPassword(e.target.value)}
                     placeholder="Để trống nếu không đặt mật khẩu"
                     slotProps={{
                       htmlInput: { "data-testid": "share-public-password" },
+                      input: {
+                        endAdornment: (
+                          <InputAdornment position="end">
+                            <IconButton
+                              edge="end"
+                              size="small"
+                              onClick={() => setShowLinkPassword((v) => !v)}
+                              aria-label={showLinkPassword ? "Ẩn mật khẩu" : "Hiện mật khẩu"}
+                            >
+                              {showLinkPassword ? (
+                                <VisibilityOffRoundedIcon fontSize="small" />
+                              ) : (
+                                <VisibilityRoundedIcon fontSize="small" />
+                              )}
+                            </IconButton>
+                          </InputAdornment>
+                        ),
+                      },
                     }}
                   />
                   <DateTimePicker
@@ -263,12 +293,14 @@ export function ShareDialog({ open, node, onClose, onNotify }: ShareDialogProps)
                   />
                   <Button
                     variant="contained"
-                    startIcon={<LinkRoundedIcon />}
+                    startIcon={
+                      creatingLink ? <CircularProgress size={16} color="inherit" /> : <LinkRoundedIcon />
+                    }
                     onClick={handleCreatePublicLink}
                     disabled={creatingLink}
                     data-testid="share-public-create"
                   >
-                    {creatingLink ? "Đang tạo..." : "Tạo liên kết công khai"}
+                    {creatingLink ? "Đang tạo…" : "Tạo liên kết công khai"}
                   </Button>
                 </Stack>
               </Box>
@@ -334,6 +366,7 @@ export function ShareDialog({ open, node, onClose, onNotify }: ShareDialogProps)
                             <IconButton
                               size="small"
                               onClick={() => void handleCopyUrl(link.token)}
+                              aria-label="Sao chép liên kết công khai"
                               data-testid="share-public-copy"
                             >
                               <ContentCopyRoundedIcon fontSize="small" />
@@ -344,6 +377,7 @@ export function ShareDialog({ open, node, onClose, onNotify }: ShareDialogProps)
                               size="small"
                               color="error"
                               onClick={() => void handleRevokePublicLink(link.id)}
+                              aria-label="Thu hồi liên kết công khai"
                             >
                               <DeleteOutlineRoundedIcon fontSize="small" />
                             </IconButton>
@@ -361,7 +395,7 @@ export function ShareDialog({ open, node, onClose, onNotify }: ShareDialogProps)
             <Box
               sx={{
                 p: 2,
-                borderRadius: 4,
+                borderRadius: 2,
                 bgcolor: "surfaceContainer",
               }}
             >
@@ -390,8 +424,8 @@ export function ShareDialog({ open, node, onClose, onNotify }: ShareDialogProps)
                     />
                   )}
                 />
-                <Stack direction="row" spacing={1.5}>
-                  <FormControl size="small" sx={{ minWidth: 160 }}>
+                <Stack direction={{ xs: "column", sm: "row" }} spacing={1.5}>
+                  <FormControl size="small" sx={{ minWidth: { xs: "100%", sm: 160 } }}>
                     <InputLabel id="share-perm-label">Quyền hạn</InputLabel>
                     <Select
                       labelId="share-perm-label"
@@ -407,12 +441,18 @@ export function ShareDialog({ open, node, onClose, onNotify }: ShareDialogProps)
                   <Button
                     variant="contained"
                     fullWidth
-                    startIcon={<PersonAddRoundedIcon />}
+                    startIcon={
+                      addingInternal ? (
+                        <CircularProgress size={16} color="inherit" />
+                      ) : (
+                        <PersonAddRoundedIcon />
+                      )
+                    }
                     onClick={handleUpsertInternal}
                     disabled={addingInternal || !targetUsername.trim()}
                     data-testid="share-internal-submit"
                   >
-                    {addingInternal ? "Đang lưu..." : "Chia sẻ"}
+                    {addingInternal ? "Đang lưu…" : "Chia sẻ"}
                   </Button>
                 </Stack>
               </Stack>
@@ -460,6 +500,7 @@ export function ShareDialog({ open, node, onClose, onNotify }: ShareDialogProps)
                           size="small"
                           color="error"
                           onClick={() => void handleRevokeInternal(s.id)}
+                          aria-label={`Thu hồi quyền của ${s.targetUsername}`}
                         >
                           <DeleteOutlineRoundedIcon fontSize="small" />
                         </IconButton>

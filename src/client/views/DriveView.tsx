@@ -22,6 +22,7 @@ import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Breadcrumbs from "@mui/material/Breadcrumbs";
 import Button from "@mui/material/Button";
+import ButtonBase from "@mui/material/ButtonBase";
 import Card from "@mui/material/Card";
 import CardActionArea from "@mui/material/CardActionArea";
 import CardContent from "@mui/material/CardContent";
@@ -40,6 +41,7 @@ import ListItemText from "@mui/material/ListItemText";
 import Menu from "@mui/material/Menu";
 import MenuItem from "@mui/material/MenuItem";
 import Paper from "@mui/material/Paper";
+import Skeleton from "@mui/material/Skeleton";
 import Stack from "@mui/material/Stack";
 import TextField from "@mui/material/TextField";
 import ToggleButton from "@mui/material/ToggleButton";
@@ -63,6 +65,7 @@ import type {
   FolderTreeItem,
   NodeDto,
 } from "../../shared/types.js";
+import type { ToastAction } from "../App.js";
 import {
   copyNode,
   createFolder,
@@ -70,6 +73,7 @@ import {
   moveNode,
   nodeContentUrl,
   renameNode,
+  restoreNode,
   searchNodes,
   trashNode,
   uploadFileWithProgress,
@@ -105,7 +109,11 @@ export interface DriveViewProps {
   onSelectFolder: (folderId: string | null) => void;
   onClearSearch: () => void;
   onDataMutated: () => void;
-  onNotify: (message: string, severity?: "success" | "error" | "info") => void;
+  onNotify: (
+    message: string,
+    severity?: "success" | "error" | "info",
+    action?: ToastAction
+  ) => void;
 }
 
 const MIME_CHIPS: Array<{ value: MimeFilter; label: string }> = [
@@ -192,22 +200,39 @@ export function DriveView({
     (folder === null || folder.permission === "owner" || folder.permission === "write");
   const isSharedFolder = folder !== null && folder.permission !== "owner";
 
+  const listingSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const loadListing = useCallback(async () => {
+    const seq = ++listingSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const res = isSearching
         ? await searchNodes(searchQuery.trim())
         : await listNodes(folderId);
+      if (!mountedRef.current || seq !== listingSeqRef.current) return;
       setFolder(res.folder);
       setBreadcrumbs(res.breadcrumbs);
       setNodes(res.nodes);
     } catch (err) {
+      if (!mountedRef.current || seq !== listingSeqRef.current) return;
       setError(err instanceof Error ? err.message : "Không thể tải danh sách tệp");
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === listingSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [folderId, isSearching, searchQuery]);
+
+  const loadListingRef = useRef(loadListing);
+  loadListingRef.current = loadListing;
 
   useEffect(() => {
     void loadListing();
@@ -394,7 +419,31 @@ export function DriveView({
   const handleTrash = async (node: NodeDto) => {
     try {
       await trashNode(node.id);
-      onNotify(`Đã chuyển "${node.name}" vào thùng rác`, "info");
+      const isOwner = !node.permission || node.permission === "owner";
+      onNotify(
+        `Đã chuyển "${node.name}" vào thùng rác`,
+        "info",
+        isOwner
+          ? {
+              label: "Hoàn tác",
+              onClick: async () => {
+                try {
+                  await restoreNode(node.id);
+                  onNotify(`Đã khôi phục "${node.name}"`, "success");
+                  onDataMutated();
+                  if (mountedRef.current) {
+                    await loadListingRef.current();
+                  }
+                } catch (restoreErr) {
+                  onNotify(
+                    restoreErr instanceof Error ? restoreErr.message : "Không thể hoàn tác",
+                    "error"
+                  );
+                }
+              },
+            }
+          : undefined
+      );
       onDataMutated();
       await loadListing();
     } catch (err) {
@@ -439,11 +488,21 @@ export function DriveView({
         renderCell: (params) => {
           const n = params.row;
           return (
-            <Stack
-              direction="row"
-              spacing={1.25}
-              sx={{ alignItems: "center", height: "100%", width: "100%", cursor: "pointer", minWidth: 0 }}
+            <ButtonBase
+              tabIndex={params.tabIndex}
               onClick={() => openNode(n)}
+              sx={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "flex-start",
+                gap: 1.25,
+                height: "100%",
+                width: "100%",
+                minWidth: 0,
+                px: 0.5,
+                borderRadius: 2,
+                textAlign: "left",
+              }}
             >
               <FileIcon type={n.type} mimeType={n.mimeType} name={n.name} sx={{ flexShrink: 0 }} />
               <Typography variant="body2" noWrap sx={{ fontWeight: n.type === "folder" ? 600 : 500 }}>
@@ -454,10 +513,10 @@ export function DriveView({
                   size="small"
                   variant="outlined"
                   label={n.permission === "write" ? "Sửa" : "Xem"}
-                  sx={{ height: 20, fontSize: "0.7rem" }}
+                  sx={{ height: 20, fontSize: "0.7rem", flexShrink: 0 }}
                 />
               )}
-            </Stack>
+            </ButtonBase>
           );
         },
       },
@@ -498,6 +557,7 @@ export function DriveView({
                   <Tooltip title="Xem trước">
                     <IconButton
                       size="small"
+                      tabIndex={params.tabIndex}
                       onClick={() => openNode(n)}
                       aria-label={`Xem trước ${n.name}`}
                     >
@@ -507,6 +567,7 @@ export function DriveView({
                   <Tooltip title="Tải xuống">
                     <IconButton
                       size="small"
+                      tabIndex={params.tabIndex}
                       component="a"
                       href={nodeContentUrl(n.id, true)}
                       download={n.name}
@@ -521,6 +582,7 @@ export function DriveView({
                 <Tooltip title="Chia sẻ">
                   <IconButton
                     size="small"
+                    tabIndex={params.tabIndex}
                     onClick={() => setShareNode(n)}
                     aria-label={`Chia sẻ ${n.name}`}
                     data-testid={`node-share-btn-${n.id}`}
@@ -532,6 +594,7 @@ export function DriveView({
               <Tooltip title="Thêm thao tác">
                 <IconButton
                   size="small"
+                  tabIndex={params.tabIndex}
                   onClick={(e) => openMoreMenu(e, n)}
                   aria-label={`Thao tác cho ${n.name}`}
                   data-testid={`node-more-btn-${n.id}`}
@@ -586,7 +649,7 @@ export function DriveView({
             position: "absolute",
             inset: 12,
             zIndex: 20,
-            borderRadius: 5,
+            borderRadius: 2,
             border: (t) => `2px dashed ${(t.vars ?? t).palette.primary.main}`,
             bgcolor: "primaryContainer",
             opacity: 0.92,
@@ -626,11 +689,12 @@ export function DriveView({
                   return (
                     <Typography
                       key={crumb.id ?? "root"}
+                      component="h1"
                       variant="h6"
                       color="text.primary"
                       sx={{ display: "flex", alignItems: "center", gap: 0.75 }}
                     >
-                      {idx === 0 && !isSearching && <HomeRoundedIcon fontSize="small" />}
+                      {idx === 0 && !isSearching && <HomeRoundedIcon fontSize="small" aria-hidden="true" />}
                       {crumb.name}
                     </Typography>
                   );
@@ -674,7 +738,7 @@ export function DriveView({
             )}
           </Stack>
 
-          <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
+          <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: "center", flexWrap: "wrap" }}>
             {canWrite && (
               <>
                 <Button
@@ -747,16 +811,46 @@ export function DriveView({
       {/* Main Content Body */}
       <Box sx={{ flex: 1, p: { xs: 1.5, md: 2.5 }, overflow: "auto", minHeight: 0 }}>
         {error && (
-          <Alert severity="error" sx={{ mb: 2, borderRadius: 3 }}>
+          <Alert
+            severity="error"
+            sx={{ mb: 2, borderRadius: 3 }}
+            action={
+              <Button color="inherit" size="small" onClick={() => void loadListing()}>
+                Thử lại
+              </Button>
+            }
+          >
             {error}
           </Alert>
         )}
 
         {loading ? (
-          <Stack sx={{ alignItems: "center", justifyContent: "center", py: 10 }}>
-            <CircularProgress />
-          </Stack>
-        ) : filteredNodes.length === 0 ? (
+          viewMode === "grid" ? (
+            <Box
+              aria-busy="true"
+              aria-label="Đang tải danh sách tệp"
+              sx={{
+                display: "grid",
+                gridTemplateColumns: {
+                  xs: "repeat(auto-fill, minmax(152px, 1fr))",
+                  sm: "repeat(auto-fill, minmax(200px, 1fr))",
+                },
+                gap: 2,
+              }}
+            >
+              {[0, 1, 2, 3, 4, 5].map((k) => (
+                <Skeleton key={k} variant="rounded" height={178} sx={{ borderRadius: 2 }} />
+              ))}
+            </Box>
+          ) : (
+            <Stack spacing={1.25} aria-busy="true" aria-label="Đang tải danh sách tệp">
+              <Skeleton variant="rounded" height={48} sx={{ borderRadius: 3 }} />
+              {[0, 1, 2, 3, 4].map((k) => (
+                <Skeleton key={k} variant="rounded" height={52} sx={{ borderRadius: 2 }} />
+              ))}
+            </Stack>
+          )
+        ) : error && nodes.length === 0 ? null : filteredNodes.length === 0 ? (
           <Stack
             spacing={1.5}
             sx={{
@@ -764,7 +858,7 @@ export function DriveView({
               justifyContent: "center",
               py: 10,
               px: 3,
-              borderRadius: 5,
+              borderRadius: 2,
               bgcolor: "surfaceContainer",
               textAlign: "center",
             }}
@@ -816,9 +910,10 @@ export function DriveView({
               }}
               sx={{
                 border: "none",
+                fontVariantNumeric: "tabular-nums",
                 "& .MuiDataGrid-columnHeaders": {
                   bgcolor: "surfaceContainer",
-                  borderRadius: 3,
+                  borderRadius: 1,
                 },
                 "& .MuiDataGrid-row:hover": {
                   bgcolor: "action.hover",
@@ -852,7 +947,11 @@ export function DriveView({
                     },
                   }}
                 >
-                  <CardActionArea onClick={() => openNode(n)} sx={{ p: 0 }}>
+                  <CardActionArea
+                    onClick={() => openNode(n)}
+                    aria-label={n.type === "folder" ? `Mở thư mục ${n.name}` : `Xem trước ${n.name}`}
+                    sx={{ p: 0 }}
+                  >
                     <Box
                       sx={{
                         height: 118,
@@ -1057,7 +1156,7 @@ export function DriveView({
             right: 24,
             width: 340,
             maxWidth: "calc(100vw - 32px)",
-            borderRadius: 4,
+            borderRadius: 2,
             border: (t) => `1px solid ${(t.vars ?? t).palette.divider}`,
             overflow: "hidden",
             zIndex: (t) => t.zIndex.snackbar,
@@ -1101,7 +1200,7 @@ export function DriveView({
                     ) : u.status === "error" ? (
                       <ErrorOutlineRoundedIcon fontSize="small" color="error" />
                     ) : (
-                      <Typography variant="caption" sx={{ fontWeight: 600 }}>
+                      <Typography variant="caption" sx={{ fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>
                         {u.progress}%
                       </Typography>
                     )}
@@ -1161,9 +1260,10 @@ export function DriveView({
             variant="contained"
             onClick={() => void handleCreateFolderSubmit()}
             disabled={creatingFolder || !newFolderName.trim()}
+            startIcon={creatingFolder ? <CircularProgress size={16} color="inherit" /> : undefined}
             data-testid="create-folder-submit"
           >
-            Tạo
+            {creatingFolder ? "Đang tạo…" : "Tạo"}
           </Button>
         </DialogActions>
       </Dialog>
@@ -1204,9 +1304,10 @@ export function DriveView({
             variant="contained"
             onClick={() => void handleRenameSubmit()}
             disabled={renaming || !renameValue.trim()}
+            startIcon={renaming ? <CircularProgress size={16} color="inherit" /> : undefined}
             data-testid="rename-submit"
           >
-            Lưu
+            {renaming ? "Đang lưu…" : "Lưu"}
           </Button>
         </DialogActions>
       </Dialog>
@@ -1267,9 +1368,14 @@ export function DriveView({
             variant="contained"
             onClick={() => void handleTransferSubmit()}
             disabled={transferring}
+            startIcon={transferring ? <CircularProgress size={16} color="inherit" /> : undefined}
             data-testid="move-submit"
           >
-            {transferMode === "move" ? "Di chuyển" : "Sao chép"}
+            {transferring
+              ? "Đang xử lý…"
+              : transferMode === "move"
+                ? "Di chuyển"
+                : "Sao chép"}
           </Button>
         </DialogActions>
       </Dialog>
