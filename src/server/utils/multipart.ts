@@ -1,3 +1,11 @@
+export class MultipartError extends Error {
+  readonly status = 400;
+  constructor(message: string) {
+    super(message);
+    this.name = "MultipartError";
+  }
+}
+
 export interface ParsedMultipartFile {
   filename: string;
   contentType: string;
@@ -112,14 +120,14 @@ export async function parseStreamingMultipartFile(
       totalFieldCount += 1;
       totalFieldBytes += Buffer.byteLength(name, "utf8") + Buffer.byteLength(value, "utf8");
       if (totalFieldCount > MAX_TOTAL_FIELDS || totalFieldBytes > MAX_TOTAL_FIELDS_BYTES) {
-        throw new Error("Multipart form fields exceed maximum allowed count or size");
+        throw new MultipartError("Multipart form fields exceed maximum allowed count or size");
       }
       fields[name] = value;
     };
 
     const consumeTrailingFields = async (): Promise<Record<string, string>> => {
       try {
-        while (totalFieldCount < MAX_TOTAL_FIELDS) {
+        while (true) {
           while (buf.byteLength < 2 && (await readMore())) {
             // wait for CRLF or "--"
           }
@@ -130,8 +138,11 @@ export async function parseStreamingMultipartFile(
             buf = buf.subarray(2);
           }
           while (buf.indexOf(headerSep) === -1) {
-            if (buf.byteLength > MAX_HEADER_BYTES || !(await readMore())) {
-              return fields;
+            if (buf.byteLength > MAX_HEADER_BYTES) {
+              throw new MultipartError("Multipart trailing part headers too large");
+            }
+            if (!(await readMore())) {
+              throw new MultipartError("Unexpected EOF while reading trailing multipart headers");
             }
           }
           const sepIdx = buf.indexOf(headerSep);
@@ -140,13 +151,21 @@ export async function parseStreamingMultipartFile(
           const meta = parsePartHeaders(headerText);
 
           while (buf.indexOf(nextBoundary) === -1) {
-            if (buf.byteLength > MAX_FIELD_BYTES || !(await readMore())) {
-              return fields;
+            if (buf.byteLength > MAX_FIELD_BYTES) {
+              throw new MultipartError("Multipart trailing form field too large");
+            }
+            if (!(await readMore())) {
+              throw new MultipartError("Unexpected EOF in trailing multipart field");
             }
           }
           const endPos = buf.indexOf(nextBoundary);
           if (meta.name && meta.filename === null) {
             recordField(meta.name, buf.subarray(0, endPos).toString("utf8"));
+          } else {
+            totalFieldCount += 1;
+            if (totalFieldCount > MAX_TOTAL_FIELDS) {
+              throw new MultipartError("Multipart form fields exceed maximum allowed count or size");
+            }
           }
           buf = buf.subarray(endPos + nextBoundary.byteLength);
         }
@@ -223,10 +242,11 @@ export async function parseStreamingMultipartFile(
                   try {
                     const allFields = await consumeTrailingFields();
                     resolveTrailing(allFields);
+                    controller.close();
                   } catch (trailErr) {
                     rejectTrailing(trailErr);
+                    controller.error(trailErr);
                   }
-                  controller.close();
                   return;
                 }
 

@@ -602,6 +602,23 @@ export class VaultDb {
       }
 
       if (!lockCols.has("canonical_key")) {
+        const now = Date.now();
+        const oldLocks = this.db
+          .prepare(
+            `SELECT token, node_path, owner_id, scope, depth, owner_info, expires_at, created_at
+             FROM webdav_locks WHERE expires_at > ?`
+          )
+          .all(now) as unknown as Array<{
+          token: string;
+          node_path: string;
+          owner_id: string;
+          scope: string;
+          depth: string;
+          owner_info: string | null;
+          expires_at: number;
+          created_at: string;
+        }>;
+
         this.db.exec(`
           DROP TABLE webdav_locks;
           CREATE TABLE webdav_locks (
@@ -615,6 +632,65 @@ export class VaultDb {
             created_at TEXT NOT NULL
           );
         `);
+
+        const insertMigratedLock = this.db.prepare(
+          `INSERT OR REPLACE INTO webdav_locks (token, canonical_key, principal_id, scope, depth, owner_info, expires_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        );
+
+        for (const old of oldLocks) {
+          const segs = old.node_path.split("/").filter((s) => s.length > 0);
+          let canonicalKey: string | null = null;
+
+          if (segs.length === 0) {
+            canonicalKey = `root:${old.owner_id}`;
+          } else if (segs[0] !== "_Shared") {
+            let parentId: string | null = null;
+            let resolved = true;
+            for (let i = 0; i < segs.length; i++) {
+              const seg = segs[i]!;
+              const child: { id: string } | undefined =
+                parentId === null
+                  ? (this.db
+                      .prepare(
+                        `SELECT id FROM nodes WHERE owner_id = ? AND parent_id IS NULL AND name = ? AND trashed_at IS NULL AND status = 'ready'`
+                      )
+                      .get(old.owner_id, seg) as { id: string } | undefined)
+                  : (this.db
+                      .prepare(
+                        `SELECT id FROM nodes WHERE owner_id = ? AND parent_id = ? AND name = ? AND trashed_at IS NULL AND status = 'ready'`
+                      )
+                      .get(old.owner_id, parentId, seg) as { id: string } | undefined);
+              if (child) {
+                parentId = child.id;
+              } else if (i === segs.length - 1) {
+                const parentKey = parentId ? `node:${parentId}` : `root:${old.owner_id}`;
+                canonicalKey = `pending:${parentKey}/${seg}`;
+                resolved = false;
+                break;
+              } else {
+                resolved = false;
+                break;
+              }
+            }
+            if (resolved && parentId) {
+              canonicalKey = `node:${parentId}`;
+            }
+          }
+
+          if (canonicalKey) {
+            insertMigratedLock.run(
+              old.token,
+              canonicalKey,
+              old.owner_id,
+              old.scope,
+              old.depth,
+              old.owner_info,
+              Number(old.expires_at),
+              old.created_at
+            );
+          }
+        }
       }
 
       if (!propCols.has("ns_map_json")) {
@@ -1936,6 +2012,29 @@ export class VaultDb {
       .prepare(`SELECT * FROM webdav_locks WHERE canonical_key = ? AND expires_at > ?`)
       .all(canonicalKey, now) as unknown as Array<Record<string, unknown>>;
     return rows.map(toWebDavLockRecord);
+  }
+
+  /**
+   * Returns active pending null-resource locks located directly inside any of the given folder IDs
+   * (canonical_key LIKE 'pending:node:<folderId>/%').
+   */
+  listPendingDescendantWebDavLocks(folderIds: string[]): WebDavLockRecord[] {
+    if (folderIds.length === 0) return [];
+    const now = Date.now();
+    this.purgeExpiredWebDavLocks(now);
+    const results: WebDavLockRecord[] = [];
+    const stmt = this.db.prepare(
+      `SELECT * FROM webdav_locks WHERE canonical_key LIKE ? AND expires_at > ?`
+    );
+    for (const fid of folderIds) {
+      const rows = stmt.all(`pending:node:${fid}/%`, now) as unknown as Array<
+        Record<string, unknown>
+      >;
+      for (const r of rows) {
+        results.push(toWebDavLockRecord(r));
+      }
+    }
+    return results;
   }
 
   /**

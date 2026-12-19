@@ -1455,6 +1455,35 @@ describe("Security, Upgrade Safety, Concurrency, and Data-Integrity Regressions"
     spamForm.append("file", new File(["tiny"], "tiny.txt", { type: "text/plain" }));
     const spamRes = await h.req(jar, "POST", "/api/nodes/upload", { body: spamForm });
     expect(spamRes.status).toBe(400);
+
+    // 17th trailing field (parentId after 16 dummy fields) must be explicitly rejected (400),
+    // must NOT silently overwrite a root file, and must leave ZERO orphan uploading nodes/chunks!
+    const rootProtected = ((await (await h.req(jar, "POST", "/api/nodes/upload?name=protected.txt", { body: Buffer.from("root-safe") })).json()) as { node: { id: string } }).node;
+    const trailing17 = new FormData();
+    trailing17.append("file", new File(["bad-overwrite"], "protected.txt", { type: "text/plain" }));
+    for (let i = 0; i < 16; i++) {
+      trailing17.append(`pad_${i}`, "v");
+    }
+    trailing17.append("parentId", folder.id);
+    const trail17Res = await h.req(jar, "POST", "/api/nodes/upload?overwrite=true", {
+      body: trailing17,
+    });
+    expect(trail17Res.status).toBe(400);
+    expect(await (await h.req(jar, "GET", `/api/nodes/${rootProtected.id}/content`)).text()).toBe(
+      "root-safe"
+    );
+
+    // Oversized trailing fields even when upfront parentId is given -> 400 and clean rollback!
+    const trailingBig = new FormData();
+    trailingBig.append("file", new File(["big-trail"], "oversized-trail.txt", { type: "text/plain" }));
+    for (let i = 0; i < 10; i++) {
+      trailingBig.append(`big_${i}`, "a".repeat(8000)); // > 64 KiB total
+    }
+    const trailBigRes = await h.req(jar, "POST", `/api/nodes/upload?parentId=${folder.id}`, {
+      body: trailingBig,
+    });
+    expect(trailBigRes.status).toBe(400);
+    expect(h.db.listOrphanUploadingNodes(new Date(Date.now() + 60_000).toISOString())).toHaveLength(0);
   });
 
   it("revalidates source access on file-overwrite COPY and prevents mid-COPY overlap & fair-schedules pending deletes", async () => {
@@ -1600,9 +1629,17 @@ describe("Security, Upgrade Safety, Concurrency, and Data-Integrity Regressions"
       oldDb.prepare(`INSERT INTO nodes VALUES (?, ?, NULL, ?, 'file', 'text/plain', ?, 16, 2, ?, 'ready', NULL, ?, ?)`).run(fileId, "u1", "old.txt", p0.byteLength + p1.byteLength, encodeBase64Url(noncePrefix), now, now);
       oldDb.prepare(`INSERT INTO chunks VALUES (?, 0, 'm0', NULL, ?, ?, ?, NULL, NULL)`).run(fileId, whEnc, p0.byteLength, c0.byteLength);
       oldDb.prepare(`INSERT INTO chunks VALUES (?, 1, 'm1', NULL, ?, ?, ?, NULL, NULL)`).run(fileId, whEnc, p1.byteLength, c1.byteLength);
+      const futureExp = Date.now() + 3600_000;
+      oldDb.prepare(`INSERT INTO webdav_locks VALUES (?, ?, ?, 'exclusive', '0', 'alice', ?, ?)`).run(
+        "opaquelocktoken:v2-migrated-lock",
+        "/old.txt",
+        "u1",
+        futureExp,
+        now
+      );
       oldDb.close();
 
-      // Open with v3 VaultDb -> must upgrade cleanly & compute byte_offset = 0 and 16!
+      // Open with v3 VaultDb -> must upgrade cleanly, compute byte_offsets, AND preserve active WebDAV locks!
       const upgraded = new VaultDb(dbPath, MASTER_KEY_BUF);
       const chunks = upgraded.listChunks(fileId, 1);
       expect(chunks).toHaveLength(2);
@@ -1611,6 +1648,10 @@ describe("Security, Upgrade Safety, Concurrency, and Data-Integrity Regressions"
       const rangeChunks = upgraded.listChunksInByteRange(fileId, 1, p0.byteLength + 2, p0.byteLength + 6);
       expect(rangeChunks).toHaveLength(1);
       expect(rangeChunks[0]!.chunkIndex).toBe(1);
+      const migratedLock = upgraded.getWebDavLockByToken("opaquelocktoken:v2-migrated-lock");
+      expect(migratedLock).not.toBeNull();
+      expect(migratedLock!.canonicalKey).toBe(`node:${fileId}`);
+      expect(migratedLock!.principalId).toBe("u1");
       upgraded.close();
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

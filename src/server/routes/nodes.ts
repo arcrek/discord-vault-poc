@@ -9,11 +9,14 @@ import {
   RangeNotSatisfiableError,
   StorageService,
 } from "../services/storage.js";
-import { parseStreamingMultipartFile } from "../utils/multipart.js";
+import { MultipartError, parseStreamingMultipartFile } from "../utils/multipart.js";
 
 function handleFsError(c: { json: (body: unknown, status?: number) => Response }, err: unknown): Response {
   if (err instanceof FsError) {
     return c.json({ error: err.message }, err.status as 400);
+  }
+  if (err instanceof MultipartError) {
+    return c.json({ error: err.message }, 400);
   }
   if (err instanceof QuotaExceededError) {
     return c.json({ error: err.message }, 507);

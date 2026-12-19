@@ -272,12 +272,18 @@ function parsePropElementsFromInnerXml(
   return results;
 }
 
+function extractOpenTagNamespaces(xml: string, localTagName: string): Map<string, string> {
+  const regex = new RegExp(`<(?:[A-Za-z0-9._-]+:)?${localTagName}\\b([^>]*)>`, "i");
+  const m = regex.exec(xml);
+  return m ? extractNamespaces(m[1] ?? "") : new Map<string, string>();
+}
+
 function parsePropfindBody(xmlBody: string): PropfindQuery {
   const trimmed = xmlBody.trim();
   if (!trimmed) {
     return { kind: "allprop" };
   }
-  const rootNs = extractNamespaces(trimmed);
+  const rootNs = extractOpenTagNamespaces(trimmed, "propfind");
   if (/<(?:[A-Za-z0-9._-]+:)?propname\b[^>]*\/?>/i.test(trimmed)) {
     return { kind: "propname" };
   }
@@ -310,7 +316,8 @@ function parseProppatchBody(xmlBody: string): PropPatchOp[] | null {
   if (!/<(?:[A-Za-z0-9._-]+:)?propertyupdate\b/i.test(trimmed)) {
     return null;
   }
-  const rootNs = extractNamespaces(trimmed);
+  // Scope root namespaces strictly to the <propertyupdate> opening tag (never scan nested children!)
+  const rootNs = extractOpenTagNamespaces(trimmed, "propertyupdate");
   const ops: PropPatchOp[] = [];
   const blockRegex =
     /<(?:[A-Za-z0-9._-]+:)?(set|remove)\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z0-9._-]+:)?\1>/gi;
@@ -505,6 +512,11 @@ function buildSharedMountEntries(db: VaultDb, userId: string): SharedMountEntry[
       let candidate = `${share.nodeName} (${share.ownerUsername}-${node.id.slice(0, 8)})`;
       if (usedNames.has(candidate) || literalNameCounts.has(candidate)) {
         candidate = `${share.nodeName} (${share.ownerUsername}-${node.id})`;
+      }
+      let counter = 0;
+      while (usedNames.has(candidate) || literalNameCounts.has(candidate)) {
+        counter += 1;
+        candidate = `${share.nodeName} (${share.ownerUsername}-${node.id}-${counter})`;
       }
       displayName = candidate;
     }
@@ -890,10 +902,25 @@ export function createWebDavRoutes(
     const checkSubtreeLockConflict = (node: NodeRecord): Response | null => {
       if (node.type !== "folder") return null;
       const descendants = db.getSubtreeNodes(node.id);
+      const folderIds: string[] = [];
       for (const d of descendants) {
+        if (d.type === "folder") {
+          folderIds.push(d.id);
+        }
         if (d.id === node.id) continue;
         const descLocked = checkLockConflict(`node:${d.id}`, []);
         if (descLocked) return descLocked;
+      }
+      // Also check pending null-resource locks inside any folder in the subtree!
+      const pendingLocks = db.listPendingDescendantWebDavLocks(folderIds);
+      if (pendingLocks.length > 0) {
+        const provided = new Set(extractIfTokens(c.req.header("if")));
+        for (const lock of pendingLocks) {
+          const isOwnerPrincipal = lock.principalId === user.id || user.role === "admin";
+          if (!provided.has(lock.token) || !isOwnerPrincipal) {
+            return new Response("Locked", { status: 423 });
+          }
+        }
       }
       return null;
     };
@@ -1270,10 +1297,33 @@ export function createWebDavRoutes(
           targetName = dest.leafName;
         }
 
+        const commitLockCheck = (conflict: NodeRecord | null): void => {
+          if (method === "MOVE") {
+            if (checkLockConflict(target.canonicalKey, target.ancestorKeys)) {
+              throw new FsError(423, "Locked");
+            }
+            if (checkSubtreeLockConflict(target.node)) {
+              throw new FsError(423, "Locked");
+            }
+          }
+          if (checkLockConflict(dest.canonicalKey, dest.ancestorKeys)) {
+            throw new FsError(423, "Locked");
+          }
+          if (conflict) {
+            if (checkLockConflict(`node:${conflict.id}`, buildNodeAncestorKeys(db, conflict))) {
+              throw new FsError(423, "Locked");
+            }
+            if (checkSubtreeLockConflict(conflict)) {
+              throw new FsError(423, "Locked");
+            }
+          }
+        };
+
         if (method === "MOVE") {
           const moved = await fsService.moveNode(user.id, target.node.id, targetParentId, {
             newName: targetName,
             overwrite,
+            extraCommitCheck: commitLockCheck,
           });
           if (dest.kind === "missing") {
             db.migratePendingWebDavLockToNode(dest.canonicalKey, `node:${moved.node.id}`);
@@ -1292,6 +1342,7 @@ export function createWebDavRoutes(
           const copied = await fsService.copyNode(user.id, target.node.id, targetParentId, {
             newName: targetName,
             overwrite,
+            extraCommitCheck: commitLockCheck,
           });
           if (dest.kind === "missing") {
             db.migratePendingWebDavLockToNode(dest.canonicalKey, `node:${copied.node.id}`);

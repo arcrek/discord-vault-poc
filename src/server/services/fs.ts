@@ -393,7 +393,16 @@ export class FsService {
 
     let finalParentId = input.parentId;
     if (input.resolveTrailingParentId) {
-      finalParentId = await input.resolveTrailingParentId();
+      try {
+        finalParentId = await input.resolveTrailingParentId();
+      } catch (err) {
+        this.db.transaction(() => {
+          this.db.enqueueSubtreeChunksForDelete(nodeId);
+          this.db.deleteNodeRow(nodeId);
+        });
+        await this.storage.drainPendingDiscordDeletes();
+        throw err;
+      }
     }
 
     let finalOwnerId = ownerId;
@@ -507,7 +516,11 @@ export class FsService {
     actorUserId: string,
     nodeId: string,
     targetParentId: string | null,
-    options: { newName?: string; overwrite?: boolean } = {}
+    options: {
+      newName?: string;
+      overwrite?: boolean;
+      extraCommitCheck?: (conflict: NodeRecord | null) => void;
+    } = {}
   ): Promise<{ node: NodeDto; overwritten: boolean }> {
     const { node, permission } = this.assertWrite(actorUserId, nodeId);
     if (node.trashedAt !== null) {
@@ -555,6 +568,9 @@ export class FsService {
       }
 
       const conflict = this.db.findActiveChildByName(freshTargetOwnerId, targetParentId, finalName);
+      if (options.extraCommitCheck) {
+        options.extraCommitCheck(conflict && conflict.id !== freshNode.id ? conflict : null);
+      }
       if (conflict && conflict.id !== freshNode.id) {
         if (!options.overwrite) {
           throw new FsError(409, `An item named '${finalName}' already exists at destination`);
@@ -600,7 +616,11 @@ export class FsService {
     actorUserId: string,
     nodeId: string,
     targetParentId: string | null,
-    options: { newName?: string; overwrite?: boolean } = {}
+    options: {
+      newName?: string;
+      overwrite?: boolean;
+      extraCommitCheck?: (conflict: NodeRecord | null) => void;
+    } = {}
   ): Promise<{ node: NodeDto; overwritten: boolean }> {
     const { node: source } = this.assertRead(actorUserId, nodeId);
     if (source.trashedAt !== null) {
@@ -694,6 +714,10 @@ export class FsService {
           if (freshSource.trashedAt !== null) {
             throw new FsError(404, "Source item is no longer available");
           }
+          if (options.extraCommitCheck) {
+            const freshConflict = this.db.getNode(existingConflict.id);
+            options.extraCommitCheck(freshConflict);
+          }
         },
       });
       return { node: res.node, overwritten: true };
@@ -747,6 +771,9 @@ export class FsService {
           .reduce((acc, n) => acc + n.size, 0);
 
         const currentConflict = this.db.findActiveChildByName(targetOwnerId, targetParentId, finalName);
+        if (options.extraCommitCheck) {
+          options.extraCommitCheck(currentConflict);
+        }
         let freedBytes = 0;
 
         if (currentConflict) {

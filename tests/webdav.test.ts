@@ -1024,5 +1024,55 @@ describe("WebDAV /dav/_Shared/ Virtual Namespace", () => {
       contents.add(await r.text());
     }
     expect(contents).toEqual(new Set(["ALICE_X", "ALICE_LITERAL", "BOB_X"]));
+
+    // 6. Pending descendant lock inside DstCol2 blocks parent COPY overwrite (423)!
+    expect((await h.dav("MKCOL", "/dav/DstCol2", { auth: aliceAuth })).status).toBe(201);
+    const pendDescLock = await h.dav("LOCK", "/dav/DstCol2/future-child.txt", {
+      auth: aliceAuth,
+      body: `<?xml version="1.0" encoding="utf-8"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>`,
+    });
+    expect(pendDescLock.status).toBe(200);
+    expect(
+      (
+        await h.dav("COPY", "/dav/SrcCol", {
+          auth: aliceAuth,
+          headers: { Destination: "/dav/DstCol2", Overwrite: "T" },
+        })
+      ).status
+    ).toBe(423);
+
+    // 7. Nested namespace rebinding does NOT clobber outer inherited xmlns:Z="urn:one"
+    const rebindPatch = await h.dav("PROPPATCH", "/dav/orig.txt", {
+      auth: aliceAuth,
+      body: `<?xml version="1.0" encoding="utf-8"?>
+        <D:propertyupdate xmlns:D="DAV:" xmlns:A="http://a.example/" xmlns:Z="urn:one">
+          <D:set><D:prop><A:rebind><Z:first/><Z:second xmlns:Z="urn:two"/></A:rebind></D:prop></D:set>
+        </D:propertyupdate>`,
+    });
+    expect(rebindPatch.status).toBe(207);
+    const rebindPf = await h.dav("PROPFIND", "/dav/orig.txt", {
+      auth: aliceAuth,
+      headers: { Depth: "0" },
+      body: `<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:" xmlns:A="http://a.example/"><D:prop><A:rebind/></D:prop></D:propfind>`,
+    });
+    const rebindXml = await rebindPf.text();
+    expect(rebindXml).toContain('xmlns:Z="urn:one"');
+    expect(rebindXml).toContain('<Z:first/><Z:second xmlns:Z="urn:two"/>');
+
+    // 8. Reserving owner, shortened UUID, AND full UUID literal names in _Shared still yields strictly distinct hrefs!
+    const axShortName = `x (alice-${ax.id.slice(0, 8)})`;
+    const axFullName = `x (alice-${ax.id})`;
+    const axRes1 = ((await (await h.api(aliceJar, "POST", `/api/nodes/upload?name=${encodeURIComponent(axShortName)}`, { body: Buffer.from("RES_SHORT") })).json()) as { node: { id: string } }).node;
+    const axRes2 = ((await (await h.api(aliceJar, "POST", `/api/nodes/upload?name=${encodeURIComponent(axFullName)}`, { body: Buffer.from("RES_FULL") })).json()) as { node: { id: string } }).node;
+    await h.api(aliceJar, "POST", "/api/shares/internal", { json: { nodeId: axRes1.id, username: "guest", permission: "read" } });
+    await h.api(aliceJar, "POST", "/api/shares/internal", { json: { nodeId: axRes2.id, username: "guest", permission: "read" } });
+
+    const sharedPf2 = await h.dav("PROPFIND", "/dav/_Shared/", { auth: guestAuth, headers: { Depth: "1" } });
+    const sharedXml2 = await sharedPf2.text();
+    const hrefs2 = Array.from(sharedXml2.matchAll(/<D:href>([^<]+)<\/D:href>/g))
+      .map((m) => m[1]!)
+      .filter((href) => href.startsWith("/dav/_Shared/") && href !== "/dav/_Shared/" && href !== "/dav/_Shared/locked.txt");
+    expect(hrefs2).toHaveLength(5);
+    expect(new Set(hrefs2).size).toBe(5);
   });
 });
