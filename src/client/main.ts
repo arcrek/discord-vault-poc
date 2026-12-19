@@ -1,4 +1,6 @@
 import {
+  DEFAULT_RANDOM_MIN_CHUNK_BYTES,
+  DISCORD_STANDARD_MAX_CHUNK_BYTES,
   computeTotalChunks,
   decodeBase64Url,
   deriveFileKey,
@@ -7,8 +9,11 @@ import {
   generateMasterKey,
   generateNoncePrefix,
   MASTER_KEY_BYTES,
+  planFixedChunks,
+  planRandomChunks,
 } from "../shared/crypto";
 import type {
+  ChunkMode,
   ChunkUploadResponse,
   DeleteFileResponse,
   FileDetailResponse,
@@ -264,16 +269,52 @@ const els = {
 interface ViewerState {
   fileId: string;
   file: FileMetadata | null;
+  chunkSizes: number[];
   keyBase64Url: string | null;
   chunksFetched: number;
   resignedCount: number;
   unsubscribeChunkEvents: (() => void) | null;
 }
 
+interface ParsedChunkPreset {
+  mode: ChunkMode;
+  minBytes: number;
+  maxBytes: number;
+}
+
+function parseChunkPreset(raw: string): ParsedChunkPreset | null {
+  const randomMatch = /^random:(\d+)-(\d+)$/.exec(raw);
+  if (randomMatch) {
+    const minBytes = Number.parseInt(randomMatch[1]!, 10);
+    const maxBytes = Number.parseInt(randomMatch[2]!, 10);
+    if (Number.isInteger(minBytes) && Number.isInteger(maxBytes) && minBytes > 0 && maxBytes >= minBytes) {
+      return { mode: "random", minBytes, maxBytes };
+    }
+    return null;
+  }
+  const fixedMatch = /^fixed:(\d+)$/.exec(raw);
+  if (fixedMatch) {
+    const size = Number.parseInt(fixedMatch[1]!, 10);
+    if (Number.isInteger(size) && size > 0) {
+      return { mode: "fixed", minBytes: size, maxBytes: size };
+    }
+    return null;
+  }
+  if (/^\d+$/.test(raw)) {
+    const size = Number.parseInt(raw, 10);
+    if (Number.isInteger(size) && size > 0) {
+      return { mode: "fixed", minBytes: size, maxBytes: size };
+    }
+  }
+  return null;
+}
+
 let appConfig: PublicConfigResponse = {
   poolSize: 0,
-  defaultChunkSizeBytes: 4 * 1024 * 1024,
-  maxChunkSizeBytes: 8 * 1024 * 1024,
+  defaultChunkSizeBytes: DISCORD_STANDARD_MAX_CHUNK_BYTES,
+  defaultMinChunkSizeBytes: DEFAULT_RANDOM_MIN_CHUNK_BYTES,
+  maxChunkSizeBytes: DISCORD_STANDARD_MAX_CHUNK_BYTES,
+  defaultRandomizeChunks: true,
 };
 
 let lastUploadedTarget: { fileId: string; keyBase64Url: string } | null = null;
@@ -368,13 +409,15 @@ async function loadPublicConfig(): Promise<void> {
     els.poolStatusPill.textContent = `Pool: ${appConfig.poolSize} webhook${appConfig.poolSize === 1 ? "" : "s"}`;
     els.poolStatusPill.className = appConfig.poolSize > 0 ? "status-pill ok" : "status-pill warn";
 
-    // Select default chunk size matching server config when available
-    const defaultValue = String(appConfig.defaultChunkSizeBytes);
+    // Disable presets exceeding server maxChunkSizeBytes and select server default preset
+    const defaultValue = appConfig.defaultRandomizeChunks
+      ? `random:${appConfig.defaultMinChunkSizeBytes}-${appConfig.defaultChunkSizeBytes}`
+      : `fixed:${appConfig.defaultChunkSizeBytes}`;
     let matched = false;
     for (const opt of Array.from(els.chunkSizeSelect.options)) {
-      const val = Number.parseInt(opt.value, 10);
-      opt.disabled = val > appConfig.maxChunkSizeBytes;
-      if (opt.value === defaultValue) {
+      const parsed = parseChunkPreset(opt.value);
+      opt.disabled = !parsed || parsed.maxBytes > appConfig.maxChunkSizeBytes;
+      if (opt.value === defaultValue && !opt.disabled) {
         matched = true;
       }
     }
@@ -386,7 +429,9 @@ async function loadPublicConfig(): Promise<void> {
     ) {
       const customOpt = document.createElement("option");
       customOpt.value = defaultValue;
-      customOpt.textContent = `${formatBytes(appConfig.defaultChunkSizeBytes)} (mặc định)`;
+      customOpt.textContent = appConfig.defaultRandomizeChunks
+        ? `Random ${formatBytes(appConfig.defaultMinChunkSizeBytes)} – ${formatBytes(appConfig.defaultChunkSizeBytes)} (mặc định)`
+        : `Cố định ${formatBytes(appConfig.defaultChunkSizeBytes)} (mặc định)`;
       els.chunkSizeSelect.appendChild(customOpt);
       els.chunkSizeSelect.value = defaultValue;
     }
@@ -414,10 +459,22 @@ function updateSelectedFileLabel(): void {
       "Chưa chọn tệp nào — chọn tệp từ máy hoặc kéo thả vào đây.";
     return;
   }
-  const chunkSize = Number.parseInt(els.chunkSizeSelect.value, 10) || appConfig.defaultChunkSizeBytes;
-  const totalChunks = computeTotalChunks(file.size, chunkSize);
+  const preset = parseChunkPreset(els.chunkSizeSelect.value) ?? {
+    mode: "random" as ChunkMode,
+    minBytes: appConfig.defaultMinChunkSizeBytes,
+    maxBytes: appConfig.defaultChunkSizeBytes,
+  };
   const mime = inferMimeType(file);
-  els.selectedFileInfo.textContent = `${file.name} · ${formatBytes(file.size)} · ${mime} · ${totalChunks} chunk${totalChunks > 1 ? "s" : ""}`;
+  if (preset.mode === "random") {
+    const minChunks = computeTotalChunks(file.size, preset.maxBytes);
+    const maxChunks = computeTotalChunks(file.size, preset.minBytes);
+    const chunkRange = minChunks === maxChunks ? `${minChunks}` : `${minChunks}–${maxChunks}`;
+    els.selectedFileInfo.textContent =
+      `${file.name} · ${formatBytes(file.size)} · ${mime} · Random ${formatBytes(preset.minBytes)}–${formatBytes(preset.maxBytes)} (~${chunkRange} chunks)`;
+  } else {
+    const totalChunks = computeTotalChunks(file.size, preset.maxBytes);
+    els.selectedFileInfo.textContent = `${file.name} · ${formatBytes(file.size)} · ${mime} · ${totalChunks} chunk${totalChunks > 1 ? "s" : ""}`;
+  }
 }
 
 async function handleUpload(): Promise<void> {
@@ -447,8 +504,8 @@ async function handleUpload(): Promise<void> {
     }
   }
 
-  const chunkSize = Number.parseInt(els.chunkSizeSelect.value, 10);
-  if (!Number.isInteger(chunkSize) || chunkSize <= 0 || chunkSize > appConfig.maxChunkSizeBytes) {
+  const preset = parseChunkPreset(els.chunkSizeSelect.value);
+  if (!preset || preset.maxBytes > appConfig.maxChunkSizeBytes) {
     setUploadError(`Kích thước chunk vượt quá giới hạn (${formatBytes(appConfig.maxChunkSizeBytes)}).`);
     return;
   }
@@ -460,11 +517,15 @@ async function handleUpload(): Promise<void> {
   els.uploadProgress.classList.remove("hidden");
   els.uploadProgressBar.style.width = "0%";
   els.uploadProgressPct.textContent = "0%";
-  els.uploadProgressLabel.textContent = "Sinh khóa AES-256-GCM cục bộ & khởi tạo phiên…";
+  els.uploadProgressLabel.textContent = "Sinh khóa AES-256-GCM cục bộ & lập lịch chunk…";
   els.uploadProgressDetail.textContent = "";
 
   try {
-    const totalChunks = computeTotalChunks(file.size, chunkSize);
+    const plannedChunks =
+      preset.mode === "random"
+        ? planRandomChunks(file.size, preset.minBytes, preset.maxBytes)
+        : planFixedChunks(file.size, preset.maxBytes);
+    const totalChunks = plannedChunks.length;
     const mimeType = inferMimeType(file);
 
     // Zero-knowledge: masterKey stays STRICTLY in browser memory / #k= fragment / localStorage
@@ -477,10 +538,11 @@ async function handleUpload(): Promise<void> {
       name: file.name,
       mimeType,
       size: file.size,
-      chunkSize,
+      chunkSize: preset.maxBytes,
       totalChunks,
       noncePrefix: noncePrefixBase64Url,
       webhookMode,
+      chunkMode: preset.mode,
       ...(webhookMode === "byo" ? { webhookUrl: byoUrl } : {}),
     };
 
@@ -498,11 +560,12 @@ async function handleUpload(): Promise<void> {
     const { fileId } = initData;
     const fileKey = await deriveFileKey(masterKey, fileId);
 
-    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
-      const start = chunkIndex * chunkSize;
-      const end = Math.min(file.size, start + chunkSize);
+    for (const planned of plannedChunks) {
+      const { chunkIndex, offset: start, plaintextSize } = planned;
+      const end = start + plaintextSize;
 
-      els.uploadProgressLabel.textContent = `Đang mã hóa & tải chunk ${chunkIndex + 1}/${totalChunks}…`;
+      els.uploadProgressLabel.textContent =
+        `Đang mã hóa & tải chunk ${chunkIndex + 1}/${totalChunks} (${formatBytes(plaintextSize)})…`;
 
       const sliceBuffer = await file.slice(start, end).arrayBuffer();
       const plaintext = new Uint8Array(sliceBuffer);
@@ -512,6 +575,8 @@ async function handleUpload(): Promise<void> {
         chunkIndex,
         totalChunks,
         isFinal: chunkIndex === totalChunks - 1,
+        chunkByteOffset: start,
+        plaintextSize,
       });
 
       const chunkRes = await fetch(
@@ -820,7 +885,11 @@ function renderMediaPreview(file: FileMetadata): void {
   els.mediaStage.appendChild(card);
 }
 
-async function activateViewerKey(file: FileMetadata, keyBase64Url: string): Promise<void> {
+async function activateViewerKey(
+  file: FileMetadata,
+  chunkSizes: number[],
+  keyBase64Url: string
+): Promise<void> {
   if (!isValidKeyBase64Url(keyBase64Url)) {
     setViewerStatus("Khóa giải mã không hợp lệ (cần đúng 32 byte Base64URL).", "error");
     els.manualKeyBox.classList.remove("hidden");
@@ -838,7 +907,7 @@ async function activateViewerKey(file: FileMetadata, keyBase64Url: string): Prom
   setViewerStatus("Đang nạp khóa vào Service Worker…", "info");
 
   try {
-    await registerFileForStreaming(file, keyBase64Url);
+    await registerFileForStreaming(file, chunkSizes, keyBase64Url);
     els.swStatusPill.textContent = "SW: Active";
     els.swStatusPill.className = "status-pill ok";
 
@@ -872,6 +941,7 @@ async function openViewerPage(fileId: string): Promise<void> {
   const state: ViewerState = {
     fileId,
     file: null,
+    chunkSizes: [],
     keyBase64Url: null,
     chunksFetched: 0,
     resignedCount: 0,
@@ -897,12 +967,21 @@ async function openViewerPage(fileId: string): Promise<void> {
       return;
     }
 
-    const { file } = detail;
+    const { file, chunks } = detail;
+    const sortedChunks = [...chunks].sort((a, b) => a.chunkIndex - b.chunkIndex);
+    const chunkSizes = sortedChunks.map((ch) => ch.plaintextSize);
     state.file = file;
+    state.chunkSizes = chunkSizes;
+    const minChunk = chunkSizes.length > 0 ? Math.min(...chunkSizes) : file.chunkSize;
+    const maxChunk = chunkSizes.length > 0 ? Math.max(...chunkSizes) : file.chunkSize;
+    const chunkDesc =
+      minChunk === maxChunk
+        ? `${file.totalChunks} chunks × ${formatBytes(maxChunk)}`
+        : `${file.totalChunks} chunks (${formatBytes(minChunk)}–${formatBytes(maxChunk)})`;
     els.viewerFilename.textContent = file.name;
     els.viewerMeta.textContent =
       `id: ${file.id} · ${formatBytes(file.size)} · ${file.mimeType} · ` +
-      `${file.totalChunks} chunks × ${formatBytes(file.chunkSize)} · ${file.webhookMode.toUpperCase()}`;
+      `${chunkDesc} · ${file.webhookMode.toUpperCase()}`;
     els.viewerModeBadge.textContent = `AES-256-GCM · ${file.status.toUpperCase()}`;
     els.totalChunksCount.textContent = String(file.totalChunks);
 
@@ -921,7 +1000,7 @@ async function openViewerPage(fileId: string): Promise<void> {
       return;
     }
 
-    await activateViewerKey(file, resolvedKey);
+    await activateViewerKey(file, chunkSizes, resolvedKey);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     els.viewerFilename.textContent = "Không tìm thấy tệp";
@@ -935,7 +1014,7 @@ async function handleDownloadDecrypted(): Promise<void> {
     return;
   }
 
-  const { file, keyBase64Url } = currentViewer;
+  const { file, chunkSizes, keyBase64Url } = currentViewer;
   els.downloadBtn.disabled = true;
   els.downloadProgress.classList.remove("hidden");
   els.downloadProgressBar.style.width = "0%";
@@ -945,6 +1024,7 @@ async function handleDownloadDecrypted(): Promise<void> {
   try {
     const blob = await downloadDecryptedFile(
       file,
+      chunkSizes,
       keyBase64Url,
       (done, total) => {
         const pct = Math.round((done / total) * 100);
@@ -1096,7 +1176,7 @@ function bindEvents(): void {
       setViewerStatus("Vui lòng dán khóa giải mã.", "error");
       return;
     }
-    void activateViewerKey(currentViewer.file, extracted);
+    void activateViewerKey(currentViewer.file, currentViewer.chunkSizes, extracted);
   });
 
   els.manualKeyInput.addEventListener("keydown", (e) => {

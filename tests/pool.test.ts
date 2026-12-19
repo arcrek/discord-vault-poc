@@ -14,6 +14,7 @@ import type {
 import { createApp } from "../src/server/app.js";
 import {
   DEFAULT_CHUNK_SIZE_BYTES,
+  DEFAULT_MIN_CHUNK_SIZE_BYTES,
   MAX_CHUNK_SIZE_BYTES,
   loadConfig,
   type ServerConfig,
@@ -179,6 +180,7 @@ function makeTestConfig(webhookUrls: string[]): ServerConfig {
     port: 0,
     host: "127.0.0.1",
     chunkSizeBytes: 1024,
+    minChunkSizeBytes: 256,
     maxChunkSizeBytes: MAX_CHUNK_SIZE_BYTES,
     dbPath: ":memory:",
     webhookUrls,
@@ -812,5 +814,100 @@ describe("DiscordVault Backend, Pool, Proxy, and Security", () => {
       body: new Uint8Array(80),
     });
     expect(overwriteRes.status).toBe(409);
+  });
+
+  it("supports standard-server 9.5 MiB max defaults, random chunk mode, and plaintext size reconciliation on /complete", async () => {
+    const harness = createMockDiscordHarness();
+    const db = createTestDb();
+    const defaultCfg: ServerConfig = {
+      port: 0,
+      host: "127.0.0.1",
+      chunkSizeBytes: DEFAULT_CHUNK_SIZE_BYTES,
+      minChunkSizeBytes: DEFAULT_MIN_CHUNK_SIZE_BYTES,
+      maxChunkSizeBytes: MAX_CHUNK_SIZE_BYTES,
+      dbPath: ":memory:",
+      webhookUrls: [WEBHOOK_A],
+    };
+    const app = createApp({
+      config: defaultCfg,
+      db,
+      pool: new WebhookPool([WEBHOOK_A]),
+      discord: new DiscordClient({ fetchImpl: harness.fetchImpl }),
+    });
+
+    const cfgRes = await app.request("/api/config");
+    expect(cfgRes.status).toBe(200);
+    const publicCfg = (await cfgRes.json()) as PublicConfigResponse;
+    expect(publicCfg.defaultChunkSizeBytes).toBe(9_961_472);
+    expect(publicCfg.maxChunkSizeBytes).toBe(9_961_472);
+    expect(publicCfg.defaultMinChunkSizeBytes).toBe(2_097_152);
+    expect(publicCfg.defaultRandomizeChunks).toBe(true);
+
+    // Initialize random-chunk upload (total 150 bytes split unevenly across 3 chunks: 40 + 75 + 35)
+    const initRes = await app.request("/api/files/init", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "variable.bin",
+        mimeType: "application/octet-stream",
+        size: 150,
+        chunkSize: 100, // max ceiling
+        totalChunks: 3,
+        chunkMode: "random",
+        noncePrefix: encodeBase64Url(generateNoncePrefix()),
+        webhookMode: "pool",
+      }),
+    });
+    expect(initRes.status).toBe(201);
+    const { fileId } = (await initRes.json()) as FileInitResponse;
+
+    const sizes = [40, 75, 35];
+    for (let i = 0; i < sizes.length; i++) {
+      const res = await app.request(`/api/files/${fileId}/chunks/${i}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: new Uint8Array(sizes[i]! + 16),
+      });
+      expect(res.status).toBe(201);
+    }
+
+    const completeRes = await app.request(`/api/files/${fileId}/complete`, { method: "POST" });
+    expect(completeRes.status).toBe(200);
+
+    const detailRes = await app.request(`/api/files/${fileId}`);
+    expect(detailRes.status).toBe(200);
+    const detail = (await detailRes.json()) as FileDetailResponse;
+    expect(detail.chunks.map((c) => c.plaintextSize)).toEqual([40, 75, 35]);
+
+    // Verify /complete rejects mismatched total plaintext sum
+    const mismatchInit = await app.request("/api/files/init", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "mismatch.bin",
+        mimeType: "application/octet-stream",
+        size: 150,
+        chunkSize: 100,
+        totalChunks: 2,
+        chunkMode: "random",
+        noncePrefix: encodeBase64Url(generateNoncePrefix()),
+        webhookMode: "pool",
+      }),
+    });
+    expect(mismatchInit.status).toBe(201);
+    const { fileId: badId } = (await mismatchInit.json()) as FileInitResponse;
+
+    await app.request(`/api/files/${badId}/chunks/0`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: new Uint8Array(50 + 16),
+    });
+    await app.request(`/api/files/${badId}/chunks/1`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: new Uint8Array(50 + 16), // sum=100 != 150
+    });
+    const badComplete = await app.request(`/api/files/${badId}/complete`, { method: "POST" });
+    expect(badComplete.status).toBe(400);
   });
 });

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_RANDOM_MIN_CHUNK_BYTES,
+  DISCORD_STANDARD_MAX_CHUNK_BYTES,
   GCM_TAG_BYTES,
   computeTotalChunks,
   decodeBase64Url,
@@ -10,10 +12,18 @@ import {
   generateMasterKey,
   generateNoncePrefix,
   planChunksForByteRange,
+  planChunksForVariableByteRange,
+  planRandomChunks,
   sha256Hex,
 } from "../src/shared/crypto.js";
 
 describe("Chunked AES-256-GCM crypto engine", () => {
+  it("exports safe defaults for standard unboosted Discord servers (2 MiB .. 9.5 MiB)", () => {
+    expect(DISCORD_STANDARD_MAX_CHUNK_BYTES).toBe(9_961_472);
+    expect(DEFAULT_RANDOM_MIN_CHUNK_BYTES).toBe(2_097_152);
+    expect(DISCORD_STANDARD_MAX_CHUNK_BYTES + GCM_TAG_BYTES).toBeLessThan(10 * 1024 * 1024);
+  });
+
   it("round-trips a multi-chunk payload with identical SHA-256 and supports random-access decryption", async () => {
     const fileId = "file-roundtrip-001";
     const chunkSize = 64 * 1024; // 64 KiB
@@ -44,24 +54,28 @@ describe("Chunked AES-256-GCM crypto engine", () => {
         chunkIndex: i,
         totalChunks,
         isFinal: i === totalChunks - 1,
+        chunkByteOffset: start,
+        plaintextSize: plain.byteLength,
       });
       expect(cipher.byteLength).toBe(plain.byteLength + GCM_TAG_BYTES);
-      // Ciphertext must not equal plaintext
       expect(Buffer.compare(cipher.subarray(0, plain.byteLength), plain)).not.toBe(0);
       encryptedChunks.push(cipher);
     }
 
-    // Reassemble all chunks
     const decrypted = new Uint8Array(totalSize);
     for (let i = 0; i < totalChunks; i++) {
+      const start = i * chunkSize;
+      const plainSize = Math.min(chunkSize, totalSize - start);
       const plain = await decryptChunk(fileKey, encryptedChunks[i]!, {
         fileId,
         noncePrefix,
         chunkIndex: i,
         totalChunks,
         isFinal: i === totalChunks - 1,
+        chunkByteOffset: start,
+        plaintextSize: plainSize,
       });
-      decrypted.set(plain, i * chunkSize);
+      decrypted.set(plain, start);
     }
 
     expect(await sha256Hex(decrypted)).toBe(await sha256Hex(original));
@@ -80,6 +94,8 @@ describe("Chunked AES-256-GCM crypto engine", () => {
         chunkIndex: plan.chunkIndex,
         totalChunks,
         isFinal: plan.chunkIndex === totalChunks - 1,
+        chunkByteOffset: plan.chunkStartOffset,
+        plaintextSize: plan.chunkPlaintextSize,
       });
       rangeChunks.push(plain.subarray(plan.sliceStartInChunk, plan.sliceEndInChunk));
     }
@@ -90,6 +106,94 @@ describe("Chunked AES-256-GCM crypto engine", () => {
       offset += part.byteLength;
     }
     expect(sliced).toEqual(original.subarray(rangeStart, rangeEnd + 1));
+  });
+
+  it("plans variable randomized chunks, round-trips SHA-256, and binary-searches byte ranges accurately", async () => {
+    const fileId = "file-random-chunks-001";
+    const totalSize = 350_000;
+    const minChunk = 30_000;
+    const maxChunk = 90_000;
+    const original = new Uint8Array(totalSize);
+    for (let i = 0; i < totalSize; i++) {
+      original[i] = (i * 19 + 7) & 0xff;
+    }
+
+    // Deterministic PRNG for reproducible varied sizes
+    let seed = 42;
+    const rng = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 0x100000000;
+    };
+
+    const plan = planRandomChunks(totalSize, minChunk, maxChunk, rng);
+    expect(plan.length).toBeGreaterThanOrEqual(4);
+    expect(new Set(plan.map((p) => p.plaintextSize)).size).toBeGreaterThanOrEqual(3);
+
+    // Every chunk within [minChunk, maxChunk], contiguous offsets, exact sum
+    let expectedOffset = 0;
+    for (const p of plan) {
+      expect(p.offset).toBe(expectedOffset);
+      expect(p.plaintextSize).toBeGreaterThanOrEqual(minChunk);
+      expect(p.plaintextSize).toBeLessThanOrEqual(maxChunk);
+      expectedOffset += p.plaintextSize;
+    }
+    expect(expectedOffset).toBe(totalSize);
+
+    const fileKey = await deriveFileKey(generateMasterKey(), fileId);
+    const noncePrefix = generateNoncePrefix();
+    const cipherChunks: Uint8Array[] = [];
+
+    for (const p of plan) {
+      const plain = original.subarray(p.offset, p.offset + p.plaintextSize);
+      const cipher = await encryptChunk(fileKey, plain, {
+        fileId,
+        noncePrefix,
+        chunkIndex: p.chunkIndex,
+        totalChunks: plan.length,
+        isFinal: p.chunkIndex === plan.length - 1,
+        chunkByteOffset: p.offset,
+        plaintextSize: p.plaintextSize,
+      });
+      cipherChunks.push(cipher);
+    }
+
+    // Binary-search arbitrary mid-file range spanning multiple uneven chunks
+    const chunkSizes = plan.map((p) => p.plaintextSize);
+    const rangeStart = plan[1]!.offset + 1234;
+    const rangeEnd = plan[plan.length - 2]!.offset + 4321;
+    const slicePlans = planChunksForVariableByteRange(chunkSizes, rangeStart, rangeEnd);
+    expect(slicePlans.length).toBeGreaterThanOrEqual(2);
+
+    const out = new Uint8Array(rangeEnd - rangeStart + 1);
+    let cursor = 0;
+    for (const sp of slicePlans) {
+      const plain = await decryptChunk(fileKey, cipherChunks[sp.chunkIndex]!, {
+        fileId,
+        noncePrefix,
+        chunkIndex: sp.chunkIndex,
+        totalChunks: plan.length,
+        isFinal: sp.chunkIndex === plan.length - 1,
+        chunkByteOffset: sp.chunkStartOffset,
+        plaintextSize: sp.chunkPlaintextSize,
+      });
+      const sub = plain.subarray(sp.sliceStartInChunk, sp.sliceEndInChunk);
+      out.set(sub, cursor);
+      cursor += sub.byteLength;
+    }
+    expect(out).toEqual(original.subarray(rangeStart, rangeEnd + 1));
+
+    // Tampering chunkByteOffset or plaintextSize in AAD must fail authentication
+    await expect(
+      decryptChunk(fileKey, cipherChunks[1]!, {
+        fileId,
+        noncePrefix,
+        chunkIndex: 1,
+        totalChunks: plan.length,
+        isFinal: false,
+        chunkByteOffset: plan[1]!.offset + 1,
+        plaintextSize: plan[1]!.plaintextSize,
+      })
+    ).rejects.toThrow();
   });
 
   it("fails authentication when a single byte of ciphertext is tampered", async () => {
@@ -104,6 +208,8 @@ describe("Chunked AES-256-GCM crypto engine", () => {
       chunkIndex: 0,
       totalChunks: 1,
       isFinal: true,
+      chunkByteOffset: 0,
+      plaintextSize: plaintext.byteLength,
     });
 
     const tampered = new Uint8Array(ciphertext);
@@ -116,6 +222,8 @@ describe("Chunked AES-256-GCM crypto engine", () => {
         chunkIndex: 0,
         totalChunks: 1,
         isFinal: true,
+        chunkByteOffset: 0,
+        plaintextSize: plaintext.byteLength,
       })
     ).rejects.toThrow();
   });
@@ -124,23 +232,28 @@ describe("Chunked AES-256-GCM crypto engine", () => {
     const fileId = "file-reorder-001";
     const fileKey = await deriveFileKey(generateMasterKey(), fileId);
     const noncePrefix = generateNoncePrefix();
+    const p0 = new TextEncoder().encode("chunk-0");
+    const p1 = new TextEncoder().encode("chunk-1");
 
-    const c0 = await encryptChunk(fileKey, new TextEncoder().encode("chunk-0"), {
+    const c0 = await encryptChunk(fileKey, p0, {
       fileId,
       noncePrefix,
       chunkIndex: 0,
       totalChunks: 2,
       isFinal: false,
+      chunkByteOffset: 0,
+      plaintextSize: p0.byteLength,
     });
-    const c1 = await encryptChunk(fileKey, new TextEncoder().encode("chunk-1"), {
+    const c1 = await encryptChunk(fileKey, p1, {
       fileId,
       noncePrefix,
       chunkIndex: 1,
       totalChunks: 2,
       isFinal: true,
+      chunkByteOffset: p0.byteLength,
+      plaintextSize: p1.byteLength,
     });
 
-    // Supplying c1 in slot 0 must fail
     await expect(
       decryptChunk(fileKey, c1, {
         fileId,
@@ -148,10 +261,11 @@ describe("Chunked AES-256-GCM crypto engine", () => {
         chunkIndex: 0,
         totalChunks: 2,
         isFinal: false,
+        chunkByteOffset: 0,
+        plaintextSize: p0.byteLength,
       })
     ).rejects.toThrow();
 
-    // Supplying c0 in slot 1 must fail
     await expect(
       decryptChunk(fileKey, c0, {
         fileId,
@@ -159,6 +273,8 @@ describe("Chunked AES-256-GCM crypto engine", () => {
         chunkIndex: 1,
         totalChunks: 2,
         isFinal: true,
+        chunkByteOffset: p0.byteLength,
+        plaintextSize: p1.byteLength,
       })
     ).rejects.toThrow();
   });
@@ -167,16 +283,18 @@ describe("Chunked AES-256-GCM crypto engine", () => {
     const fileId = "file-truncate-001";
     const fileKey = await deriveFileKey(generateMasterKey(), fileId);
     const noncePrefix = generateNoncePrefix();
+    const p0 = new TextEncoder().encode("chunk-0");
 
-    const c0 = await encryptChunk(fileKey, new TextEncoder().encode("chunk-0"), {
+    const c0 = await encryptChunk(fileKey, p0, {
       fileId,
       noncePrefix,
       chunkIndex: 0,
       totalChunks: 2,
       isFinal: false,
+      chunkByteOffset: 0,
+      plaintextSize: p0.byteLength,
     });
 
-    // Attacker claims totalChunks=1 and isFinal=true to silently drop chunk 1
     await expect(
       decryptChunk(fileKey, c0, {
         fileId,
@@ -184,6 +302,8 @@ describe("Chunked AES-256-GCM crypto engine", () => {
         chunkIndex: 0,
         totalChunks: 1,
         isFinal: true,
+        chunkByteOffset: 0,
+        plaintextSize: p0.byteLength,
       })
     ).rejects.toThrow();
   });
@@ -192,17 +312,20 @@ describe("Chunked AES-256-GCM crypto engine", () => {
     const masterKey = generateMasterKey();
     const otherKey = generateMasterKey();
     const noncePrefix = generateNoncePrefix();
+    const plain = new TextEncoder().encode("hello");
 
     const keyA = await deriveFileKey(masterKey, "file-A");
     const keyB = await deriveFileKey(masterKey, "file-B");
     const wrongKey = await deriveFileKey(otherKey, "file-A");
 
-    const cipher = await encryptChunk(keyA, new TextEncoder().encode("hello"), {
+    const cipher = await encryptChunk(keyA, plain, {
       fileId: "file-A",
       noncePrefix,
       chunkIndex: 0,
       totalChunks: 1,
       isFinal: true,
+      chunkByteOffset: 0,
+      plaintextSize: plain.byteLength,
     });
 
     await expect(
@@ -212,6 +335,8 @@ describe("Chunked AES-256-GCM crypto engine", () => {
         chunkIndex: 0,
         totalChunks: 1,
         isFinal: true,
+        chunkByteOffset: 0,
+        plaintextSize: plain.byteLength,
       })
     ).rejects.toThrow();
 
@@ -222,6 +347,8 @@ describe("Chunked AES-256-GCM crypto engine", () => {
         chunkIndex: 0,
         totalChunks: 1,
         isFinal: true,
+        chunkByteOffset: 0,
+        plaintextSize: plain.byteLength,
       })
     ).rejects.toThrow();
   });
@@ -232,12 +359,15 @@ describe("Chunked AES-256-GCM crypto engine", () => {
     const noncePrefix = generateNoncePrefix();
 
     expect(computeTotalChunks(0, 1024)).toBe(1);
+    expect(planRandomChunks(0, 512, 1024)).toEqual([{ chunkIndex: 0, offset: 0, plaintextSize: 0 }]);
     const cipher = await encryptChunk(fileKey, new Uint8Array(0), {
       fileId,
       noncePrefix,
       chunkIndex: 0,
       totalChunks: 1,
       isFinal: true,
+      chunkByteOffset: 0,
+      plaintextSize: 0,
     });
     expect(cipher.byteLength).toBe(GCM_TAG_BYTES);
     const plain = await decryptChunk(fileKey, cipher, {
@@ -246,6 +376,8 @@ describe("Chunked AES-256-GCM crypto engine", () => {
       chunkIndex: 0,
       totalChunks: 1,
       isFinal: true,
+      chunkByteOffset: 0,
+      plaintextSize: 0,
     });
     expect(plain.byteLength).toBe(0);
   });

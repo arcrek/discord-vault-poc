@@ -10,7 +10,7 @@ import { loadConfig } from "../src/server/config.js";
 import { VaultDb } from "../src/server/db.js";
 import { DiscordClient, WebhookPool } from "../src/server/discord.js";
 import { createApp } from "../src/server/app.js";
-import { GCM_TAG_BYTES } from "../src/shared/crypto.js";
+import { DISCORD_STANDARD_MAX_CHUNK_BYTES, GCM_TAG_BYTES } from "../src/shared/crypto.js";
 
 function findCachedFfmpeg(): string {
   const cacheDir = path.join(os.homedir(), ".cache", "ms-playwright");
@@ -54,7 +54,9 @@ test.describe("Live Discord Webhook E2E Verification", () => {
       port: 0,
       host: "127.0.0.1",
       dbPath: tempDbPath,
-      chunkSizeBytes: 262_144, // 256 KiB default for multi-chunk test
+      chunkSizeBytes: DISCORD_STANDARD_MAX_CHUNK_BYTES,
+      minChunkSizeBytes: 2_097_152,
+      maxChunkSizeBytes: DISCORD_STANDARD_MAX_CHUNK_BYTES,
     };
 
     db = new VaultDb(tempDbPath);
@@ -215,9 +217,12 @@ test.describe("Live Discord Webhook E2E Verification", () => {
 
     const originalVideoBytes = fs.readFileSync(videoPath);
     const originalSha256 = sha256File(originalVideoBytes);
-    const chunkSize = 262_144; // 256 KiB
-    const expectedChunks = Math.ceil(originalVideoBytes.byteLength / chunkSize);
-    expect(expectedChunks, `Expected >= 4 chunks for multi-chunk seek test, got ${expectedChunks} (${originalVideoBytes.byteLength} B)`).toBeGreaterThanOrEqual(4);
+    const minRandomChunk = 196_608; // 192 KiB
+    const maxRandomChunk = 393_216; // 384 KiB
+    expect(
+      Math.ceil(originalVideoBytes.byteLength / maxRandomChunk),
+      `Expected video large enough for >= 4 randomized chunks (${originalVideoBytes.byteLength} B)`
+    ).toBeGreaterThanOrEqual(4);
 
     // 2. Capture all outgoing requests to backend /api/* to prove ZERO decryption key leakage
     const apiRequests: Array<{ url: string; headers: Record<string, string>; postData: string | null }> = [];
@@ -233,13 +238,14 @@ test.describe("Live Discord Webhook E2E Verification", () => {
       }
     });
 
-    // 3. Open Home UI, verify Service Worker active + Pool configured
+    // 3. Open Home UI, verify Service Worker active + Pool configured + default standard-server random preset selected
     await page.goto(baseUrl, { waitUntil: "networkidle" });
     await expect(page.locator("#sw-status-pill")).toContainText("Active");
     await expect(page.locator("#pool-status-pill")).not.toContainText("0");
+    await expect(page.getByTestId("chunk-size-select")).toHaveValue("random:2097152-9961472");
 
-    // 4. Select 256 KiB chunk size and upload the playable WebM video
-    await page.getByTestId("chunk-size-select").selectOption(String(chunkSize));
+    // 4. Select randomized 192–384 KiB preset so the ~1.5 MiB video splits into >= 4 uneven chunks on live Discord
+    await page.getByTestId("chunk-size-select").selectOption(`random:${minRandomChunk}-${maxRandomChunk}`);
     await page.getByTestId("file-input").setInputFiles(videoPath);
     await page.getByTestId("upload-btn").click();
 
@@ -255,9 +261,19 @@ test.describe("Live Discord Webhook E2E Verification", () => {
     expect(fileId.length).toBeGreaterThan(8);
     expect(keyBase64Url.length).toBe(43);
 
-    // Record Discord message references for guaranteed cleanup & post-delete 404 check
+    // Record Discord message references & verify randomized non-uniform chunk sizes on REAL Discord
     const uploadedChunks = db!.listChunks(fileId);
-    expect(uploadedChunks.length).toBe(expectedChunks);
+    const expectedChunks = uploadedChunks.length;
+    expect(expectedChunks).toBeGreaterThanOrEqual(4);
+    const distinctChunkSizes = new Set(uploadedChunks.map((c) => c.plaintextSize));
+    expect(
+      distinctChunkSizes.size,
+      `Expected randomized non-uniform chunk sizes, got: [${uploadedChunks.map((c) => c.plaintextSize).join(",")}]`
+    ).toBeGreaterThanOrEqual(2);
+    for (const c of uploadedChunks) {
+      expect(c.plaintextSize).toBeGreaterThanOrEqual(minRandomChunk);
+      expect(c.plaintextSize).toBeLessThanOrEqual(maxRandomChunk);
+    }
     trackedMessagesForCleanup = uploadedChunks.map((c) => ({
       webhookUrl: c.webhookUrl,
       messageId: c.messageId,
@@ -273,15 +289,16 @@ test.describe("Live Discord Webhook E2E Verification", () => {
     }
 
     // 6. Prove raw attachment stored on Discord is ciphertext (not WebM plaintext)
+    const chunk0PlainSize = uploadedChunks[0]!.plaintextSize;
     const rawChunk0Res = await fetch(`${baseUrl}/api/files/${fileId}/chunks/0`);
     expect(rawChunk0Res.status).toBe(200);
     const rawChunk0Buf = Buffer.from(await rawChunk0Res.arrayBuffer());
-    expect(rawChunk0Buf.byteLength).toBe(chunkSize + GCM_TAG_BYTES);
+    expect(rawChunk0Buf.byteLength).toBe(chunk0PlainSize + GCM_TAG_BYTES);
     // WebM EBML magic header is 1A 45 DF A3 — ciphertext must NOT match plaintext
     const ebmlMagic = Buffer.from([0x1a, 0x45, 0xdf, 0xa3]);
     expect(originalVideoBytes.subarray(0, 4).equals(ebmlMagic)).toBe(true);
     expect(rawChunk0Buf.subarray(0, 4).equals(ebmlMagic)).toBe(false);
-    expect(rawChunk0Buf.subarray(0, chunkSize).equals(originalVideoBytes.subarray(0, chunkSize))).toBe(false);
+    expect(rawChunk0Buf.subarray(0, chunk0PlainSize).equals(originalVideoBytes.subarray(0, chunk0PlainSize))).toBe(false);
 
     // 7. Invalidate cached CDN URLs to force LIVE re-sign via GET /webhooks/{id}/{token}/messages/{messageId}
     const invRes = await fetch(`${baseUrl}/api/files/${fileId}/invalidate-cache`, { method: "POST" });
@@ -445,6 +462,71 @@ test.describe("Live Discord Webhook E2E Verification", () => {
     }
 
     // All Discord messages verified deleted; clear safety cleanup list
+    trackedMessagesForCleanup = [];
+  });
+
+  test("accepts standard Discord max-allowed chunk size (9.5 MiB) via default preset, round-trips SHA-256, and deletes cleanly", async ({
+    page,
+    browser,
+  }) => {
+    expect(db).not.toBeNull();
+
+    // Generate a 9.5 MiB binary payload (exact DISCORD_STANDARD_MAX_CHUNK_BYTES = 9,961,472 B)
+    const maxChunkPath = path.join(tempDir, "max-standard-9.5mib.bin");
+    const maxBuf = crypto.randomBytes(DISCORD_STANDARD_MAX_CHUNK_BYTES);
+    fs.writeFileSync(maxChunkPath, maxBuf);
+    const expectedSha256 = sha256File(maxBuf);
+
+    await page.goto(baseUrl, { waitUntil: "networkidle" });
+    await expect(page.locator("#sw-status-pill")).toContainText("Active");
+    // Default standard-server preset must already be selected (Random 2–9.5 MiB)
+    await expect(page.getByTestId("chunk-size-select")).toHaveValue("random:2097152-9961472");
+
+    await page.getByTestId("file-input").setInputFiles(maxChunkPath);
+    await page.getByTestId("upload-btn").click();
+
+    const shareLinkInput = page.getByTestId("share-link-input");
+    await expect(shareLinkInput).toBeVisible({ timeout: 60_000 });
+    const shareLink = await shareLinkInput.inputValue();
+    const fileId = new URL(shareLink).pathname.replace(/^\/view\//, "");
+
+    const chunks = db!.listChunks(fileId);
+    expect(chunks.length).toBe(1);
+    expect(chunks[0]!.plaintextSize).toBe(DISCORD_STANDARD_MAX_CHUNK_BYTES);
+    expect(chunks[0]!.ciphertextSize).toBe(DISCORD_STANDARD_MAX_CHUNK_BYTES + GCM_TAG_BYTES);
+
+    trackedMessagesForCleanup = chunks.map((c) => ({
+      webhookUrl: c.webhookUrl,
+      messageId: c.messageId,
+    }));
+
+    // Download & verify SHA-256 in isolated context
+    const viewerContext = await browser.newContext({ acceptDownloads: true });
+    try {
+      const viewerPage = await viewerContext.newPage();
+      await viewerPage.goto(shareLink, { waitUntil: "domcontentloaded" });
+      await expect(viewerPage.getByTestId("download-btn")).toBeEnabled();
+      const dlPromise = viewerPage.waitForEvent("download", { timeout: 60_000 });
+      await viewerPage.getByTestId("download-btn").click();
+      const dl = await dlPromise;
+      const outPath = path.join(tempDir, "downloaded-9.5mib.bin");
+      await dl.saveAs(outPath);
+      const downloaded = fs.readFileSync(outPath);
+      expect(downloaded.byteLength).toBe(DISCORD_STANDARD_MAX_CHUNK_BYTES);
+      expect(sha256File(downloaded)).toBe(expectedSha256);
+    } finally {
+      await viewerContext.close();
+    }
+
+    // Delete via UI & confirm 404 on real Discord
+    await page.reload({ waitUntil: "networkidle" });
+    await page.getByTestId(`delete-file-${fileId}`).click();
+    await expect(page.getByTestId(`file-row-${fileId}`)).toBeHidden({ timeout: 30_000 });
+
+    const checkRes = await fetch(`${trackedMessagesForCleanup[0]!.webhookUrl}/messages/${trackedMessagesForCleanup[0]!.messageId}`, {
+      method: "GET",
+    });
+    expect(checkRes.status).toBe(404);
     trackedMessagesForCleanup = [];
   });
 });

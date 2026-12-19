@@ -1,19 +1,23 @@
 export type WebhookMode = "pool" | "byo";
+export type ChunkMode = "random" | "fixed";
 
 export interface PublicConfigResponse {
   poolSize: number;
   defaultChunkSizeBytes: number;
+  defaultMinChunkSizeBytes: number;
   maxChunkSizeBytes: number;
+  defaultRandomizeChunks: boolean;
 }
 
 export interface FileInitRequest {
   name: string;
   mimeType: string;
   size: number;
-  chunkSize: number;
+  chunkSize: number; // Max chunk plaintext size ceiling (or exact fixed size when chunkMode === "fixed")
   totalChunks: number;
   noncePrefix: string; // base64url encoded 8-byte prefix (public, never secret)
   webhookMode: WebhookMode;
+  chunkMode?: ChunkMode;
   webhookUrl?: string; // only when webhookMode === "byo"
 }
 
@@ -66,6 +70,7 @@ export interface StreamRegistrationPayload {
   fileId: string;
   keyBase64Url: string;
   file: FileMetadata;
+  chunkSizes: number[];
 }
 
 export interface StreamChunkEvent {

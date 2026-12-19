@@ -1,4 +1,5 @@
 import {
+  buildChunkOffsets,
   decodeBase64Url,
   decryptChunk,
   deriveFileKey,
@@ -11,6 +12,7 @@ import type {
 
 interface LocalRegistration {
   file: FileMetadata;
+  chunkSizes: number[];
   keyBase64Url: string;
 }
 
@@ -58,6 +60,7 @@ function bindSwMessageListener(): void {
         replyPort.postMessage({
           ok: true,
           file: entry.file,
+          chunkSizes: entry.chunkSizes,
           keyBase64Url: entry.keyBase64Url,
         });
       } else {
@@ -151,9 +154,10 @@ function sendSwMessageWithAck<T>(
 
 export async function registerFileForStreaming(
   file: FileMetadata,
+  chunkSizes: number[],
   keyBase64Url: string
 ): Promise<void> {
-  localRegistrations.set(file.id, { file, keyBase64Url });
+  localRegistrations.set(file.id, { file, chunkSizes, keyBase64Url });
 
   const worker = await ensureServiceWorkerReady();
   const payload: StreamRegistrationPayload = {
@@ -161,6 +165,7 @@ export async function registerFileForStreaming(
     fileId: file.id,
     keyBase64Url,
     file,
+    chunkSizes,
   };
 
   const resp = await sendSwMessageWithAck<{ ok: boolean; error?: string }>(worker, payload);
@@ -199,6 +204,7 @@ export function getStreamUrl(fileId: string, options?: { download?: boolean }): 
 
 export async function downloadDecryptedFile(
   file: FileMetadata,
+  chunkSizes: number[],
   keyBase64Url: string,
   onProgress?: (done: number, total: number) => void,
   onChunkEvent?: (ev: StreamChunkEvent) => void
@@ -206,6 +212,7 @@ export async function downloadDecryptedFile(
   const masterKey = decodeBase64Url(keyBase64Url);
   const fileKey = await deriveFileKey(masterKey, file.id);
   const noncePrefix = decodeBase64Url(file.noncePrefix);
+  const { offsets } = buildChunkOffsets(chunkSizes);
 
   const decryptedParts: BlobPart[] = [];
 
@@ -240,6 +247,8 @@ export async function downloadDecryptedFile(
       chunkIndex,
       totalChunks: file.totalChunks,
       isFinal: chunkIndex === file.totalChunks - 1,
+      chunkByteOffset: offsets[chunkIndex]!,
+      plaintextSize: chunkSizes[chunkIndex]!,
     });
 
     decryptedParts.push(plaintext as Uint8Array<ArrayBuffer>);
