@@ -149,9 +149,9 @@ function extractNamespaces(attrString: string): Map<string, string> {
     while (pos < len && /\s/.test(attrString[pos]!)) pos++;
     if (pos >= len) break;
 
-    // Parse attribute name
+    // Parse complete XML attribute name (including Unicode NameChars) up to whitespace, '=', '/', '>', or quote
     const nameStart = pos;
-    while (pos < len && /[A-Za-z0-9._:-]/.test(attrString[pos]!)) pos++;
+    while (pos < len && !/[\s=\/>"']/.test(attrString[pos]!)) pos++;
     const attrName = attrString.slice(nameStart, pos);
     if (!attrName) {
       pos++;
@@ -776,14 +776,15 @@ function resolveDavTarget(
       if (!next) {
         if (i === segments.length - 1) {
           const ancestorKeys = buildParentChainKeys(db, current.ownerId, current);
+          const normLeaf = seg.trim() || seg;
           return {
             kind: "missing",
             parentNode: current,
             parentOwnerId: current.ownerId,
             parentCanWrite: effectiveCanWrite,
-            leafName: seg,
+            leafName: normLeaf,
             inSharedRoot: false,
-            canonicalKey: `pending:node:${current.id}/${seg}`,
+            canonicalKey: `pending:node:${current.id}/${normLeaf}`,
             ancestorKeys,
           };
         }
@@ -832,14 +833,15 @@ function resolveDavTarget(
     if (!next) {
       if (i === segments.length - 1) {
         const parentKey = parent ? `node:${parent.id}` : `root:${user.id}`;
+        const normLeaf = seg.trim() || seg;
         return {
           kind: "missing",
           parentNode: parent,
           parentOwnerId: user.id,
           parentCanWrite: tokenCanWrite,
-          leafName: seg,
+          leafName: normLeaf,
           inSharedRoot: false,
-          canonicalKey: `pending:${parentKey}/${seg}`,
+          canonicalKey: `pending:${parentKey}/${normLeaf}`,
           ancestorKeys: buildParentChainKeys(db, user.id, parent),
         };
       }
@@ -1492,11 +1494,12 @@ export function createWebDavRoutes(
           if (freshDest.kind === "node" && checkSubtreeLockConflict(freshDest.node)) {
             throw new FsError(423, "Locked");
           }
-          // Also check the ACTUAL committed (targetParentId, targetName) in case an ancestor was renamed mid-staging!
+          // Also check the ACTUAL committed (targetParentId, normalizedTargetName) in case an ancestor was renamed mid-staging!
+          const normalizedTargetName = targetName.trim() || targetName;
           const actualParentNode = targetParentId ? db.getNode(targetParentId) : null;
           const actualOwnerId = actualParentNode ? actualParentNode.ownerId : user.id;
           const actualParentKey = actualParentNode ? `node:${actualParentNode.id}` : `root:${actualOwnerId}`;
-          const actualPendingKey = `pending:${actualParentKey}/${targetName}`;
+          const actualPendingKey = `pending:${actualParentKey}/${normalizedTargetName}`;
           const actualAncestorKeys = buildParentChainKeys(db, actualOwnerId, actualParentNode);
           if (checkLockConflict(actualPendingKey, actualAncestorKeys)) {
             throw new FsError(423, "Locked");

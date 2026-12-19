@@ -1046,7 +1046,7 @@ describe("WebDAV /dav/_Shared/ Virtual Namespace", () => {
       auth: aliceAuth,
       body: `<?xml version="1.0" encoding="utf-8"?>
         <!-- <D:propertyupdate xmlns:D="DAV:" xmlns:A="urn:wrong-comment" xmlns:Z="urn:wrong-comment"> -->
-        <D:propertyupdate xmlns:D="DAV:" xmlns:A="http://a.example/" data-hint="a > b xmlns:A='urn:wrong'" xmlns:Z="urn:one">
+        <D:propertyupdate xmlns:D="DAV:" xmlns:A="http://a.example/" café="a > b xmlns:A='urn:wrong'" xmlns:Z="urn:one">
           <D:set><D:prop><A:rebind><Z:first/><Z:second xmlns:Z="urn:two"/></A:rebind></D:prop></D:set>
         </D:propertyupdate>`,
     });
