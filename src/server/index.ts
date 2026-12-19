@@ -3,12 +3,15 @@ import { serve } from "@hono/node-server";
 import { createApp } from "./app.js";
 import { loadConfig } from "./config.js";
 import { VaultDb } from "./db.js";
-import { DiscordClient, WebhookPool } from "./discord.js";
+import { DiscordClient } from "./discord.js";
 
 function main(): void {
   const config = loadConfig();
-  const db = new VaultDb(config.dbPath);
-  const pool = new WebhookPool(config.webhookUrls);
+  const db = new VaultDb(config.dbPath, config.masterKey, {
+    defaultQuotaBytes: config.defaultQuotaBytes,
+    trashRetentionDays: config.trashRetentionDays,
+    orphanUploadHours: config.orphanUploadHours,
+  });
   const discord = new DiscordClient();
 
   const staticDir =
@@ -16,13 +19,14 @@ function main(): void {
       ? path.resolve(process.env.STATIC_DIR)
       : path.resolve(process.cwd(), "dist/public");
 
-  const app = createApp({
+  const { app, cleanup } = createApp({
     config,
     db,
-    pool,
     discord,
     staticDir,
   });
+
+  cleanup.start(config.cleanupIntervalMs);
 
   const server = serve(
     {
@@ -31,8 +35,9 @@ function main(): void {
       hostname: config.host,
     },
     (info) => {
+      const enabledWebhooks = db.listEnabledWebhooksDecrypted().length;
       console.log(
-        `[discord-vault] listening on http://${info.address}:${info.port} (poolSize=${pool.size}, chunkSize=${config.chunkSizeBytes}, db=${config.dbPath})`
+        `[discord-vault] listening on http://${info.address}:${info.port} (webhooks=${enabledWebhooks}, chunkRange=${config.minChunkSizeBytes}-${config.chunkSizeBytes}, db=${config.dbPath})`
       );
     }
   );
@@ -44,6 +49,7 @@ function main(): void {
     }
     shuttingDown = true;
     console.log(`[discord-vault] received ${signal}, shutting down...`);
+    cleanup.stop();
     server.close(() => {
       try {
         db.close();

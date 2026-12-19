@@ -1,303 +1,1633 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { FileMetadata, WebhookMode } from "../shared/types.js";
+import { DEFAULT_USER_QUOTA_BYTES } from "../shared/crypto.js";
+import type {
+  AdminMimeBreakdownItem,
+  AdminStatsResponse,
+  AdminUserUsageItem,
+  AppPasswordDto,
+  AppPasswordScope,
+  AppSettings,
+  AuditLogDto,
+  InternalShareDto,
+  NodeDto,
+  NodeStatus,
+  NodeType,
+  PublicLinkDto,
+  SharePermission,
+  UserPublic,
+  UserRole,
+  WebhookDto,
+} from "../shared/types.js";
+import { decryptSecret, encryptSecret } from "./crypto.js";
+import { redactWebhookSecrets } from "./discord.js";
 
-export interface CreateFileInput {
+export interface UserRecord {
   id: string;
+  username: string;
+  passwordHash: string;
+  role: UserRole;
+  quotaBytes: number;
+  usedBytes: number;
+  byoWebhookEnc: string | null;
+  disabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SessionRecord {
+  id: string;
+  userId: string;
+  tokenHash: string;
+  expiresAt: string;
+  createdAt: string;
+  lastSeenAt: string;
+  userAgent: string | null;
+}
+
+export interface AppPasswordRecord {
+  id: string;
+  userId: string;
+  label: string;
+  prefix: string;
+  secretHash: string;
+  scope: AppPasswordScope;
+  lastUsedAt: string | null;
+  createdAt: string;
+}
+
+export interface WebhookRecord {
+  id: string;
+  label: string;
+  urlEnc: string;
+  enabled: boolean;
+  lastStatus: number | null;
+  lastCheckedAt: string | null;
+  createdAt: string;
+}
+
+export interface NodeRecord {
+  id: string;
+  ownerId: string;
+  parentId: string | null;
   name: string;
+  type: NodeType;
   mimeType: string;
   size: number;
   chunkSize: number;
   totalChunks: number;
-  noncePrefix: string;
-  webhookMode: WebhookMode;
-  byoWebhookUrl: string | null;
-  status?: "uploading" | "ready";
-  createdAt?: string;
-}
-
-export interface UpsertChunkInput {
-  fileId: string;
-  chunkIndex: number;
-  messageId: string;
-  webhookIndex: number;
-  webhookUrl: string;
-  plaintextSize: number;
-  ciphertextSize: number;
-  cdnUrl: string | null;
-  cdnExpiresAt: number | null;
+  noncePrefix: string | null;
+  status: NodeStatus;
+  trashedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface ChunkRecord {
-  fileId: string;
+  nodeId: string;
   chunkIndex: number;
   messageId: string;
-  webhookIndex: number;
-  webhookUrl: string;
+  webhookId: string | null;
+  webhookUrlEnc: string;
   plaintextSize: number;
   ciphertextSize: number;
   cdnUrl: string | null;
   cdnExpiresAt: number | null;
 }
 
-interface FileRow {
+export interface ShareRecord {
   id: string;
-  name: string;
-  mime_type: string;
-  size: number;
-  chunk_size: number;
-  total_chunks: number;
-  nonce_prefix: string;
-  webhook_mode: string;
-  status: string;
-  created_at: string;
+  nodeId: string;
+  ownerId: string;
+  targetUserId: string;
+  permission: SharePermission;
+  createdAt: string;
 }
 
-interface ChunkRow {
-  file_id: string;
-  chunk_index: number;
-  message_id: string;
-  webhook_index: number;
-  webhook_url: string;
-  plaintext_size: number;
-  ciphertext_size: number;
-  cdn_url: string | null;
-  cdn_expires_at: number | null;
+export interface PublicLinkRecord {
+  id: string;
+  token: string;
+  nodeId: string;
+  ownerId: string;
+  passwordHash: string | null;
+  expiresAt: string | null;
+  downloadCount: number;
+  createdAt: string;
 }
 
-function toFileMetadata(row: FileRow): FileMetadata {
+export interface WebDavLockRecord {
+  token: string;
+  nodePath: string;
+  ownerId: string;
+  scope: string;
+  depth: string;
+  ownerInfo: string | null;
+  expiresAt: number;
+  createdAt: string;
+}
+
+const WEBHOOK_SECRET_CTX = "webhook_url";
+const BYO_WEBHOOK_SECRET_CTX = "user_byo_webhook";
+const CHUNK_WEBHOOK_SECRET_CTX = "chunk_webhook_url";
+
+function toUserRecord(row: Record<string, unknown>): UserRecord {
   return {
-    id: row.id,
-    name: row.name,
-    mimeType: row.mime_type,
+    id: String(row.id),
+    username: String(row.username),
+    passwordHash: String(row.password_hash),
+    role: row.role as UserRole,
+    quotaBytes: Number(row.quota_bytes),
+    usedBytes: Number(row.used_bytes),
+    byoWebhookEnc: row.byo_webhook_enc ? String(row.byo_webhook_enc) : null,
+    disabled: Boolean(row.disabled),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+export function toUserPublic(user: UserRecord): UserPublic {
+  return {
+    id: user.id,
+    username: user.username,
+    role: user.role,
+    quotaBytes: user.quotaBytes,
+    usedBytes: user.usedBytes,
+    byoWebhookConfigured: Boolean(user.byoWebhookEnc),
+    disabled: user.disabled,
+    createdAt: user.createdAt,
+  };
+}
+
+function toNodeRecord(row: Record<string, unknown>): NodeRecord {
+  return {
+    id: String(row.id),
+    ownerId: String(row.owner_id),
+    parentId: row.parent_id ? String(row.parent_id) : null,
+    name: String(row.name),
+    type: row.type as NodeType,
+    mimeType: String(row.mime_type),
     size: Number(row.size),
     chunkSize: Number(row.chunk_size),
     totalChunks: Number(row.total_chunks),
-    noncePrefix: row.nonce_prefix,
-    webhookMode: row.webhook_mode as WebhookMode,
-    status: row.status as "uploading" | "ready",
-    createdAt: row.created_at,
+    noncePrefix: row.nonce_prefix ? String(row.nonce_prefix) : null,
+    status: row.status as NodeStatus,
+    trashedAt: row.trashed_at ? String(row.trashed_at) : null,
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
   };
 }
 
-function toChunkRecord(row: ChunkRow): ChunkRecord {
+export function toNodeDto(node: NodeRecord, extra?: Partial<NodeDto>): NodeDto {
   return {
-    fileId: row.file_id,
+    id: node.id,
+    ownerId: node.ownerId,
+    parentId: node.parentId,
+    name: node.name,
+    type: node.type,
+    mimeType: node.mimeType,
+    size: node.size,
+    totalChunks: node.totalChunks,
+    status: node.status,
+    trashedAt: node.trashedAt,
+    createdAt: node.createdAt,
+    updatedAt: node.updatedAt,
+    ...extra,
+  };
+}
+
+function toChunkRecord(row: Record<string, unknown>): ChunkRecord {
+  return {
+    nodeId: String(row.node_id),
     chunkIndex: Number(row.chunk_index),
-    messageId: row.message_id,
-    webhookIndex: Number(row.webhook_index),
-    webhookUrl: row.webhook_url,
+    messageId: String(row.message_id),
+    webhookId: row.webhook_id ? String(row.webhook_id) : null,
+    webhookUrlEnc: String(row.webhook_url_enc),
     plaintextSize: Number(row.plaintext_size),
     ciphertextSize: Number(row.ciphertext_size),
-    cdnUrl: row.cdn_url ?? null,
-    cdnExpiresAt: row.cdn_expires_at === null || row.cdn_expires_at === undefined ? null : Number(row.cdn_expires_at),
+    cdnUrl: row.cdn_url ? String(row.cdn_url) : null,
+    cdnExpiresAt:
+      row.cdn_expires_at === null || row.cdn_expires_at === undefined
+        ? null
+        : Number(row.cdn_expires_at),
   };
+}
+
+function categorizeMime(mime: string): string {
+  const lower = mime.toLowerCase();
+  if (lower.startsWith("video/")) return "Video";
+  if (lower.startsWith("image/")) return "Images";
+  if (lower.startsWith("audio/")) return "Audio";
+  if (
+    lower.startsWith("text/") ||
+    lower === "application/pdf" ||
+    lower === "application/json" ||
+    lower === "application/xml"
+  ) {
+    return "Documents";
+  }
+  if (lower.includes("zip") || lower.includes("tar") || lower.includes("gzip") || lower.includes("7z")) {
+    return "Archives";
+  }
+  return "Other";
+}
+
+export interface VaultDbOptions {
+  defaultQuotaBytes?: number;
+  trashRetentionDays?: number;
+  orphanUploadHours?: number;
 }
 
 export class VaultDb {
   private readonly db: DatabaseSync;
+  private readonly masterKey: Buffer;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, masterKey: Buffer, options: VaultDbOptions = {}) {
     if (dbPath !== ":memory:") {
       const parentDir = path.dirname(path.resolve(dbPath));
       fs.mkdirSync(parentDir, { recursive: true });
     }
-
+    this.masterKey = masterKey;
     this.db = new DatabaseSync(dbPath);
     this.db.exec("PRAGMA foreign_keys = ON;");
     this.db.exec("PRAGMA journal_mode = WAL;");
-    this.migrate();
+    this.db.exec("PRAGMA busy_timeout = 5000;");
+    this.migrate(options);
   }
 
-  private migrate(): void {
+  private migrate(options: VaultDbOptions): void {
+    // Cleanly drop legacy POC tables if migrating an existing POC sqlite file
+    const existingTables = new Set(
+      (
+        this.db
+          .prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`)
+          .all() as unknown as Array<{ name: string }>
+      ).map((r) => r.name)
+    );
+    if (existingTables.has("files") && !existingTables.has("users")) {
+      this.db.exec(`DROP TABLE IF EXISTS chunks; DROP TABLE IF EXISTS files;`);
+    }
+
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS files (
+      CREATE TABLE IF NOT EXISTS schema_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        mime_type TEXT NOT NULL,
-        size INTEGER NOT NULL,
-        chunk_size INTEGER NOT NULL,
-        total_chunks INTEGER NOT NULL,
-        nonce_prefix TEXT NOT NULL,
-        webhook_mode TEXT NOT NULL,
-        byo_webhook_url TEXT,
-        status TEXT NOT NULL,
+        username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        password_hash TEXT NOT NULL,
+        role TEXT NOT NULL CHECK(role IN ('admin', 'member')),
+        quota_bytes INTEGER NOT NULL,
+        used_bytes INTEGER NOT NULL DEFAULT 0,
+        byo_webhook_enc TEXT,
+        disabled INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        token_hash TEXT NOT NULL UNIQUE,
+        expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL,
+        user_agent TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+      CREATE TABLE IF NOT EXISTS app_passwords (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        label TEXT NOT NULL,
+        prefix TEXT NOT NULL,
+        secret_hash TEXT NOT NULL UNIQUE,
+        scope TEXT NOT NULL CHECK(scope IN ('read', 'write')),
+        last_used_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_app_passwords_user ON app_passwords(user_id);
+
+      CREATE TABLE IF NOT EXISTS webhooks (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        url_enc TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_status INTEGER,
+        last_checked_at TEXT,
         created_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS nodes (
+        id TEXT PRIMARY KEY,
+        owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        parent_id TEXT REFERENCES nodes(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        type TEXT NOT NULL CHECK(type IN ('file', 'folder')),
+        mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+        size INTEGER NOT NULL DEFAULT 0,
+        chunk_size INTEGER NOT NULL DEFAULT 0,
+        total_chunks INTEGER NOT NULL DEFAULT 0,
+        nonce_prefix TEXT,
+        status TEXT NOT NULL DEFAULT 'ready' CHECK(status IN ('uploading', 'ready')),
+        trashed_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_nodes_owner_parent ON nodes(owner_id, parent_id, trashed_at);
+      CREATE INDEX IF NOT EXISTS idx_nodes_owner_trash ON nodes(owner_id, trashed_at);
+      CREATE INDEX IF NOT EXISTS idx_nodes_status_updated ON nodes(status, updated_at);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_nodes_unique_active_name
+        ON nodes(owner_id, COALESCE(parent_id, ''), name)
+        WHERE trashed_at IS NULL AND status = 'ready';
+
       CREATE TABLE IF NOT EXISTS chunks (
-        file_id TEXT NOT NULL,
+        node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
         chunk_index INTEGER NOT NULL,
         message_id TEXT NOT NULL,
-        webhook_index INTEGER NOT NULL,
-        webhook_url TEXT NOT NULL,
+        webhook_id TEXT REFERENCES webhooks(id) ON DELETE SET NULL,
+        webhook_url_enc TEXT NOT NULL,
         plaintext_size INTEGER NOT NULL,
         ciphertext_size INTEGER NOT NULL,
         cdn_url TEXT,
         cdn_expires_at INTEGER,
-        PRIMARY KEY (file_id, chunk_index),
-        FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE
+        PRIMARY KEY (node_id, chunk_index)
       );
+
+      CREATE TABLE IF NOT EXISTS shares (
+        id TEXT PRIMARY KEY,
+        node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+        owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        target_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        permission TEXT NOT NULL CHECK(permission IN ('read', 'write')),
+        created_at TEXT NOT NULL,
+        UNIQUE(node_id, target_user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_shares_target ON shares(target_user_id);
+      CREATE INDEX IF NOT EXISTS idx_shares_owner ON shares(owner_id);
+
+      CREATE TABLE IF NOT EXISTS public_links (
+        id TEXT PRIMARY KEY,
+        token TEXT NOT NULL UNIQUE,
+        node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+        owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        password_hash TEXT,
+        expires_at TEXT,
+        download_count INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_public_links_node ON public_links(node_id);
+
+      CREATE TABLE IF NOT EXISTS webdav_locks (
+        token TEXT PRIMARY KEY,
+        node_path TEXT NOT NULL,
+        owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        scope TEXT NOT NULL DEFAULT 'exclusive',
+        depth TEXT NOT NULL DEFAULT '0',
+        owner_info TEXT,
+        expires_at INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_webdav_locks_path ON webdav_locks(owner_id, node_path);
+
+      CREATE TABLE IF NOT EXISTS audit_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+        username TEXT,
+        action TEXT NOT NULL,
+        target_type TEXT,
+        target_id TEXT,
+        detail TEXT,
+        ip TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
     `);
+
+    this.db
+      .prepare(`INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', '2')`)
+      .run();
+
+    const defaultSettings: Record<string, string> = {
+      allow_public_signup: "false",
+      allow_user_byo_webhook: "true",
+      default_quota_bytes: String(options.defaultQuotaBytes ?? DEFAULT_USER_QUOTA_BYTES),
+      trash_retention_days: String(options.trashRetentionDays ?? 30),
+      orphan_upload_hours: String(options.orphanUploadHours ?? 6),
+    };
+    const insertSetting = this.db.prepare(
+      `INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)`
+    );
+    for (const [k, v] of Object.entries(defaultSettings)) {
+      insertSetting.run(k, v);
+    }
   }
 
-  createFile(input: CreateFileInput): FileMetadata {
-    const status = input.status ?? "uploading";
-    const createdAt = input.createdAt ?? new Date().toISOString();
+  // --- Transactions ---
+  transaction<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
 
-    const stmt = this.db.prepare(`
-      INSERT INTO files (
-        id, name, mime_type, size, chunk_size, total_chunks,
-        nonce_prefix, webhook_mode, byo_webhook_url, status, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    stmt.run(
-      input.id,
-      input.name,
-      input.mimeType,
-      input.size,
-      input.chunkSize,
-      input.totalChunks,
-      input.noncePrefix,
-      input.webhookMode,
-      input.byoWebhookUrl,
-      status,
-      createdAt
-    );
-
+  // --- Settings ---
+  getSettings(): AppSettings {
+    const rows = this.db
+      .prepare(`SELECT key, value FROM settings`)
+      .all() as unknown as Array<{ key: string; value: string }>;
+    const map = new Map(rows.map((r) => [r.key, r.value]));
     return {
-      id: input.id,
-      name: input.name,
-      mimeType: input.mimeType,
-      size: input.size,
-      chunkSize: input.chunkSize,
-      totalChunks: input.totalChunks,
-      noncePrefix: input.noncePrefix,
-      webhookMode: input.webhookMode,
-      status,
-      createdAt,
+      allowPublicSignup: map.get("allow_public_signup") === "true",
+      allowUserByoWebhook: map.get("allow_user_byo_webhook") !== "false",
+      defaultQuotaBytes: Number(map.get("default_quota_bytes") ?? DEFAULT_USER_QUOTA_BYTES),
+      trashRetentionDays: Number(map.get("trash_retention_days") ?? 30),
+      orphanUploadHours: Number(map.get("orphan_upload_hours") ?? 6),
     };
   }
 
-  getFile(fileId: string): FileMetadata | null {
-    const stmt = this.db.prepare(`
-      SELECT id, name, mime_type, size, chunk_size, total_chunks,
-             nonce_prefix, webhook_mode, status, created_at
-      FROM files
-      WHERE id = ?
-    `);
-    const row = stmt.get(fileId) as FileRow | undefined;
-    return row ? toFileMetadata(row) : null;
-  }
-
-  getFileByoWebhookUrl(fileId: string): string | null {
-    const stmt = this.db.prepare(`SELECT byo_webhook_url FROM files WHERE id = ?`);
-    const row = stmt.get(fileId) as { byo_webhook_url: string | null } | undefined;
-    return row?.byo_webhook_url ?? null;
-  }
-
-  listFiles(): FileMetadata[] {
-    const stmt = this.db.prepare(`
-      SELECT id, name, mime_type, size, chunk_size, total_chunks,
-             nonce_prefix, webhook_mode, status, created_at
-      FROM files
-      ORDER BY created_at DESC, rowid DESC
-    `);
-    const rows = stmt.all() as unknown as FileRow[];
-    return rows.map(toFileMetadata);
-  }
-
-  upsertChunk(input: UpsertChunkInput): void {
-    const stmt = this.db.prepare(`
-      INSERT INTO chunks (
-        file_id, chunk_index, message_id, webhook_index, webhook_url,
-        plaintext_size, ciphertext_size, cdn_url, cdn_expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT (file_id, chunk_index) DO UPDATE SET
-        message_id = excluded.message_id,
-        webhook_index = excluded.webhook_index,
-        webhook_url = excluded.webhook_url,
-        plaintext_size = excluded.plaintext_size,
-        ciphertext_size = excluded.ciphertext_size,
-        cdn_url = excluded.cdn_url,
-        cdn_expires_at = excluded.cdn_expires_at
-    `);
-
-    stmt.run(
-      input.fileId,
-      input.chunkIndex,
-      input.messageId,
-      input.webhookIndex,
-      input.webhookUrl,
-      input.plaintextSize,
-      input.ciphertextSize,
-      input.cdnUrl,
-      input.cdnExpiresAt
+  updateSettings(patch: Partial<AppSettings>): AppSettings {
+    const upsert = this.db.prepare(
+      `INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`
     );
+    if (patch.allowPublicSignup !== undefined) {
+      upsert.run("allow_public_signup", patch.allowPublicSignup ? "true" : "false");
+    }
+    if (patch.allowUserByoWebhook !== undefined) {
+      upsert.run("allow_user_byo_webhook", patch.allowUserByoWebhook ? "true" : "false");
+    }
+    if (patch.defaultQuotaBytes !== undefined) {
+      upsert.run("default_quota_bytes", String(Math.max(0, Math.floor(patch.defaultQuotaBytes))));
+    }
+    if (patch.trashRetentionDays !== undefined) {
+      upsert.run("trash_retention_days", String(Math.max(1, Math.floor(patch.trashRetentionDays))));
+    }
+    if (patch.orphanUploadHours !== undefined) {
+      upsert.run("orphan_upload_hours", String(Math.max(1, Math.floor(patch.orphanUploadHours))));
+    }
+    return this.getSettings();
   }
 
-  getChunk(fileId: string, chunkIndex: number): ChunkRecord | null {
-    const stmt = this.db.prepare(`
-      SELECT file_id, chunk_index, message_id, webhook_index, webhook_url,
-             plaintext_size, ciphertext_size, cdn_url, cdn_expires_at
-      FROM chunks
-      WHERE file_id = ? AND chunk_index = ?
-    `);
-    const row = stmt.get(fileId, chunkIndex) as ChunkRow | undefined;
+  // --- Users ---
+  countUsers(): number {
+    const row = this.db.prepare(`SELECT COUNT(*) AS cnt FROM users`).get() as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  createUser(input: {
+    id?: string;
+    username: string;
+    passwordHash: string;
+    role: UserRole;
+    quotaBytes: number;
+  }): UserRecord {
+    const id = input.id ?? crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO users (id, username, password_hash, role, quota_bytes, used_bytes, disabled, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)`
+      )
+      .run(id, input.username.trim(), input.passwordHash, input.role, input.quotaBytes, now, now);
+    return this.getUserById(id)!;
+  }
+
+  getUserById(id: string): UserRecord | null {
+    const row = this.db.prepare(`SELECT * FROM users WHERE id = ?`).get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? toUserRecord(row) : null;
+  }
+
+  getUserByUsername(username: string): UserRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM users WHERE username = ? COLLATE NOCASE`)
+      .get(username.trim()) as Record<string, unknown> | undefined;
+    return row ? toUserRecord(row) : null;
+  }
+
+  listUsers(): UserRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM users ORDER BY created_at ASC`)
+      .all() as unknown as Array<Record<string, unknown>>;
+    return rows.map(toUserRecord);
+  }
+
+  updateUser(
+    id: string,
+    patch: {
+      role?: UserRole;
+      quotaBytes?: number;
+      disabled?: boolean;
+      passwordHash?: string;
+    }
+  ): UserRecord | null {
+    const existing = this.getUserById(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE users SET role = ?, quota_bytes = ?, disabled = ?, password_hash = ?, updated_at = ? WHERE id = ?`
+      )
+      .run(
+        patch.role ?? existing.role,
+        patch.quotaBytes ?? existing.quotaBytes,
+        patch.disabled !== undefined ? (patch.disabled ? 1 : 0) : existing.disabled ? 1 : 0,
+        patch.passwordHash ?? existing.passwordHash,
+        now,
+        id
+      );
+    return this.getUserById(id);
+  }
+
+  setUserByoWebhook(userId: string, webhookUrl: string | null): UserRecord | null {
+    const enc = webhookUrl ? encryptSecret(this.masterKey, webhookUrl, BYO_WEBHOOK_SECRET_CTX) : null;
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(`UPDATE users SET byo_webhook_enc = ?, updated_at = ? WHERE id = ?`)
+      .run(enc, now, userId);
+    if (Number(res.changes) === 0) return null;
+    return this.getUserById(userId);
+  }
+
+  getUserByoWebhookDecrypted(userId: string): string | null {
+    const user = this.getUserById(userId);
+    if (!user?.byoWebhookEnc) return null;
+    return decryptSecret(this.masterKey, user.byoWebhookEnc, BYO_WEBHOOK_SECRET_CTX);
+  }
+
+  deleteUser(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM users WHERE id = ?`).run(id);
+    return Number(res.changes) > 0;
+  }
+
+  recalculateUserUsage(userId: string): number {
+    const row = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(size), 0) AS total FROM nodes WHERE owner_id = ? AND type = 'file' AND status = 'ready'`
+      )
+      .get(userId) as { total: number };
+    const total = Number(row.total);
+    this.db.prepare(`UPDATE users SET used_bytes = ? WHERE id = ?`).run(total, userId);
+    return total;
+  }
+
+  adjustUserUsage(userId: string, deltaBytes: number): void {
+    this.db
+      .prepare(`UPDATE users SET used_bytes = MAX(0, used_bytes + ?) WHERE id = ?`)
+      .run(deltaBytes, userId);
+  }
+
+  // --- Sessions ---
+  createSession(input: {
+    userId: string;
+    tokenHash: string;
+    expiresAt: string;
+    userAgent?: string | null;
+  }): SessionRecord {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, last_seen_at, user_agent)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, input.userId, input.tokenHash, input.expiresAt, now, now, input.userAgent ?? null);
+    return {
+      id,
+      userId: input.userId,
+      tokenHash: input.tokenHash,
+      expiresAt: input.expiresAt,
+      createdAt: now,
+      lastSeenAt: now,
+      userAgent: input.userAgent ?? null,
+    };
+  }
+
+  getSessionByTokenHash(tokenHash: string): SessionRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM sessions WHERE token_hash = ?`)
+      .get(tokenHash) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      userId: String(row.user_id),
+      tokenHash: String(row.token_hash),
+      expiresAt: String(row.expires_at),
+      createdAt: String(row.created_at),
+      lastSeenAt: String(row.last_seen_at),
+      userAgent: row.user_agent ? String(row.user_agent) : null,
+    };
+  }
+
+  touchSession(id: string): void {
+    this.db
+      .prepare(`UPDATE sessions SET last_seen_at = ? WHERE id = ?`)
+      .run(new Date().toISOString(), id);
+  }
+
+  deleteSessionByTokenHash(tokenHash: string): void {
+    this.db.prepare(`DELETE FROM sessions WHERE token_hash = ?`).run(tokenHash);
+  }
+
+  deleteUserSessions(userId: string, exceptSessionId?: string): void {
+    if (exceptSessionId) {
+      this.db
+        .prepare(`DELETE FROM sessions WHERE user_id = ? AND id != ?`)
+        .run(userId, exceptSessionId);
+    } else {
+      this.db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(userId);
+    }
+  }
+
+  purgeExpiredSessions(): number {
+    const res = this.db
+      .prepare(`DELETE FROM sessions WHERE expires_at <= ?`)
+      .run(new Date().toISOString());
+    return Number(res.changes);
+  }
+
+  // --- WebDAV App Passwords ---
+  createAppPassword(input: {
+    userId: string;
+    label: string;
+    prefix: string;
+    secretHash: string;
+    scope: AppPasswordScope;
+  }): AppPasswordDto {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO app_passwords (id, user_id, label, prefix, secret_hash, scope, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, input.userId, input.label.trim(), input.prefix, input.secretHash, input.scope, now);
+    return {
+      id,
+      label: input.label.trim(),
+      prefix: input.prefix,
+      scope: input.scope,
+      lastUsedAt: null,
+      createdAt: now,
+    };
+  }
+
+  listAppPasswords(userId: string): AppPasswordDto[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, label, prefix, scope, last_used_at, created_at FROM app_passwords WHERE user_id = ? ORDER BY created_at DESC`
+      )
+      .all(userId) as unknown as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      label: String(r.label),
+      prefix: String(r.prefix),
+      scope: r.scope as AppPasswordScope,
+      lastUsedAt: r.last_used_at ? String(r.last_used_at) : null,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  findAppPasswordBySecretHash(userId: string, secretHash: string): AppPasswordRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM app_passwords WHERE user_id = ? AND secret_hash = ?`)
+      .get(userId, secretHash) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      userId: String(row.user_id),
+      label: String(row.label),
+      prefix: String(row.prefix),
+      secretHash: String(row.secret_hash),
+      scope: row.scope as AppPasswordScope,
+      lastUsedAt: row.last_used_at ? String(row.last_used_at) : null,
+      createdAt: String(row.created_at),
+    };
+  }
+
+  touchAppPassword(id: string): void {
+    this.db
+      .prepare(`UPDATE app_passwords SET last_used_at = ? WHERE id = ?`)
+      .run(new Date().toISOString(), id);
+  }
+
+  deleteAppPassword(userId: string, id: string): boolean {
+    const res = this.db
+      .prepare(`DELETE FROM app_passwords WHERE id = ? AND user_id = ?`)
+      .run(id, userId);
+    return Number(res.changes) > 0;
+  }
+
+  // --- Webhooks (encrypted at rest) ---
+  countWebhooks(): number {
+    const row = this.db.prepare(`SELECT COUNT(*) AS cnt FROM webhooks`).get() as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  addWebhook(label: string, webhookUrl: string, enabled = true): WebhookDto {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const urlEnc = encryptSecret(this.masterKey, webhookUrl.trim(), WEBHOOK_SECRET_CTX);
+    this.db
+      .prepare(
+        `INSERT INTO webhooks (id, label, url_enc, enabled, created_at) VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(id, label.trim(), urlEnc, enabled ? 1 : 0, now);
+    return {
+      id,
+      label: label.trim(),
+      maskedUrl: redactWebhookSecrets(webhookUrl.trim()),
+      enabled,
+      lastStatus: null,
+      lastCheckedAt: null,
+      createdAt: now,
+    };
+  }
+
+  listWebhooks(): WebhookDto[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM webhooks ORDER BY created_at ASC`)
+      .all() as unknown as Array<Record<string, unknown>>;
+    return rows.map((r) => {
+      let masked = "https://discord.com/api/webhooks/[ENCRYPTED]";
+      try {
+        masked = redactWebhookSecrets(
+          decryptSecret(this.masterKey, String(r.url_enc), WEBHOOK_SECRET_CTX)
+        );
+      } catch {
+        // Keep placeholder if key mismatch
+      }
+      return {
+        id: String(r.id),
+        label: String(r.label),
+        maskedUrl: masked,
+        enabled: Boolean(r.enabled),
+        lastStatus: r.last_status === null || r.last_status === undefined ? null : Number(r.last_status),
+        lastCheckedAt: r.last_checked_at ? String(r.last_checked_at) : null,
+        createdAt: String(r.created_at),
+      };
+    });
+  }
+
+  listEnabledWebhooksDecrypted(): Array<{ id: string; label: string; url: string }> {
+    const rows = this.db
+      .prepare(`SELECT id, label, url_enc FROM webhooks WHERE enabled = 1 ORDER BY created_at ASC`)
+      .all() as unknown as Array<{ id: string; label: string; url_enc: string }>;
+    return rows.map((r) => ({
+      id: r.id,
+      label: r.label,
+      url: decryptSecret(this.masterKey, r.url_enc, WEBHOOK_SECRET_CTX),
+    }));
+  }
+
+  getWebhookDecrypted(id: string): { id: string; label: string; url: string; enabled: boolean } | null {
+    const row = this.db
+      .prepare(`SELECT id, label, url_enc, enabled FROM webhooks WHERE id = ?`)
+      .get(id) as { id: string; label: string; url_enc: string; enabled: number } | undefined;
+    if (!row) return null;
+    return {
+      id: row.id,
+      label: row.label,
+      url: decryptSecret(this.masterKey, row.url_enc, WEBHOOK_SECRET_CTX),
+      enabled: Boolean(row.enabled),
+    };
+  }
+
+  updateWebhook(
+    id: string,
+    patch: { label?: string; enabled?: boolean; lastStatus?: number | null; lastCheckedAt?: string | null }
+  ): boolean {
+    const existing = this.db.prepare(`SELECT * FROM webhooks WHERE id = ?`).get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!existing) return false;
+    const nextLastStatus: number | null =
+      patch.lastStatus !== undefined
+        ? patch.lastStatus
+        : existing.last_status === null || existing.last_status === undefined
+          ? null
+          : Number(existing.last_status);
+    const nextLastCheckedAt: string | null =
+      patch.lastCheckedAt !== undefined
+        ? patch.lastCheckedAt
+        : existing.last_checked_at === null || existing.last_checked_at === undefined
+          ? null
+          : String(existing.last_checked_at);
+
+    this.db
+      .prepare(
+        `UPDATE webhooks SET label = ?, enabled = ?, last_status = ?, last_checked_at = ? WHERE id = ?`
+      )
+      .run(
+        patch.label !== undefined ? patch.label.trim() : String(existing.label),
+        patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : Number(existing.enabled),
+        nextLastStatus,
+        nextLastCheckedAt,
+        id
+      );
+    return true;
+  }
+
+  deleteWebhook(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM webhooks WHERE id = ?`).run(id);
+    return Number(res.changes) > 0;
+  }
+
+  // --- Nodes (Virtual FS) ---
+  createNode(input: {
+    id?: string;
+    ownerId: string;
+    parentId: string | null;
+    name: string;
+    type: NodeType;
+    mimeType?: string;
+    size?: number;
+    chunkSize?: number;
+    totalChunks?: number;
+    noncePrefix?: string | null;
+    status?: NodeStatus;
+  }): NodeRecord {
+    const id = input.id ?? crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO nodes (
+          id, owner_id, parent_id, name, type, mime_type, size,
+          chunk_size, total_chunks, nonce_prefix, status, trashed_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`
+      )
+      .run(
+        id,
+        input.ownerId,
+        input.parentId,
+        input.name,
+        input.type,
+        input.mimeType ?? (input.type === "folder" ? "inode/directory" : "application/octet-stream"),
+        input.size ?? 0,
+        input.chunkSize ?? 0,
+        input.totalChunks ?? 0,
+        input.noncePrefix ?? null,
+        input.status ?? "ready",
+        now,
+        now
+      );
+    return this.getNode(id)!;
+  }
+
+  getNode(id: string): NodeRecord | null {
+    const row = this.db.prepare(`SELECT * FROM nodes WHERE id = ?`).get(id) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? toNodeRecord(row) : null;
+  }
+
+  findActiveChildByName(ownerId: string, parentId: string | null, name: string): NodeRecord | null {
+    const row =
+      parentId === null
+        ? (this.db
+            .prepare(
+              `SELECT * FROM nodes WHERE owner_id = ? AND parent_id IS NULL AND name = ? AND trashed_at IS NULL AND status = 'ready'`
+            )
+            .get(ownerId, name) as Record<string, unknown> | undefined)
+        : (this.db
+            .prepare(
+              `SELECT * FROM nodes WHERE owner_id = ? AND parent_id = ? AND name = ? AND trashed_at IS NULL AND status = 'ready'`
+            )
+            .get(ownerId, parentId, name) as Record<string, unknown> | undefined);
+    return row ? toNodeRecord(row) : null;
+  }
+
+  listChildren(ownerId: string, parentId: string | null): NodeRecord[] {
+    const rows =
+      parentId === null
+        ? (this.db
+            .prepare(
+              `SELECT * FROM nodes
+               WHERE owner_id = ? AND parent_id IS NULL AND trashed_at IS NULL AND status = 'ready'
+               ORDER BY CASE WHEN type = 'folder' THEN 0 ELSE 1 END, name COLLATE NOCASE ASC`
+            )
+            .all(ownerId) as unknown as Array<Record<string, unknown>>)
+        : (this.db
+            .prepare(
+              `SELECT * FROM nodes
+               WHERE owner_id = ? AND parent_id = ? AND trashed_at IS NULL AND status = 'ready'
+               ORDER BY CASE WHEN type = 'folder' THEN 0 ELSE 1 END, name COLLATE NOCASE ASC`
+            )
+            .all(ownerId, parentId) as unknown as Array<Record<string, unknown>>);
+    return rows.map(toNodeRecord);
+  }
+
+  listAllFolders(ownerId: string): NodeRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM nodes
+         WHERE owner_id = ? AND type = 'folder' AND trashed_at IS NULL AND status = 'ready'
+         ORDER BY name COLLATE NOCASE ASC`
+      )
+      .all(ownerId) as unknown as Array<Record<string, unknown>>;
+    return rows.map(toNodeRecord);
+  }
+
+  searchNodes(ownerId: string, query: string, mimePrefix?: string): NodeRecord[] {
+    const like = `%${query.replace(/[%_\\]/g, "\\$&")}%`;
+    if (mimePrefix && mimePrefix !== "all") {
+      if (mimePrefix === "documents") {
+        const rows = this.db
+          .prepare(
+            `SELECT * FROM nodes
+             WHERE owner_id = ? AND trashed_at IS NULL AND status = 'ready'
+               AND name LIKE ? ESCAPE '\\'
+               AND (mime_type LIKE 'text/%' OR mime_type = 'application/pdf' OR mime_type = 'application/json')
+             ORDER BY updated_at DESC LIMIT 200`
+          )
+          .all(ownerId, like) as unknown as Array<Record<string, unknown>>;
+        return rows.map(toNodeRecord);
+      }
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM nodes
+           WHERE owner_id = ? AND trashed_at IS NULL AND status = 'ready'
+             AND name LIKE ? ESCAPE '\\'
+             AND mime_type LIKE ?
+           ORDER BY updated_at DESC LIMIT 200`
+        )
+        .all(ownerId, like, `${mimePrefix}%`) as unknown as Array<Record<string, unknown>>;
+      return rows.map(toNodeRecord);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM nodes
+         WHERE owner_id = ? AND trashed_at IS NULL AND status = 'ready'
+           AND name LIKE ? ESCAPE '\\'
+         ORDER BY CASE WHEN type = 'folder' THEN 0 ELSE 1 END, updated_at DESC LIMIT 200`
+      )
+      .all(ownerId, like) as unknown as Array<Record<string, unknown>>;
+    return rows.map(toNodeRecord);
+  }
+
+  listTrashedRoots(ownerId: string): NodeRecord[] {
+    // Only return nodes whose parent is NOT also trashed (top-level trashed items)
+    const rows = this.db
+      .prepare(
+        `SELECT n.* FROM nodes n
+         LEFT JOIN nodes p ON n.parent_id = p.id
+         WHERE n.owner_id = ? AND n.trashed_at IS NOT NULL AND (n.parent_id IS NULL OR p.trashed_at IS NULL)
+         ORDER BY n.trashed_at DESC`
+      )
+      .all(ownerId) as unknown as Array<Record<string, unknown>>;
+    return rows.map(toNodeRecord);
+  }
+
+  getSubtreeNodes(rootId: string): NodeRecord[] {
+    const rows = this.db
+      .prepare(
+        `WITH RECURSIVE tree AS (
+           SELECT * FROM nodes WHERE id = ?
+           UNION ALL
+           SELECT n.* FROM nodes n INNER JOIN tree t ON n.parent_id = t.id
+         )
+         SELECT * FROM tree`
+      )
+      .all(rootId) as unknown as Array<Record<string, unknown>>;
+    return rows.map(toNodeRecord);
+  }
+
+  getAncestors(nodeId: string): NodeRecord[] {
+    const rows = this.db
+      .prepare(
+        `WITH RECURSIVE anc AS (
+           SELECT *, 0 AS depth FROM nodes WHERE id = ?
+           UNION ALL
+           SELECT n.*, anc.depth + 1 FROM nodes n INNER JOIN anc ON n.id = anc.parent_id
+         )
+         SELECT * FROM anc ORDER BY depth DESC`
+      )
+      .all(nodeId) as unknown as Array<Record<string, unknown>>;
+    return rows.map(toNodeRecord);
+  }
+
+  finalizeFileNode(
+    nodeId: string,
+    update: { size: number; chunkSize: number; totalChunks: number; mimeType?: string }
+  ): NodeRecord | null {
+    const now = new Date().toISOString();
+    if (update.mimeType) {
+      this.db
+        .prepare(
+          `UPDATE nodes SET size = ?, chunk_size = ?, total_chunks = ?, mime_type = ?, status = 'ready', updated_at = ? WHERE id = ?`
+        )
+        .run(update.size, update.chunkSize, update.totalChunks, update.mimeType, now, nodeId);
+    } else {
+      this.db
+        .prepare(
+          `UPDATE nodes SET size = ?, chunk_size = ?, total_chunks = ?, status = 'ready', updated_at = ? WHERE id = ?`
+        )
+        .run(update.size, update.chunkSize, update.totalChunks, now, nodeId);
+    }
+    return this.getNode(nodeId);
+  }
+
+  updateNodeMetadata(
+    nodeId: string,
+    patch: { name?: string; parentId?: string | null; mimeType?: string }
+  ): NodeRecord | null {
+    const existing = this.getNode(nodeId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(`UPDATE nodes SET name = ?, parent_id = ?, mime_type = ?, updated_at = ? WHERE id = ?`)
+      .run(
+        patch.name ?? existing.name,
+        patch.parentId !== undefined ? patch.parentId : existing.parentId,
+        patch.mimeType ?? existing.mimeType,
+        now,
+        nodeId
+      );
+    return this.getNode(nodeId);
+  }
+
+  markSubtreeTrashed(rootId: string, trashedAt: string | null): number {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `WITH RECURSIVE tree(id) AS (
+           SELECT id FROM nodes WHERE id = ?
+           UNION ALL
+           SELECT n.id FROM nodes n INNER JOIN tree t ON n.parent_id = t.id
+         )
+         UPDATE nodes SET trashed_at = ?, updated_at = ? WHERE id IN (SELECT id FROM tree)`
+      )
+      .run(rootId, trashedAt, now);
+    return Number(res.changes);
+  }
+
+  deleteNodeRow(nodeId: string): boolean {
+    const res = this.db.prepare(`DELETE FROM nodes WHERE id = ?`).run(nodeId);
+    return Number(res.changes) > 0;
+  }
+
+  listOrphanUploadingNodes(olderThanIso: string): NodeRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM nodes WHERE status = 'uploading' AND updated_at <= ?`)
+      .all(olderThanIso) as unknown as Array<Record<string, unknown>>;
+    return rows.map(toNodeRecord);
+  }
+
+  listExpiredTrashedRoots(olderThanIso: string): NodeRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT n.* FROM nodes n
+         LEFT JOIN nodes p ON n.parent_id = p.id
+         WHERE n.trashed_at IS NOT NULL AND n.trashed_at <= ?
+           AND (n.parent_id IS NULL OR p.trashed_at IS NULL)`
+      )
+      .all(olderThanIso) as unknown as Array<Record<string, unknown>>;
+    return rows.map(toNodeRecord);
+  }
+
+  // --- Chunks ---
+  upsertChunk(input: {
+    nodeId: string;
+    chunkIndex: number;
+    messageId: string;
+    webhookId: string | null;
+    webhookUrl: string;
+    plaintextSize: number;
+    ciphertextSize: number;
+    cdnUrl: string | null;
+    cdnExpiresAt: number | null;
+  }): void {
+    const urlEnc = encryptSecret(this.masterKey, input.webhookUrl, CHUNK_WEBHOOK_SECRET_CTX);
+    this.db
+      .prepare(
+        `INSERT INTO chunks (
+          node_id, chunk_index, message_id, webhook_id, webhook_url_enc,
+          plaintext_size, ciphertext_size, cdn_url, cdn_expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(node_id, chunk_index) DO UPDATE SET
+          message_id = excluded.message_id,
+          webhook_id = excluded.webhook_id,
+          webhook_url_enc = excluded.webhook_url_enc,
+          plaintext_size = excluded.plaintext_size,
+          ciphertext_size = excluded.ciphertext_size,
+          cdn_url = excluded.cdn_url,
+          cdn_expires_at = excluded.cdn_expires_at`
+      )
+      .run(
+        input.nodeId,
+        input.chunkIndex,
+        input.messageId,
+        input.webhookId,
+        urlEnc,
+        input.plaintextSize,
+        input.ciphertextSize,
+        input.cdnUrl,
+        input.cdnExpiresAt
+      );
+  }
+
+  decryptChunkWebhookUrl(chunk: ChunkRecord): string {
+    return decryptSecret(this.masterKey, chunk.webhookUrlEnc, CHUNK_WEBHOOK_SECRET_CTX);
+  }
+
+  getChunk(nodeId: string, chunkIndex: number): ChunkRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM chunks WHERE node_id = ? AND chunk_index = ?`)
+      .get(nodeId, chunkIndex) as Record<string, unknown> | undefined;
     return row ? toChunkRecord(row) : null;
   }
 
-  listChunks(fileId: string): ChunkRecord[] {
-    const stmt = this.db.prepare(`
-      SELECT file_id, chunk_index, message_id, webhook_index, webhook_url,
-             plaintext_size, ciphertext_size, cdn_url, cdn_expires_at
-      FROM chunks
-      WHERE file_id = ?
-      ORDER BY chunk_index ASC
-    `);
-    const rows = stmt.all(fileId) as unknown as ChunkRow[];
+  listChunks(nodeId: string): ChunkRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM chunks WHERE node_id = ? ORDER BY chunk_index ASC`)
+      .all(nodeId) as unknown as Array<Record<string, unknown>>;
     return rows.map(toChunkRecord);
   }
 
-  markFileReady(fileId: string): FileMetadata | null {
-    const stmt = this.db.prepare(`UPDATE files SET status = 'ready' WHERE id = ?`);
-    const result = stmt.run(fileId);
-    if (Number(result.changes) === 0) {
-      return null;
+  listChunksForNodes(nodeIds: string[]): ChunkRecord[] {
+    if (nodeIds.length === 0) return [];
+    const placeholders = nodeIds.map(() => "?").join(",");
+    const rows = this.db
+      .prepare(`SELECT * FROM chunks WHERE node_id IN (${placeholders}) ORDER BY node_id, chunk_index ASC`)
+      .all(...nodeIds) as unknown as Array<Record<string, unknown>>;
+    return rows.map(toChunkRecord);
+  }
+
+  updateChunkCdnUrl(nodeId: string, chunkIndex: number, cdnUrl: string, cdnExpiresAt: number | null): void {
+    this.db
+      .prepare(`UPDATE chunks SET cdn_url = ?, cdn_expires_at = ? WHERE node_id = ? AND chunk_index = ?`)
+      .run(cdnUrl, cdnExpiresAt, nodeId, chunkIndex);
+  }
+
+  deleteChunksForNode(nodeId: string): void {
+    this.db.prepare(`DELETE FROM chunks WHERE node_id = ?`).run(nodeId);
+  }
+
+  // --- Internal Shares ---
+  upsertShare(input: {
+    nodeId: string;
+    ownerId: string;
+    targetUserId: string;
+    permission: SharePermission;
+  }): ShareRecord {
+    const existing = this.db
+      .prepare(`SELECT * FROM shares WHERE node_id = ? AND target_user_id = ?`)
+      .get(input.nodeId, input.targetUserId) as Record<string, unknown> | undefined;
+    if (existing) {
+      this.db
+        .prepare(`UPDATE shares SET permission = ? WHERE id = ?`)
+        .run(input.permission, String(existing.id));
+      return {
+        id: String(existing.id),
+        nodeId: input.nodeId,
+        ownerId: input.ownerId,
+        targetUserId: input.targetUserId,
+        permission: input.permission,
+        createdAt: String(existing.created_at),
+      };
     }
-    return this.getFile(fileId);
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO shares (id, node_id, owner_id, target_user_id, permission, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, input.nodeId, input.ownerId, input.targetUserId, input.permission, now);
+    return {
+      id,
+      nodeId: input.nodeId,
+      ownerId: input.ownerId,
+      targetUserId: input.targetUserId,
+      permission: input.permission,
+      createdAt: now,
+    };
   }
 
-  updateChunkCdnUrl(fileId: string, chunkIndex: number, cdnUrl: string, cdnExpiresAt: number | null): void {
-    const stmt = this.db.prepare(`
-      UPDATE chunks
-      SET cdn_url = ?, cdn_expires_at = ?
-      WHERE file_id = ? AND chunk_index = ?
-    `);
-    stmt.run(cdnUrl, cdnExpiresAt, fileId, chunkIndex);
+  getShareById(id: string): ShareRecord | null {
+    const row = this.db.prepare(`SELECT * FROM shares WHERE id = ?`).get(id) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      nodeId: String(row.node_id),
+      ownerId: String(row.owner_id),
+      targetUserId: String(row.target_user_id),
+      permission: row.permission as SharePermission,
+      createdAt: String(row.created_at),
+    };
   }
 
-  invalidateFileCache(fileId: string): number {
-    const stmt = this.db.prepare(`
-      UPDATE chunks
-      SET cdn_url = NULL, cdn_expires_at = NULL
-      WHERE file_id = ?
-    `);
-    const result = stmt.run(fileId);
-    return Number(result.changes);
+  findShareForUserOnNodes(targetUserId: string, nodeIds: string[]): ShareRecord | null {
+    if (nodeIds.length === 0) return null;
+    const placeholders = nodeIds.map(() => "?").join(",");
+    // Prefer 'write' if multiple ancestor shares exist
+    const row = this.db
+      .prepare(
+        `SELECT * FROM shares WHERE target_user_id = ? AND node_id IN (${placeholders})
+         ORDER BY CASE WHEN permission = 'write' THEN 0 ELSE 1 END LIMIT 1`
+      )
+      .get(targetUserId, ...nodeIds) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      nodeId: String(row.node_id),
+      ownerId: String(row.owner_id),
+      targetUserId: String(row.target_user_id),
+      permission: row.permission as SharePermission,
+      createdAt: String(row.created_at),
+    };
   }
 
-  deleteFile(fileId: string): boolean {
-    const stmt = this.db.prepare(`DELETE FROM files WHERE id = ?`);
-    const result = stmt.run(fileId);
-    return Number(result.changes) > 0;
+  listSharesWithUser(targetUserId: string): InternalShareDto[] {
+    const rows = this.db
+      .prepare(
+        `SELECT s.id, s.node_id, n.name AS node_name, n.type AS node_type, n.size AS node_size, n.mime_type AS node_mime_type,
+                s.owner_id, ou.username AS owner_username,
+                s.target_user_id, tu.username AS target_username,
+                s.permission, s.created_at
+         FROM shares s
+         JOIN nodes n ON n.id = s.node_id
+         JOIN users ou ON ou.id = s.owner_id
+         JOIN users tu ON tu.id = s.target_user_id
+         WHERE s.target_user_id = ? AND n.trashed_at IS NULL AND n.status = 'ready'
+         ORDER BY s.created_at DESC`
+      )
+      .all(targetUserId) as unknown as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      nodeId: String(r.node_id),
+      nodeName: String(r.node_name),
+      nodeType: r.node_type as NodeType,
+      nodeSize: Number(r.node_size),
+      nodeMimeType: String(r.node_mime_type),
+      ownerId: String(r.owner_id),
+      ownerUsername: String(r.owner_username),
+      targetUserId: String(r.target_user_id),
+      targetUsername: String(r.target_username),
+      permission: r.permission as SharePermission,
+      createdAt: String(r.created_at),
+    }));
   }
 
-  getTableColumns(table: "files" | "chunks"): string[] {
-    const rows = this.db.prepare(`PRAGMA table_info(${table})`).all() as unknown as Array<{ name: string }>;
-    return rows.map((row) => row.name);
+  listSharesByOwner(ownerId: string, nodeId?: string): InternalShareDto[] {
+    const sql = `
+      SELECT s.id, s.node_id, n.name AS node_name, n.type AS node_type, n.size AS node_size, n.mime_type AS node_mime_type,
+             s.owner_id, ou.username AS owner_username,
+             s.target_user_id, tu.username AS target_username,
+             s.permission, s.created_at
+      FROM shares s
+      JOIN nodes n ON n.id = s.node_id
+      JOIN users ou ON ou.id = s.owner_id
+      JOIN users tu ON tu.id = s.target_user_id
+      WHERE s.owner_id = ? AND n.trashed_at IS NULL ${nodeId ? "AND s.node_id = ?" : ""}
+      ORDER BY s.created_at DESC`;
+    const rows = (nodeId
+      ? this.db.prepare(sql).all(ownerId, nodeId)
+      : this.db.prepare(sql).all(ownerId)) as unknown as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      nodeId: String(r.node_id),
+      nodeName: String(r.node_name),
+      nodeType: r.node_type as NodeType,
+      nodeSize: Number(r.node_size),
+      nodeMimeType: String(r.node_mime_type),
+      ownerId: String(r.owner_id),
+      ownerUsername: String(r.owner_username),
+      targetUserId: String(r.target_user_id),
+      targetUsername: String(r.target_username),
+      permission: r.permission as SharePermission,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  deleteShare(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM shares WHERE id = ?`).run(id);
+    return Number(res.changes) > 0;
+  }
+
+  // --- Public Share Links ---
+  createPublicLink(input: {
+    token: string;
+    nodeId: string;
+    ownerId: string;
+    passwordHash: string | null;
+    expiresAt: string | null;
+  }): PublicLinkRecord {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO public_links (id, token, node_id, owner_id, password_hash, expires_at, download_count, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?)`
+      )
+      .run(id, input.token, input.nodeId, input.ownerId, input.passwordHash, input.expiresAt, now);
+    return {
+      id,
+      token: input.token,
+      nodeId: input.nodeId,
+      ownerId: input.ownerId,
+      passwordHash: input.passwordHash,
+      expiresAt: input.expiresAt,
+      downloadCount: 0,
+      createdAt: now,
+    };
+  }
+
+  getPublicLinkByToken(token: string): PublicLinkRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM public_links WHERE token = ?`)
+      .get(token) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      token: String(row.token),
+      nodeId: String(row.node_id),
+      ownerId: String(row.owner_id),
+      passwordHash: row.password_hash ? String(row.password_hash) : null,
+      expiresAt: row.expires_at ? String(row.expires_at) : null,
+      downloadCount: Number(row.download_count),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  getPublicLinkById(id: string): PublicLinkRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM public_links WHERE id = ?`)
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      token: String(row.token),
+      nodeId: String(row.node_id),
+      ownerId: String(row.owner_id),
+      passwordHash: row.password_hash ? String(row.password_hash) : null,
+      expiresAt: row.expires_at ? String(row.expires_at) : null,
+      downloadCount: Number(row.download_count),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  listPublicLinksByOwner(ownerId: string, nodeId?: string): PublicLinkDto[] {
+    const sql = `
+      SELECT l.id, l.token, l.node_id, n.name AS node_name, n.type AS node_type,
+             l.password_hash, l.expires_at, l.download_count, l.created_at
+      FROM public_links l
+      JOIN nodes n ON n.id = l.node_id
+      WHERE l.owner_id = ? AND n.trashed_at IS NULL ${nodeId ? "AND l.node_id = ?" : ""}
+      ORDER BY l.created_at DESC`;
+    const rows = (nodeId
+      ? this.db.prepare(sql).all(ownerId, nodeId)
+      : this.db.prepare(sql).all(ownerId)) as unknown as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: String(r.id),
+      token: String(r.token),
+      nodeId: String(r.node_id),
+      nodeName: String(r.node_name),
+      nodeType: r.node_type as NodeType,
+      hasPassword: Boolean(r.password_hash),
+      expiresAt: r.expires_at ? String(r.expires_at) : null,
+      downloadCount: Number(r.download_count),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  incrementPublicLinkDownloads(id: string): void {
+    this.db
+      .prepare(`UPDATE public_links SET download_count = download_count + 1 WHERE id = ?`)
+      .run(id);
+  }
+
+  deletePublicLink(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM public_links WHERE id = ?`).run(id);
+    return Number(res.changes) > 0;
+  }
+
+  // --- WebDAV Locks ---
+  createWebDavLock(input: {
+    token: string;
+    nodePath: string;
+    ownerId: string;
+    scope: string;
+    depth: string;
+    ownerInfo: string | null;
+    expiresAt: number;
+  }): WebDavLockRecord {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO webdav_locks (token, node_path, owner_id, scope, depth, owner_info, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.token,
+        input.nodePath,
+        input.ownerId,
+        input.scope,
+        input.depth,
+        input.ownerInfo,
+        input.expiresAt,
+        now
+      );
+    return { ...input, createdAt: now };
+  }
+
+  getActiveWebDavLock(ownerId: string, nodePath: string): WebDavLockRecord | null {
+    const now = Date.now();
+    this.db.prepare(`DELETE FROM webdav_locks WHERE expires_at <= ?`).run(now);
+    const row = this.db
+      .prepare(
+        `SELECT * FROM webdav_locks WHERE owner_id = ? AND node_path = ? AND expires_at > ? LIMIT 1`
+      )
+      .get(ownerId, nodePath, now) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      token: String(row.token),
+      nodePath: String(row.node_path),
+      ownerId: String(row.owner_id),
+      scope: String(row.scope),
+      depth: String(row.depth),
+      ownerInfo: row.owner_info ? String(row.owner_info) : null,
+      expiresAt: Number(row.expires_at),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  refreshWebDavLock(token: string, ownerId: string, expiresAt: number): WebDavLockRecord | null {
+    const res = this.db
+      .prepare(`UPDATE webdav_locks SET expires_at = ? WHERE token = ? AND owner_id = ?`)
+      .run(expiresAt, token, ownerId);
+    if (Number(res.changes) === 0) return null;
+    const row = this.db.prepare(`SELECT * FROM webdav_locks WHERE token = ?`).get(token) as
+      | Record<string, unknown>
+      | undefined;
+    if (!row) return null;
+    return {
+      token: String(row.token),
+      nodePath: String(row.node_path),
+      ownerId: String(row.owner_id),
+      scope: String(row.scope),
+      depth: String(row.depth),
+      ownerInfo: row.owner_info ? String(row.owner_info) : null,
+      expiresAt: Number(row.expires_at),
+      createdAt: String(row.created_at),
+    };
+  }
+
+  deleteWebDavLock(token: string, ownerId: string): boolean {
+    const res = this.db
+      .prepare(`DELETE FROM webdav_locks WHERE token = ? AND owner_id = ?`)
+      .run(token, ownerId);
+    return Number(res.changes) > 0;
+  }
+
+  // --- Audit Logs ---
+  addAuditLog(input: {
+    userId?: string | null;
+    username?: string | null;
+    action: string;
+    targetType?: string | null;
+    targetId?: string | null;
+    detail?: string | null;
+    ip?: string | null;
+  }): void {
+    const safeDetail = input.detail ? redactWebhookSecrets(input.detail) : null;
+    this.db
+      .prepare(
+        `INSERT INTO audit_logs (user_id, username, action, target_type, target_id, detail, ip, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.userId ?? null,
+        input.username ?? null,
+        input.action,
+        input.targetType ?? null,
+        input.targetId ?? null,
+        safeDetail,
+        input.ip ?? null,
+        new Date().toISOString()
+      );
+  }
+
+  listAuditLogs(limit = 200, actionFilter?: string): AuditLogDto[] {
+    const clamped = Math.min(500, Math.max(1, limit));
+    const rows = (actionFilter
+      ? this.db
+          .prepare(`SELECT * FROM audit_logs WHERE action LIKE ? ORDER BY id DESC LIMIT ?`)
+          .all(`%${actionFilter}%`, clamped)
+      : this.db
+          .prepare(`SELECT * FROM audit_logs ORDER BY id DESC LIMIT ?`)
+          .all(clamped)) as unknown as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      userId: r.user_id ? String(r.user_id) : null,
+      username: r.username ? String(r.username) : null,
+      action: String(r.action),
+      targetType: r.target_type ? String(r.target_type) : null,
+      targetId: r.target_id ? String(r.target_id) : null,
+      detail: r.detail ? String(r.detail) : null,
+      ip: r.ip ? String(r.ip) : null,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  // --- Admin Stats ---
+  getAdminStats(): AdminStatsResponse {
+    const userSummary = this.db
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                SUM(CASE WHEN disabled = 0 THEN 1 ELSE 0 END) AS active,
+                COALESCE(SUM(used_bytes), 0) AS used,
+                COALESCE(SUM(quota_bytes), 0) AS quota
+         FROM users`
+      )
+      .get() as Record<string, unknown>;
+
+    const nodeSummary = this.db
+      .prepare(
+        `SELECT SUM(CASE WHEN type = 'file' AND status = 'ready' AND trashed_at IS NULL THEN 1 ELSE 0 END) AS files,
+                SUM(CASE WHEN type = 'folder' AND status = 'ready' AND trashed_at IS NULL THEN 1 ELSE 0 END) AS folders,
+                SUM(CASE WHEN trashed_at IS NOT NULL THEN 1 ELSE 0 END) AS trashed
+         FROM nodes`
+      )
+      .get() as Record<string, unknown>;
+
+    const chunkSummary = this.db
+      .prepare(`SELECT COUNT(*) AS total FROM chunks`)
+      .get() as { total: number };
+
+    const webhookSummary = this.db
+      .prepare(
+        `SELECT COUNT(*) AS total, SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS enabled FROM webhooks`
+      )
+      .get() as Record<string, unknown>;
+
+    const userUsageRows = this.db
+      .prepare(
+        `SELECT u.id AS user_id, u.username, u.used_bytes, u.quota_bytes,
+                COUNT(CASE WHEN n.type = 'file' AND n.status = 'ready' THEN 1 END) AS file_count
+         FROM users u
+         LEFT JOIN nodes n ON n.owner_id = u.id
+         GROUP BY u.id
+         ORDER BY u.used_bytes DESC, u.username ASC`
+      )
+      .all() as unknown as Array<Record<string, unknown>>;
+
+    const userUsage: AdminUserUsageItem[] = userUsageRows.map((r) => ({
+      userId: String(r.user_id),
+      username: String(r.username),
+      usedBytes: Number(r.used_bytes),
+      quotaBytes: Number(r.quota_bytes),
+      fileCount: Number(r.file_count),
+    }));
+
+    const mimeRows = this.db
+      .prepare(
+        `SELECT mime_type, COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS bytes
+         FROM nodes
+         WHERE type = 'file' AND status = 'ready'
+         GROUP BY mime_type`
+      )
+      .all() as unknown as Array<{ mime_type: string; cnt: number; bytes: number }>;
+
+    const categoryMap = new Map<string, AdminMimeBreakdownItem>();
+    for (const r of mimeRows) {
+      const cat = categorizeMime(r.mime_type);
+      const curr = categoryMap.get(cat) ?? { category: cat, bytes: 0, count: 0 };
+      curr.bytes += Number(r.bytes);
+      curr.count += Number(r.cnt);
+      categoryMap.set(cat, curr);
+    }
+
+    return {
+      totalUsers: Number(userSummary.total ?? 0),
+      activeUsers: Number(userSummary.active ?? 0),
+      totalFiles: Number(nodeSummary.files ?? 0),
+      totalFolders: Number(nodeSummary.folders ?? 0),
+      totalChunks: Number(chunkSummary.total ?? 0),
+      totalUsedBytes: Number(userSummary.used ?? 0),
+      totalQuotaBytes: Number(userSummary.quota ?? 0),
+      enabledWebhooks: Number(webhookSummary.enabled ?? 0),
+      totalWebhooks: Number(webhookSummary.total ?? 0),
+      trashedCount: Number(nodeSummary.trashed ?? 0),
+      userUsage,
+      mimeBreakdown: Array.from(categoryMap.values()).sort((a, b) => b.bytes - a.bytes),
+    };
   }
 
   close(): void {
