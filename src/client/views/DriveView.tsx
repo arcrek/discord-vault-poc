@@ -1,0 +1,1292 @@
+import CheckCircleRoundedIcon from "@mui/icons-material/CheckCircleRounded";
+import CloseRoundedIcon from "@mui/icons-material/CloseRounded";
+import CloudUploadRoundedIcon from "@mui/icons-material/CloudUploadRounded";
+import ContentCopyRoundedIcon from "@mui/icons-material/ContentCopyRounded";
+import CreateNewFolderRoundedIcon from "@mui/icons-material/CreateNewFolderRounded";
+import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
+import DownloadRoundedIcon from "@mui/icons-material/DownloadRounded";
+import DriveFileMoveRoundedIcon from "@mui/icons-material/DriveFileMoveRounded";
+import DriveFileRenameOutlineRoundedIcon from "@mui/icons-material/DriveFileRenameOutlineRounded";
+import ErrorOutlineRoundedIcon from "@mui/icons-material/ErrorOutlineRounded";
+import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
+import GridViewRoundedIcon from "@mui/icons-material/GridViewRounded";
+import HomeRoundedIcon from "@mui/icons-material/HomeRounded";
+import MoreVertRoundedIcon from "@mui/icons-material/MoreVertRounded";
+import NavigateNextRoundedIcon from "@mui/icons-material/NavigateNextRounded";
+import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
+import ShareRoundedIcon from "@mui/icons-material/ShareRounded";
+import UploadFileRoundedIcon from "@mui/icons-material/UploadFileRounded";
+import ViewListRoundedIcon from "@mui/icons-material/ViewListRounded";
+import VisibilityRoundedIcon from "@mui/icons-material/VisibilityRounded";
+import Alert from "@mui/material/Alert";
+import Box from "@mui/material/Box";
+import Breadcrumbs from "@mui/material/Breadcrumbs";
+import Button from "@mui/material/Button";
+import Card from "@mui/material/Card";
+import CardActionArea from "@mui/material/CardActionArea";
+import CardContent from "@mui/material/CardContent";
+import Chip from "@mui/material/Chip";
+import CircularProgress from "@mui/material/CircularProgress";
+import Dialog from "@mui/material/Dialog";
+import DialogActions from "@mui/material/DialogActions";
+import DialogContent from "@mui/material/DialogContent";
+import DialogTitle from "@mui/material/DialogTitle";
+import Divider from "@mui/material/Divider";
+import IconButton from "@mui/material/IconButton";
+import LinearProgress from "@mui/material/LinearProgress";
+import Link from "@mui/material/Link";
+import ListItemIcon from "@mui/material/ListItemIcon";
+import ListItemText from "@mui/material/ListItemText";
+import Menu from "@mui/material/Menu";
+import MenuItem from "@mui/material/MenuItem";
+import Paper from "@mui/material/Paper";
+import Stack from "@mui/material/Stack";
+import TextField from "@mui/material/TextField";
+import ToggleButton from "@mui/material/ToggleButton";
+import ToggleButtonGroup from "@mui/material/ToggleButtonGroup";
+import Tooltip from "@mui/material/Tooltip";
+import Typography from "@mui/material/Typography";
+import { DataGrid, type GridColDef } from "@mui/x-data-grid";
+import { SimpleTreeView } from "@mui/x-tree-view/SimpleTreeView";
+import { TreeItem } from "@mui/x-tree-view/TreeItem";
+import {
+  type ChangeEvent,
+  type DragEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import type {
+  BreadcrumbItem,
+  FolderTreeItem,
+  NodeDto,
+} from "../../shared/types.js";
+import {
+  copyNode,
+  createFolder,
+  listNodes,
+  moveNode,
+  nodeContentUrl,
+  renameNode,
+  searchNodes,
+  trashNode,
+  uploadFileWithProgress,
+} from "../api.js";
+import { FileIcon } from "../components/FileIcon.js";
+import { PreviewDialog, type PreviewTarget } from "../components/PreviewDialog.js";
+import { ShareDialog } from "../components/ShareDialog.js";
+import {
+  type FolderTreeNode,
+  type MimeFilter,
+  buildFolderTree,
+  collectDescendantIds,
+  formatBytes,
+  formatDate,
+  matchesMimeFilter,
+} from "../utils/format.js";
+
+interface UploadItem {
+  id: string;
+  name: string;
+  size: number;
+  progress: number;
+  status: "uploading" | "done" | "error";
+  error?: string;
+}
+
+export interface DriveViewProps {
+  folderId: string | null;
+  searchQuery: string;
+  folderTree: FolderTreeItem[];
+  uploadSignal: number;
+  newFolderSignal: number;
+  onSelectFolder: (folderId: string | null) => void;
+  onClearSearch: () => void;
+  onDataMutated: () => void;
+  onNotify: (message: string, severity?: "success" | "error" | "info") => void;
+}
+
+const MIME_CHIPS: Array<{ value: MimeFilter; label: string }> = [
+  { value: "all", label: "Tất cả" },
+  { value: "video", label: "Video" },
+  { value: "image", label: "Ảnh" },
+  { value: "audio", label: "Âm thanh" },
+  { value: "document", label: "Tài liệu" },
+];
+
+function renderSelectableTree(nodes: FolderTreeNode[], disabledIds: Set<string>) {
+  return nodes.map((node) => {
+    const isDisabled = disabledIds.has(node.id);
+    return (
+      <TreeItem
+        key={node.id}
+        itemId={node.id}
+        disabled={isDisabled}
+        label={
+          <Stack direction="row" spacing={0.75} sx={{ alignItems: "center", py: 0.25 }}>
+            <FolderOutlinedIcon fontSize="small" color={isDisabled ? "disabled" : "primary"} />
+            <Typography variant="body2" noWrap>
+              {node.name}
+            </Typography>
+          </Stack>
+        }
+      >
+        {node.children.length > 0 ? renderSelectableTree(node.children, disabledIds) : null}
+      </TreeItem>
+    );
+  });
+}
+
+export function DriveView({
+  folderId,
+  searchQuery,
+  folderTree,
+  uploadSignal,
+  newFolderSignal,
+  onSelectFolder,
+  onClearSearch,
+  onDataMutated,
+  onNotify,
+}: DriveViewProps) {
+  const [folder, setFolder] = useState<NodeDto | null>(null);
+  const [breadcrumbs, setBreadcrumbs] = useState<BreadcrumbItem[]>([]);
+  const [nodes, setNodes] = useState<NodeDto[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [mimeFilter, setMimeFilter] = useState<MimeFilter>("all");
+  const [viewMode, setViewMode] = useState<"list" | "grid">("list");
+  const [dragActive, setDragActive] = useState(false);
+
+  // Upload queue
+  const [uploads, setUploads] = useState<UploadItem[]>([]);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Dialogs & menus
+  const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
+  const [shareNode, setShareNode] = useState<NodeDto | null>(null);
+  const [menuAnchor, setMenuAnchor] = useState<HTMLElement | null>(null);
+  const [menuNode, setMenuNode] = useState<NodeDto | null>(null);
+
+  // Create Folder dialog
+  const [createOpen, setCreateOpen] = useState(false);
+  const [newFolderName, setNewFolderName] = useState("");
+  const [creatingFolder, setCreatingFolder] = useState(false);
+
+  // Rename dialog
+  const [renameTarget, setRenameTarget] = useState<NodeDto | null>(null);
+  const [renameValue, setRenameValue] = useState("");
+  const [renaming, setRenaming] = useState(false);
+
+  // Move / Copy dialog
+  const [transferMode, setTransferMode] = useState<"move" | "copy" | null>(null);
+  const [transferTarget, setTransferTarget] = useState<NodeDto | null>(null);
+  const [selectedDestId, setSelectedDestId] = useState<string>("__root__");
+  const [transferring, setTransferring] = useState(false);
+
+  const isSearching = searchQuery.trim().length > 0;
+  const canWrite =
+    !isSearching &&
+    (folder === null || folder.permission === "owner" || folder.permission === "write");
+  const isSharedFolder = folder !== null && folder.permission !== "owner";
+
+  const loadListing = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = isSearching
+        ? await searchNodes(searchQuery.trim())
+        : await listNodes(folderId);
+      setFolder(res.folder);
+      setBreadcrumbs(res.breadcrumbs);
+      setNodes(res.nodes);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Không thể tải danh sách tệp");
+    } finally {
+      setLoading(false);
+    }
+  }, [folderId, isSearching, searchQuery]);
+
+  useEffect(() => {
+    void loadListing();
+  }, [loadListing]);
+
+  // React to FAB triggers from AppShell
+  const prevUploadSignal = useRef(uploadSignal);
+  useEffect(() => {
+    if (uploadSignal !== prevUploadSignal.current) {
+      prevUploadSignal.current = uploadSignal;
+      if (!canWrite) {
+        onNotify("Thư mục này chỉ có quyền xem (Read-only)", "info");
+      } else {
+        fileInputRef.current?.click();
+      }
+    }
+  }, [uploadSignal, canWrite, onNotify]);
+
+  const prevNewFolderSignal = useRef(newFolderSignal);
+  useEffect(() => {
+    if (newFolderSignal !== prevNewFolderSignal.current) {
+      prevNewFolderSignal.current = newFolderSignal;
+      if (!canWrite) {
+        onNotify("Thư mục này chỉ có quyền xem (Read-only)", "info");
+      } else {
+        setNewFolderName("");
+        setCreateOpen(true);
+      }
+    }
+  }, [newFolderSignal, canWrite, onNotify]);
+
+  const filteredNodes = useMemo(() => {
+    if (mimeFilter === "all") return nodes;
+    return nodes.filter((n) => n.type === "folder" || matchesMimeFilter(n.mimeType, mimeFilter));
+  }, [nodes, mimeFilter]);
+
+  const nestedTree = useMemo(() => buildFolderTree(folderTree), [folderTree]);
+
+  const disabledDestIds = useMemo(() => {
+    if (!transferTarget || transferMode !== "move" || transferTarget.type !== "folder") {
+      return new Set<string>();
+    }
+    return collectDescendantIds(folderTree, transferTarget.id);
+  }, [folderTree, transferMode, transferTarget]);
+
+  const handleFilesUpload = useCallback(
+    async (fileList: FileList | File[]) => {
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+      if (!canWrite) {
+        onNotify("Bạn không có quyền tải tệp lên thư mục này", "error");
+        return;
+      }
+
+      const targetParent = folderId;
+      let anySuccess = false;
+
+      for (const file of files) {
+        const itemId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        setUploads((prev) => [
+          {
+            id: itemId,
+            name: file.name,
+            size: file.size,
+            progress: 0,
+            status: "uploading",
+          },
+          ...prev,
+        ]);
+
+        try {
+          await uploadFileWithProgress(file, {
+            parentId: targetParent,
+            overwrite: true,
+            onProgress: (percent) => {
+              setUploads((prev) =>
+                prev.map((u) => (u.id === itemId ? { ...u, progress: percent } : u))
+              );
+            },
+          });
+          setUploads((prev) =>
+            prev.map((u) => (u.id === itemId ? { ...u, progress: 100, status: "done" } : u))
+          );
+          anySuccess = true;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : "Tải lên thất bại";
+          setUploads((prev) =>
+            prev.map((u) => (u.id === itemId ? { ...u, status: "error", error: msg } : u))
+          );
+          onNotify(`Lỗi tải lên "${file.name}": ${msg}`, "error");
+        }
+      }
+
+      if (anySuccess) {
+        onNotify(
+          files.length === 1
+            ? `Đã tải lên "${files[0]!.name}"`
+            : `Đã hoàn tất tải tệp lên`,
+          "success"
+        );
+        onDataMutated();
+        await loadListing();
+      }
+    },
+    [canWrite, folderId, loadListing, onDataMutated, onNotify]
+  );
+
+  const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files && e.target.files.length > 0) {
+      void handleFilesUpload(e.target.files);
+      e.target.value = "";
+    }
+  };
+
+  const handleDrop = (e: DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDragActive(false);
+    if (!canWrite) return;
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      void handleFilesUpload(e.dataTransfer.files);
+    }
+  };
+
+  const handleCreateFolderSubmit = async () => {
+    const trimmed = newFolderName.trim();
+    if (!trimmed) return;
+    setCreatingFolder(true);
+    try {
+      await createFolder(folderId, trimmed);
+      setCreateOpen(false);
+      setNewFolderName("");
+      onNotify(`Đã tạo thư mục "${trimmed}"`, "success");
+      onDataMutated();
+      await loadListing();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Không thể tạo thư mục", "error");
+    } finally {
+      setCreatingFolder(false);
+    }
+  };
+
+  const handleRenameSubmit = async () => {
+    if (!renameTarget) return;
+    const trimmed = renameValue.trim();
+    if (!trimmed) return;
+    setRenaming(true);
+    try {
+      await renameNode(renameTarget.id, trimmed);
+      setRenameTarget(null);
+      onNotify(`Đã đổi tên thành "${trimmed}"`, "success");
+      onDataMutated();
+      await loadListing();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Không thể đổi tên", "error");
+    } finally {
+      setRenaming(false);
+    }
+  };
+
+  const handleTransferSubmit = async () => {
+    if (!transferTarget || !transferMode) return;
+    const destId = selectedDestId === "__root__" ? null : selectedDestId;
+    setTransferring(true);
+    try {
+      if (transferMode === "move") {
+        await moveNode(transferTarget.id, destId);
+        onNotify(`Đã di chuyển "${transferTarget.name}"`, "success");
+      } else {
+        await copyNode(transferTarget.id, destId);
+        onNotify(`Đã sao chép "${transferTarget.name}"`, "success");
+      }
+      setTransferMode(null);
+      setTransferTarget(null);
+      onDataMutated();
+      await loadListing();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Thao tác thất bại", "error");
+    } finally {
+      setTransferring(false);
+    }
+  };
+
+  const handleTrash = async (node: NodeDto) => {
+    try {
+      await trashNode(node.id);
+      onNotify(`Đã chuyển "${node.name}" vào thùng rác`, "info");
+      onDataMutated();
+      await loadListing();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "Không thể xóa mục này", "error");
+    }
+  };
+
+  const openNode = (node: NodeDto) => {
+    if (node.type === "folder") {
+      if (isSearching) onClearSearch();
+      onSelectFolder(node.id);
+    } else {
+      setPreviewTarget({
+        name: node.name,
+        mimeType: node.mimeType,
+        size: node.size,
+        updatedAt: node.updatedAt,
+        contentUrl: nodeContentUrl(node.id, false),
+        downloadUrl: nodeContentUrl(node.id, true),
+      });
+    }
+  };
+
+  const openMoreMenu = (e: React.MouseEvent<HTMLElement>, node: NodeDto) => {
+    e.stopPropagation();
+    setMenuAnchor(e.currentTarget);
+    setMenuNode(node);
+  };
+
+  const closeMoreMenu = () => {
+    setMenuAnchor(null);
+    setMenuNode(null);
+  };
+
+  const columns: GridColDef<NodeDto>[] = useMemo(
+    () => [
+      {
+        field: "name",
+        headerName: "Tên",
+        flex: 2.2,
+        minWidth: 220,
+        renderCell: (params) => {
+          const n = params.row;
+          return (
+            <Stack
+              direction="row"
+              spacing={1.25}
+              sx={{ alignItems: "center", height: "100%", width: "100%", cursor: "pointer", minWidth: 0 }}
+              onClick={() => openNode(n)}
+            >
+              <FileIcon type={n.type} mimeType={n.mimeType} name={n.name} sx={{ flexShrink: 0 }} />
+              <Typography variant="body2" noWrap sx={{ fontWeight: n.type === "folder" ? 600 : 500 }}>
+                {n.name}
+              </Typography>
+              {n.permission && n.permission !== "owner" && (
+                <Chip
+                  size="small"
+                  variant="outlined"
+                  label={n.permission === "write" ? "Sửa" : "Xem"}
+                  sx={{ height: 20, fontSize: "0.7rem" }}
+                />
+              )}
+            </Stack>
+          );
+        },
+      },
+      {
+        field: "size",
+        headerName: "Kích thước",
+        width: 120,
+        align: "right",
+        headerAlign: "right",
+        valueFormatter: (_value, row) => (row.type === "folder" ? "—" : formatBytes(row.size)),
+      },
+      {
+        field: "updatedAt",
+        headerName: "Cập nhật",
+        width: 165,
+        valueFormatter: (value) => formatDate(value as string),
+      },
+      {
+        field: "actions",
+        headerName: "Thao tác",
+        width: 170,
+        sortable: false,
+        filterable: false,
+        align: "right",
+        headerAlign: "right",
+        renderCell: (params) => {
+          const n = params.row;
+          const isOwner = !n.permission || n.permission === "owner";
+          return (
+            <Stack
+              direction="row"
+              spacing={0.25}
+              sx={{ alignItems: "center", justifyContent: "flex-end", height: "100%" }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {n.type === "file" && (
+                <>
+                  <Tooltip title="Xem trước">
+                    <IconButton
+                      size="small"
+                      onClick={() => openNode(n)}
+                      aria-label={`Xem trước ${n.name}`}
+                    >
+                      <VisibilityRoundedIcon fontSize="small" />
+                    </IconButton>
+                  </Tooltip>
+                  <Tooltip title="Tải xuống">
+                    <IconButton
+                      size="small"
+                      component="a"
+                      href={nodeContentUrl(n.id, true)}
+                      download={n.name}
+                      aria-label={`Tải xuống ${n.name}`}
+                    >
+                      <DownloadRoundedIcon fontSize="small" />
+                    </IconButton>
+                  </Tooltip>
+                </>
+              )}
+              {isOwner && (
+                <Tooltip title="Chia sẻ">
+                  <IconButton
+                    size="small"
+                    onClick={() => setShareNode(n)}
+                    aria-label={`Chia sẻ ${n.name}`}
+                    data-testid={`node-share-btn-${n.id}`}
+                  >
+                    <ShareRoundedIcon fontSize="small" />
+                  </IconButton>
+                </Tooltip>
+              )}
+              <Tooltip title="Thêm thao tác">
+                <IconButton
+                  size="small"
+                  onClick={(e) => openMoreMenu(e, n)}
+                  aria-label={`Thao tác cho ${n.name}`}
+                  data-testid={`node-more-btn-${n.id}`}
+                >
+                  <MoreVertRoundedIcon fontSize="small" />
+                </IconButton>
+              </Tooltip>
+            </Stack>
+          );
+        },
+      },
+    ],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [isSearching]
+  );
+
+  const hasActiveUploads = uploads.some((u) => u.status === "uploading");
+
+  return (
+    <Box
+      sx={{
+        flex: 1,
+        display: "flex",
+        flexDirection: "column",
+        position: "relative",
+        minHeight: 0,
+      }}
+      onDragOver={(e) => {
+        if (!canWrite) return;
+        e.preventDefault();
+        setDragActive(true);
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragActive(false);
+      }}
+      onDrop={handleDrop}
+    >
+      {/* Hidden multi-file input */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        style={{ display: "none" }}
+        data-testid="file-upload-input"
+        onChange={handleFileInputChange}
+      />
+
+      {/* Drag & drop overlay */}
+      {dragActive && canWrite && (
+        <Box
+          sx={{
+            position: "absolute",
+            inset: 12,
+            zIndex: 20,
+            borderRadius: 5,
+            border: (t) => `2px dashed ${(t.vars ?? t).palette.primary.main}`,
+            bgcolor: "primaryContainer",
+            opacity: 0.92,
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 1.5,
+            pointerEvents: "none",
+          }}
+        >
+          <CloudUploadRoundedIcon sx={{ fontSize: 56, color: "primary.main" }} />
+          <Typography variant="h6" color="primary.main">
+            Thả tệp vào đây để tải lên DiscordVault
+          </Typography>
+        </Box>
+      )}
+
+      {/* Top Header: Breadcrumbs & Action Bar */}
+      <Box sx={{ px: { xs: 2, md: 3 }, pt: 2.5, pb: 1.5 }}>
+        <Stack
+          direction={{ xs: "column", sm: "row" }}
+          spacing={1.5}
+          sx={{
+            alignItems: { xs: "flex-start", sm: "center" },
+            justifyContent: "space-between",
+          }}
+        >
+          <Stack direction="row" spacing={1} useFlexGap sx={{ alignItems: "center", flexWrap: "wrap" }}>
+            <Breadcrumbs
+              separator={<NavigateNextRoundedIcon fontSize="small" />}
+              aria-label="Đường dẫn thư mục"
+            >
+              {breadcrumbs.map((crumb, idx) => {
+                const isLast = idx === breadcrumbs.length - 1;
+                if (isLast) {
+                  return (
+                    <Typography
+                      key={crumb.id ?? "root"}
+                      variant="h6"
+                      color="text.primary"
+                      sx={{ display: "flex", alignItems: "center", gap: 0.75 }}
+                    >
+                      {idx === 0 && !isSearching && <HomeRoundedIcon fontSize="small" />}
+                      {crumb.name}
+                    </Typography>
+                  );
+                }
+                return (
+                  <Link
+                    key={crumb.id ?? "root"}
+                    component="button"
+                    underline="hover"
+                    color="text.secondary"
+                    onClick={() => {
+                      if (isSearching) onClearSearch();
+                      onSelectFolder(crumb.id);
+                    }}
+                    sx={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 0.5,
+                      fontSize: "1rem",
+                      fontWeight: 500,
+                    }}
+                  >
+                    {idx === 0 && <HomeRoundedIcon fontSize="small" />}
+                    {crumb.name}
+                  </Link>
+                );
+              })}
+            </Breadcrumbs>
+
+            {isSharedFolder && folder && (
+              <Chip
+                size="small"
+                color={folder.permission === "write" ? "primary" : "default"}
+                label={
+                  folder.permission === "write"
+                    ? `Thư mục chia sẻ · Có thể chỉnh sửa`
+                    : `Thư mục chia sẻ · Chỉ xem`
+                }
+                data-testid="shared-folder-permission-chip"
+              />
+            )}
+          </Stack>
+
+          <Stack direction="row" spacing={1} sx={{ alignItems: "center" }}>
+            {canWrite && (
+              <>
+                <Button
+                  size="small"
+                  variant="outlined"
+                  startIcon={<CreateNewFolderRoundedIcon />}
+                  onClick={() => {
+                    setNewFolderName("");
+                    setCreateOpen(true);
+                  }}
+                  data-testid="toolbar-new-folder-btn"
+                >
+                  Thư mục mới
+                </Button>
+                <Button
+                  size="small"
+                  variant="contained"
+                  startIcon={<UploadFileRoundedIcon />}
+                  onClick={() => fileInputRef.current?.click()}
+                  data-testid="toolbar-upload-btn"
+                >
+                  Tải tệp lên
+                </Button>
+              </>
+            )}
+
+            <Tooltip title="Làm mới">
+              <IconButton size="small" onClick={() => void loadListing()} aria-label="Làm mới">
+                <RefreshRoundedIcon fontSize="small" />
+              </IconButton>
+            </Tooltip>
+
+            <ToggleButtonGroup
+              size="small"
+              exclusive
+              value={viewMode}
+              onChange={(_, val) => {
+                if (val) setViewMode(val);
+              }}
+              aria-label="Chế độ hiển thị"
+            >
+              <ToggleButton value="list" data-testid="view-mode-list" aria-label="Danh sách">
+                <ViewListRoundedIcon fontSize="small" />
+              </ToggleButton>
+              <ToggleButton value="grid" data-testid="view-mode-grid" aria-label="Lưới">
+                <GridViewRoundedIcon fontSize="small" />
+              </ToggleButton>
+            </ToggleButtonGroup>
+          </Stack>
+        </Stack>
+
+        {/* MIME Filter Chips */}
+        <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: "wrap", mt: 2 }}>
+          {MIME_CHIPS.map((c) => (
+            <Chip
+              key={c.value}
+              label={c.label}
+              clickable
+              color={mimeFilter === c.value ? "primary" : "default"}
+              variant={mimeFilter === c.value ? "filled" : "outlined"}
+              onClick={() => setMimeFilter(c.value)}
+              data-testid={`mime-filter-${c.value}`}
+            />
+          ))}
+        </Stack>
+      </Box>
+
+      <Divider />
+
+      {/* Main Content Body */}
+      <Box sx={{ flex: 1, p: { xs: 1.5, md: 2.5 }, overflow: "auto", minHeight: 0 }}>
+        {error && (
+          <Alert severity="error" sx={{ mb: 2, borderRadius: 3 }}>
+            {error}
+          </Alert>
+        )}
+
+        {loading ? (
+          <Stack sx={{ alignItems: "center", justifyContent: "center", py: 10 }}>
+            <CircularProgress />
+          </Stack>
+        ) : filteredNodes.length === 0 ? (
+          <Stack
+            spacing={1.5}
+            sx={{
+              alignItems: "center",
+              justifyContent: "center",
+              py: 10,
+              px: 3,
+              borderRadius: 5,
+              bgcolor: "surfaceContainer",
+              textAlign: "center",
+            }}
+          >
+            <CloudUploadRoundedIcon sx={{ fontSize: 56, color: "text.disabled" }} />
+            <Typography variant="h6" color="text.secondary">
+              {isSearching
+                ? `Không tìm thấy kết quả cho "${searchQuery}"`
+                : "Thư mục này đang trống"}
+            </Typography>
+            <Typography variant="body2" color="text.secondary">
+              {canWrite
+                ? "Kéo thả tệp vào đây hoặc nhấn nút Tải tệp lên để bắt đầu."
+                : "Chưa có tệp hoặc thư mục con nào được hiển thị."}
+            </Typography>
+            {canWrite && (
+              <Stack direction="row" spacing={1.5} sx={{ pt: 1 }}>
+                <Button
+                  variant="contained"
+                  startIcon={<UploadFileRoundedIcon />}
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  Tải tệp lên
+                </Button>
+                <Button
+                  variant="outlined"
+                  startIcon={<CreateNewFolderRoundedIcon />}
+                  onClick={() => {
+                    setNewFolderName("");
+                    setCreateOpen(true);
+                  }}
+                >
+                  Tạo thư mục
+                </Button>
+              </Stack>
+            )}
+          </Stack>
+        ) : viewMode === "list" ? (
+          <Box sx={{ width: "100%" }}>
+            <DataGrid
+              rows={filteredNodes}
+              columns={columns}
+              getRowId={(row) => row.id}
+              autoHeight
+              disableRowSelectionOnClick
+              pageSizeOptions={[25, 50, 100]}
+              initialState={{
+                pagination: { paginationModel: { pageSize: 25, page: 0 } },
+              }}
+              sx={{
+                border: "none",
+                "& .MuiDataGrid-columnHeaders": {
+                  bgcolor: "surfaceContainer",
+                  borderRadius: 3,
+                },
+                "& .MuiDataGrid-row:hover": {
+                  bgcolor: "action.hover",
+                },
+              }}
+            />
+          </Box>
+        ) : (
+          <Box
+            sx={{
+              display: "grid",
+              gridTemplateColumns: {
+                xs: "repeat(auto-fill, minmax(160px, 1fr))",
+                sm: "repeat(auto-fill, minmax(200px, 1fr))",
+              },
+              gap: 2,
+            }}
+          >
+            {filteredNodes.map((n) => {
+              const isOwner = !n.permission || n.permission === "owner";
+              const isImage = n.type === "file" && n.mimeType.toLowerCase().startsWith("image/");
+              return (
+                <Card
+                  key={n.id}
+                  sx={{
+                    bgcolor: "surfaceContainer",
+                    transition: "transform 160ms ease, box-shadow 160ms ease",
+                    "&:hover": {
+                      transform: "translateY(-2px)",
+                      boxShadow: "0 6px 20px rgba(0, 0, 0, 0.08)",
+                    },
+                  }}
+                >
+                  <CardActionArea onClick={() => openNode(n)} sx={{ p: 0 }}>
+                    <Box
+                      sx={{
+                        height: 118,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        bgcolor: "surfaceContainerHigh",
+                        position: "relative",
+                        overflow: "hidden",
+                      }}
+                    >
+                      {isImage ? (
+                        <Box
+                          component="img"
+                          src={nodeContentUrl(n.id, false)}
+                          alt={n.name}
+                          loading="lazy"
+                          sx={{ width: "100%", height: "100%", objectFit: "cover" }}
+                        />
+                      ) : (
+                        <FileIcon
+                          type={n.type}
+                          mimeType={n.mimeType}
+                          name={n.name}
+                          sx={{ fontSize: 48 }}
+                        />
+                      )}
+                    </Box>
+                  </CardActionArea>
+                  <CardContent sx={{ p: 1.5, "&:last-child": { pb: 1.5 } }}>
+                    <Stack direction="row" spacing={0.5} sx={{ alignItems: "center", justifyContent: "space-between" }}>
+                      <Box sx={{ minWidth: 0, flex: 1 }}>
+                        <Typography variant="body2" noWrap title={n.name} sx={{ fontWeight: 600 }}>
+                          {n.name}
+                        </Typography>
+                        <Typography variant="caption" color="text.secondary" noWrap sx={{ display: "block" }}>
+                          {n.type === "folder" ? "Thư mục" : formatBytes(n.size)}
+                        </Typography>
+                      </Box>
+                      <Stack direction="row" spacing={0}>
+                        {isOwner && (
+                          <IconButton
+                            size="small"
+                            onClick={() => setShareNode(n)}
+                            aria-label={`Chia sẻ ${n.name}`}
+                          >
+                            <ShareRoundedIcon fontSize="small" />
+                          </IconButton>
+                        )}
+                        <IconButton
+                          size="small"
+                          onClick={(e) => openMoreMenu(e, n)}
+                          aria-label={`Thao tác ${n.name}`}
+                        >
+                          <MoreVertRoundedIcon fontSize="small" />
+                        </IconButton>
+                      </Stack>
+                    </Stack>
+                  </CardContent>
+                </Card>
+              );
+            })}
+          </Box>
+        )}
+      </Box>
+
+      {/* Node Context Menu */}
+      <Menu
+        anchorEl={menuAnchor}
+        open={Boolean(menuAnchor && menuNode)}
+        onClose={closeMoreMenu}
+      >
+        {menuNode && menuNode.type === "file" && (
+          <MenuItem
+            onClick={() => {
+              const target = menuNode;
+              closeMoreMenu();
+              openNode(target);
+            }}
+          >
+            <ListItemIcon>
+              <VisibilityRoundedIcon fontSize="small" />
+            </ListItemIcon>
+            <ListItemText>Xem trước</ListItemText>
+          </MenuItem>
+        )}
+        {menuNode && menuNode.type === "file" && (
+          <MenuItem
+            component="a"
+            href={nodeContentUrl(menuNode.id, true)}
+            download={menuNode.name}
+            onClick={closeMoreMenu}
+          >
+            <ListItemIcon>
+              <DownloadRoundedIcon fontSize="small" />
+            </ListItemIcon>
+            <ListItemText>Tải xuống</ListItemText>
+          </MenuItem>
+        )}
+        {menuNode && (!menuNode.permission || menuNode.permission === "owner") && (
+          <MenuItem
+            onClick={() => {
+              const target = menuNode;
+              closeMoreMenu();
+              setShareNode(target);
+            }}
+          >
+            <ListItemIcon>
+              <ShareRoundedIcon fontSize="small" />
+            </ListItemIcon>
+            <ListItemText>Chia sẻ</ListItemText>
+          </MenuItem>
+        )}
+        {menuNode &&
+          (!menuNode.permission ||
+            menuNode.permission === "owner" ||
+            menuNode.permission === "write") && (
+            <MenuItem
+              data-testid="menu-rename"
+              onClick={() => {
+                const target = menuNode;
+                closeMoreMenu();
+                setRenameTarget(target);
+                setRenameValue(target.name);
+              }}
+            >
+              <ListItemIcon>
+                <DriveFileRenameOutlineRoundedIcon fontSize="small" />
+              </ListItemIcon>
+              <ListItemText>Đổi tên</ListItemText>
+            </MenuItem>
+          )}
+        {menuNode &&
+          (!menuNode.permission ||
+            menuNode.permission === "owner" ||
+            menuNode.permission === "write") && (
+            <MenuItem
+              data-testid="menu-move"
+              onClick={() => {
+                const target = menuNode;
+                closeMoreMenu();
+                setTransferMode("move");
+                setTransferTarget(target);
+                setSelectedDestId(target.parentId ?? "__root__");
+              }}
+            >
+              <ListItemIcon>
+                <DriveFileMoveRoundedIcon fontSize="small" />
+              </ListItemIcon>
+              <ListItemText>Di chuyển</ListItemText>
+            </MenuItem>
+          )}
+        {menuNode && (
+          <MenuItem
+            data-testid="menu-copy"
+            onClick={() => {
+              const target = menuNode;
+              closeMoreMenu();
+              setTransferMode("copy");
+              setTransferTarget(target);
+              setSelectedDestId("__root__");
+            }}
+          >
+            <ListItemIcon>
+              <ContentCopyRoundedIcon fontSize="small" />
+            </ListItemIcon>
+            <ListItemText>Sao chép vào Ổ đĩa của tôi</ListItemText>
+          </MenuItem>
+        )}
+        {menuNode &&
+          (!menuNode.permission ||
+            menuNode.permission === "owner" ||
+            menuNode.permission === "write") && (
+            <>
+              <Divider />
+              <MenuItem
+                data-testid="menu-trash"
+                sx={{ color: "error.main" }}
+                onClick={() => {
+                  const target = menuNode;
+                  closeMoreMenu();
+                  void handleTrash(target);
+                }}
+              >
+                <ListItemIcon sx={{ color: "error.main" }}>
+                  <DeleteOutlineRoundedIcon fontSize="small" />
+                </ListItemIcon>
+                <ListItemText>Chuyển vào thùng rác</ListItemText>
+              </MenuItem>
+            </>
+          )}
+      </Menu>
+
+      {/* Floating Upload Queue Card */}
+      {uploads.length > 0 && (
+        <Paper
+          elevation={4}
+          data-testid="upload-queue-card"
+          sx={{
+            position: "fixed",
+            bottom: 24,
+            right: 24,
+            width: 340,
+            maxWidth: "calc(100vw - 32px)",
+            borderRadius: 4,
+            border: (t) => `1px solid ${(t.vars ?? t).palette.divider}`,
+            overflow: "hidden",
+            zIndex: (t) => t.zIndex.snackbar,
+          }}
+        >
+          <Stack
+            direction="row"
+            sx={{
+              alignItems: "center",
+              justifyContent: "space-between",
+              px: 2,
+              py: 1.25,
+              bgcolor: "primaryContainer",
+              color: "onPrimaryContainer",
+            }}
+          >
+            <Typography variant="subtitle2">
+              {hasActiveUploads
+                ? `Đang tải lên (${uploads.filter((u) => u.status === "uploading").length})`
+                : `Đã hoàn tất tải lên (${uploads.length})`}
+            </Typography>
+            <IconButton
+              size="small"
+              onClick={() => setUploads([])}
+              aria-label="Đóng hàng đợi tải lên"
+              sx={{ color: "inherit" }}
+            >
+              <CloseRoundedIcon fontSize="small" />
+            </IconButton>
+          </Stack>
+          <Box sx={{ maxHeight: 240, overflowY: "auto", p: 1.5 }}>
+            <Stack spacing={1.25}>
+              {uploads.map((u) => (
+                <Box key={u.id}>
+                  <Stack direction="row" spacing={1} sx={{ alignItems: "center", justifyContent: "space-between" }}>
+                    <Typography variant="body2" noWrap sx={{ flex: 1 }}>
+                      {u.name}
+                    </Typography>
+                    {u.status === "done" ? (
+                      <CheckCircleRoundedIcon fontSize="small" color="success" />
+                    ) : u.status === "error" ? (
+                      <ErrorOutlineRoundedIcon fontSize="small" color="error" />
+                    ) : (
+                      <Typography variant="caption" sx={{ fontWeight: 600 }}>
+                        {u.progress}%
+                      </Typography>
+                    )}
+                  </Stack>
+                  {u.status === "uploading" && (
+                    <LinearProgress
+                      variant="determinate"
+                      value={u.progress}
+                      sx={{ mt: 0.5, borderRadius: 999, height: 6 }}
+                    />
+                  )}
+                  {u.error && (
+                    <Typography variant="caption" color="error">
+                      {u.error}
+                    </Typography>
+                  )}
+                </Box>
+              ))}
+            </Stack>
+          </Box>
+        </Paper>
+      )}
+
+      {/* Create Folder Dialog */}
+      <Dialog
+        open={createOpen}
+        onClose={() => !creatingFolder && setCreateOpen(false)}
+        maxWidth="xs"
+        fullWidth
+        data-testid="dialog-create-folder"
+      >
+        <DialogTitle>Tạo thư mục mới</DialogTitle>
+        <DialogContent>
+          <TextField
+            autoFocus
+            fullWidth
+            margin="dense"
+            label="Tên thư mục"
+            value={newFolderName}
+            onChange={(e) => setNewFolderName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void handleCreateFolderSubmit();
+              }
+            }}
+            slotProps={{
+              htmlInput: { "data-testid": "create-folder-input" },
+            }}
+          />
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 2 }}>
+          <Button onClick={() => setCreateOpen(false)} disabled={creatingFolder}>
+            Hủy
+          </Button>
+          <Button
+            variant="contained"
+            onClick={() => void handleCreateFolderSubmit()}
+            disabled={creatingFolder || !newFolderName.trim()}
+            data-testid="create-folder-submit"
+          >
+            Tạo
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* Rename Dialog */}
+      <Dialog
+        open={Boolean(renameTarget)}
+        onClose={() => !renaming && setRenameTarget(null)}
+        maxWidth="xs"
+        fullWidth
+        data-testid="dialog-rename"
+      >
+        <DialogTitle>Đổi tên</DialogTitle>
+        <DialogContent>
+          <TextField
+            autoFocus
+            fullWidth
+            margin="dense"
+            label="Tên mới"
+            value={renameValue}
+            onChange={(e) => setRenameValue(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                void handleRenameSubmit();
+              }
+            }}
+            slotProps={{
+              htmlInput: { "data-testid": "rename-input" },
+            }}
+          />
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 2 }}>
+          <Button onClick={() => setRenameTarget(null)} disabled={renaming}>
+            Hủy
+          </Button>
+          <Button
+            variant="contained"
+            onClick={() => void handleRenameSubmit()}
+            disabled={renaming || !renameValue.trim()}
+            data-testid="rename-submit"
+          >
+            Lưu
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* Move / Copy Dialog using SimpleTreeView */}
+      <Dialog
+        open={Boolean(transferMode && transferTarget)}
+        onClose={() => !transferring && setTransferMode(null)}
+        maxWidth="xs"
+        fullWidth
+        data-testid="dialog-move"
+      >
+        <DialogTitle>
+          {transferMode === "move" ? "Di chuyển tới thư mục" : "Sao chép tới thư mục"}
+        </DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+            Chọn thư mục đích cho "{transferTarget?.name}":
+          </Typography>
+          <Box
+            sx={{
+              p: 1.5,
+              borderRadius: 3,
+              bgcolor: "surfaceContainer",
+              maxHeight: 300,
+              overflowY: "auto",
+            }}
+          >
+            <SimpleTreeView
+              selectedItems={selectedDestId}
+              onSelectedItemsChange={(_, itemId) => {
+                if (typeof itemId === "string" && !disabledDestIds.has(itemId)) {
+                  setSelectedDestId(itemId);
+                }
+              }}
+            >
+              <TreeItem
+                itemId="__root__"
+                label={
+                  <Stack direction="row" spacing={0.75} sx={{ alignItems: "center", py: 0.25 }}>
+                    <HomeRoundedIcon fontSize="small" color="primary" />
+                    <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                      Ổ đĩa của tôi (Thư mục gốc)
+                    </Typography>
+                  </Stack>
+                }
+              >
+                {renderSelectableTree(nestedTree, disabledDestIds)}
+              </TreeItem>
+            </SimpleTreeView>
+          </Box>
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 2 }}>
+          <Button onClick={() => setTransferMode(null)} disabled={transferring}>
+            Hủy
+          </Button>
+          <Button
+            variant="contained"
+            onClick={() => void handleTransferSubmit()}
+            disabled={transferring}
+            data-testid="move-submit"
+          >
+            {transferMode === "move" ? "Di chuyển" : "Sao chép"}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      {/* Preview & Share Dialogs */}
+      <PreviewDialog
+        open={Boolean(previewTarget)}
+        target={previewTarget}
+        onClose={() => setPreviewTarget(null)}
+      />
+
+      <ShareDialog
+        open={Boolean(shareNode)}
+        node={shareNode}
+        onClose={() => setShareNode(null)}
+        onNotify={onNotify}
+      />
+    </Box>
+  );
+}
