@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+
+# Environment & Secrets (NEVER commit real webhooks)
+.env
+.env.*
+!.env.example
+
+# Build outputs
+dist/
+build/
+
+# Local SQLite database & runtime data
+data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite*
+
+# Test artifacts & caches
+coverage/
+playwright-report/
+test-results/
+.vitest/
+*.log
+.DS_Store
