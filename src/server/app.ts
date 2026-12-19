@@ -33,6 +33,59 @@ import {
 
 const CDN_EXPIRY_BUFFER_MS = 60_000;
 const MAX_FILENAME_LENGTH = 512;
+const MAX_MIME_TYPE_LENGTH = 128;
+const MAX_INIT_BODY_BYTES = 64 * 1024;
+const MIME_TYPE_REGEX = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/i;
+
+class PayloadTooLargeError extends Error {
+  constructor(maxBytes: number) {
+    super(`Payload exceeds maximum allowed size (${maxBytes} bytes)`);
+    this.name = "PayloadTooLargeError";
+  }
+}
+
+async function readBoundedBytes(req: Request, maxBytes: number): Promise<Uint8Array> {
+  const contentLengthHeader = req.headers.get("content-length");
+  if (contentLengthHeader !== null) {
+    const parsedLength = Number.parseInt(contentLengthHeader, 10);
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      throw new PayloadTooLargeError(maxBytes);
+    }
+  }
+
+  const stream = req.body;
+  if (!stream) {
+    return new Uint8Array(0);
+  }
+
+  const reader = stream.getReader();
+  const parts: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new PayloadTooLargeError(maxBytes);
+      }
+      parts.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
+}
 
 export interface CreateAppOptions {
   config: ServerConfig;
@@ -92,9 +145,19 @@ export function createApp(options: CreateAppOptions): Hono {
   });
 
   app.post("/api/files/init", async (c) => {
+    let rawInitBytes: Uint8Array;
+    try {
+      rawInitBytes = await readBoundedBytes(c.req.raw, MAX_INIT_BODY_BYTES);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return c.json({ error: err.message }, 413);
+      }
+      throw err;
+    }
+
     let body: Partial<FileInitRequest>;
     try {
-      body = (await c.req.json()) as Partial<FileInitRequest>;
+      body = JSON.parse(new TextDecoder().decode(rawInitBytes)) as Partial<FileInitRequest>;
     } catch {
       return c.json({ error: "Invalid JSON body" }, 400);
     }
@@ -103,10 +166,19 @@ export function createApp(options: CreateAppOptions): Hono {
       return c.json({ error: "Invalid file name" }, 400);
     }
 
-    const mimeType =
-      typeof body.mimeType === "string" && body.mimeType.trim().length > 0
-        ? body.mimeType.trim()
-        : "application/octet-stream";
+    let mimeType = "application/octet-stream";
+    if (body.mimeType !== undefined) {
+      if (typeof body.mimeType !== "string") {
+        return c.json({ error: "Invalid mimeType" }, 400);
+      }
+      const trimmedMime = body.mimeType.trim();
+      if (trimmedMime.length > 0) {
+        if (trimmedMime.length > MAX_MIME_TYPE_LENGTH || !MIME_TYPE_REGEX.test(trimmedMime)) {
+          return c.json({ error: "Invalid mimeType format" }, 400);
+        }
+        mimeType = trimmedMime.toLowerCase();
+      }
+    }
 
     if (typeof body.size !== "number" || !Number.isInteger(body.size) || body.size < 0) {
       return c.json({ error: "Invalid file size" }, 400);
@@ -189,19 +261,27 @@ export function createApp(options: CreateAppOptions): Hono {
       return c.json({ error: "File not found" }, 404);
     }
 
+    if (file.status !== "uploading") {
+      return c.json({ error: "File upload is already finalized" }, 409);
+    }
+
     if (chunkIndex >= file.totalChunks) {
       return c.json({ error: `chunkIndex ${chunkIndex} out of bounds (totalChunks=${file.totalChunks})` }, 400);
     }
 
-    const arrayBuf = await c.req.arrayBuffer();
-    const chunkBytes = new Uint8Array(arrayBuf);
     const maxCiphertextSize = file.chunkSize + GCM_TAG_BYTES;
-
-    if (chunkBytes.byteLength === 0) {
-      return c.json({ error: "Empty chunk payload" }, 400);
+    let chunkBytes: Uint8Array;
+    try {
+      chunkBytes = await readBoundedBytes(c.req.raw, maxCiphertextSize);
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return c.json({ error: `Chunk exceeds max ciphertext size (${maxCiphertextSize} bytes)` }, 413);
+      }
+      throw err;
     }
-    if (chunkBytes.byteLength > maxCiphertextSize) {
-      return c.json({ error: `Chunk exceeds max ciphertext size (${maxCiphertextSize} bytes)` }, 413);
+
+    if (chunkBytes.byteLength < GCM_TAG_BYTES) {
+      return c.json({ error: `Chunk payload too short (minimum ${GCM_TAG_BYTES} bytes for AES-GCM tag)` }, 400);
     }
 
     let webhookIndex: number;

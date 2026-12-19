@@ -37,6 +37,8 @@ test.describe("Live Discord Webhook E2E Verification", () => {
   let tempDir = "";
   let tempDbPath = "";
   let trackedMessagesForCleanup: Array<{ webhookUrl: string; messageId: string }> = [];
+  let serverChunkGetLog: Array<{ fileId: string; chunkIndex: number; resigned: boolean }> = [];
+  let serverApiRequests: Array<{ method: string; url: string; headers: string }> = [];
 
   test.beforeAll(async () => {
     const config = loadConfig();
@@ -71,10 +73,35 @@ test.describe("Live Discord Webhook E2E Verification", () => {
       staticDir,
     });
 
+    const instrumentedFetch: typeof app.fetch = async (req, env, executionCtx) => {
+      const reqUrl = req.url;
+      if (reqUrl.includes("/api/")) {
+        const hdrObj: Record<string, string> = {};
+        req.headers.forEach((v, k) => {
+          hdrObj[k] = v;
+        });
+        serverApiRequests.push({
+          method: req.method,
+          url: reqUrl,
+          headers: JSON.stringify(hdrObj),
+        });
+      }
+      const res = await app.fetch(req, env, executionCtx);
+      const chunkGetMatch = req.method === "GET" ? reqUrl.match(/\/api\/files\/([^/]+)\/chunks\/(\d+)$/) : null;
+      if (chunkGetMatch) {
+        serverChunkGetLog.push({
+          fileId: decodeURIComponent(chunkGetMatch[1]!),
+          chunkIndex: Number.parseInt(chunkGetMatch[2]!, 10),
+          resigned: res.headers.get("x-resigned") === "true",
+        });
+      }
+      return res;
+    };
+
     await new Promise<void>((resolve, reject) => {
       server = serve(
         {
-          fetch: app.fetch,
+          fetch: instrumentedFetch,
           hostname: "127.0.0.1",
           port: 0,
         },
@@ -114,8 +141,10 @@ test.describe("Live Discord Webhook E2E Verification", () => {
 
   test("uploads multi-chunk VP9 WebM to live Discord, proves ciphertext + re-sign + SW HTTP 206 seek + SHA-256 download + clean Discord delete", async ({
     page,
-    context,
+    browser,
   }) => {
+    serverChunkGetLog = [];
+    serverApiRequests = [];
     expect(db).not.toBeNull();
     expect(discord).not.toBeNull();
 
@@ -271,98 +300,132 @@ test.describe("Live Discord Webhook E2E Verification", () => {
     expect(refreshedUrlObj.searchParams.get("is")).toMatch(/^[0-9a-f]+$/i);
     expect(refreshedUrlObj.searchParams.get("hm")).toBeTruthy();
 
-    // 8. Invalidate cache again before opening viewer in a FRESH page (no uploader localStorage needed!)
-    //    so Service Worker streaming proves both live re-sign AND partial HTTP 206 Range streaming + seeking.
+    // 8. Invalidate cache again before opening viewer in a BRAND-NEW ISOLATED browser context
+    //    (zero shared localStorage — proves #k= fragment alone unlocks streaming!)
+    //    and track chunk fetches directly on the server (including Service Worker fetches).
     await fetch(`${baseUrl}/api/files/${fileId}/invalidate-cache`, { method: "POST" });
+    serverChunkGetLog = [];
 
-    const viewerPage = await context.newPage();
-    const viewerChunkApiIndices = new Set<number>();
-    const sw206Responses: Array<{ status: number; contentRange: string | null }> = [];
+    const viewerContext = await browser.newContext({ acceptDownloads: true });
+    const viewerPage = await viewerContext.newPage();
+    const sw206Responses: Array<{
+      status: number;
+      contentRange: string | null;
+      csp: string | null;
+      nosniff: string | null;
+    }> = [];
 
-    viewerPage.on("response", (res) => {
+    viewerContext.on("response", (res) => {
       const u = res.url();
-      const chunkMatch = u.match(new RegExp(`/api/files/${fileId}/chunks/(\\d+)$`));
-      if (chunkMatch) {
-        viewerChunkApiIndices.add(Number.parseInt(chunkMatch[1]!, 10));
-      }
       if (u.includes(`/sw-stream/${fileId}`) && res.status() === 206) {
         sw206Responses.push({
           status: res.status(),
           contentRange: res.headers()["content-range"] ?? null,
+          csp: res.headers()["content-security-policy"] ?? null,
+          nosniff: res.headers()["x-content-type-options"] ?? null,
         });
       }
     });
 
-    await viewerPage.goto(shareLink, { waitUntil: "domcontentloaded" });
-    await expect(viewerPage.getByTestId("viewer-section")).toBeVisible();
-    await expect(viewerPage.getByTestId("viewer-filename")).toContainText("live-e2e-sample.webm");
+    try {
+      await viewerPage.goto(shareLink, { waitUntil: "domcontentloaded" });
+      await expect(viewerPage.getByTestId("viewer-section")).toBeVisible();
+      await expect(viewerPage.getByTestId("viewer-filename")).toContainText("live-e2e-sample.webm");
 
-    const videoEl = viewerPage.getByTestId("viewer-video");
-    await expect(videoEl).toBeVisible();
+      const videoEl = viewerPage.getByTestId("viewer-video");
+      await expect(videoEl).toBeVisible();
 
-    // Wait for video metadata to load (finite duration > 0)
-    const duration = await viewerPage.waitForFunction(() => {
-      const v = document.querySelector("[data-testid='viewer-video']") as HTMLVideoElement | null;
-      if (!v || v.readyState < 1 || !Number.isFinite(v.duration) || v.duration <= 0) return null;
-      return v.duration;
-    });
-    const videoDuration = (await duration.jsonValue()) as number;
-    expect(videoDuration).toBeGreaterThan(2);
-
-    // Wait briefly for telemetry event to land; verify partial fetch (strictly fewer than ALL chunks!)
-    await expect
-      .poll(async () => Number((await viewerPage.getByTestId("resigned-count").textContent()) || "0"))
-      .toBeGreaterThanOrEqual(1);
-    const initialFetchedCount = viewerChunkApiIndices.size;
-    expect(
-      initialFetchedCount,
-      `Expected partial chunk fetch on initial load (< ${expectedChunks}), fetched indices: ${[...viewerChunkApiIndices].join(",")}`
-    ).toBeLessThan(expectedChunks);
-
-    // Seek video to ~75% of duration and wait for seeked + decoded frame
-    const targetTime = videoDuration * 0.75;
-    const seekResult = await viewerPage.evaluate(async (seekTo: number) => {
-      const v = document.querySelector("[data-testid='viewer-video']") as HTMLVideoElement;
-      return await new Promise<{ currentTime: number; readyState: number; error: number | null }>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`Seek timed out (readyState=${v.readyState}, currentTime=${v.currentTime})`)), 25_000);
-        const onSeeked = () => {
-          clearTimeout(timer);
-          resolve({
-            currentTime: v.currentTime,
-            readyState: v.readyState,
-            error: v.error ? v.error.code : null,
-          });
-        };
-        const onError = () => {
-          clearTimeout(timer);
-          reject(new Error(`Video error code=${v.error?.code}`));
-        };
-        v.addEventListener("seeked", onSeeked, { once: true });
-        v.addEventListener("error", onError, { once: true });
-        v.currentTime = seekTo;
+      // Wait for video metadata to load (finite duration > 0)
+      const duration = await viewerPage.waitForFunction(() => {
+        const v = document.querySelector("[data-testid='viewer-video']") as HTMLVideoElement | null;
+        if (!v || v.readyState < 1 || !Number.isFinite(v.duration) || v.duration <= 0) return null;
+        return v.duration;
       });
-    }, targetTime);
+      const videoDuration = (await duration.jsonValue()) as number;
+      expect(videoDuration).toBeGreaterThan(2);
 
-    expect(seekResult.error).toBeNull();
-    expect(seekResult.readyState).toBeGreaterThanOrEqual(2);
-    expect(Math.abs(seekResult.currentTime - targetTime)).toBeLessThan(1.5);
-    expect(sw206Responses.length).toBeGreaterThanOrEqual(1);
+      // Non-vacuous check: verify Service Worker genuinely fetched >= 1 chunk AND strictly < ALL chunks on initial load
+      await expect
+        .poll(async () => Number((await viewerPage.getByTestId("resigned-count").textContent()) || "0"))
+        .toBeGreaterThanOrEqual(1);
+      await expect
+        .poll(() => new Set(serverChunkGetLog.filter((e) => e.fileId === fileId).map((e) => e.chunkIndex)).size)
+        .toBeGreaterThanOrEqual(1);
 
-    // Also verify live re-sign telemetry counter increased
-    const resignedCount = Number(await viewerPage.getByTestId("resigned-count").textContent());
-    expect(resignedCount).toBeGreaterThanOrEqual(1);
+      const initialServerChunks = new Set(serverChunkGetLog.filter((e) => e.fileId === fileId).map((e) => e.chunkIndex));
+      expect(initialServerChunks.size).toBeGreaterThanOrEqual(1);
+      expect(
+        initialServerChunks.size,
+        `Expected partial chunk fetch on initial load (1 <= fetched < ${expectedChunks}), got chunks: [${[...initialServerChunks].join(",")}]`
+      ).toBeLessThan(expectedChunks);
 
-    // 9. Click Download (decrypted) and verify exact SHA-256 byte-for-byte match
-    const downloadPromise = viewerPage.waitForEvent("download", { timeout: 60_000 });
-    await viewerPage.getByTestId("download-btn").click();
-    const download = await downloadPromise;
-    const downloadedPath = path.join(tempDir, "downloaded.webm");
-    await download.saveAs(downloadedPath);
-    const downloadedBytes = fs.readFileSync(downloadedPath);
-    expect(downloadedBytes.byteLength).toBe(originalVideoBytes.byteLength);
-    expect(sha256File(downloadedBytes)).toBe(originalSha256);
+      // Verify Service Worker security headers on HTTP 206 responses (XSS defense)
+      expect(sw206Responses.length).toBeGreaterThanOrEqual(1);
+      expect(sw206Responses[0]!.nosniff).toBe("nosniff");
+      expect(sw206Responses[0]!.csp).toContain("sandbox");
 
-    await viewerPage.close();
+      // Seek video to ~75% of duration and wait for seeked + decoded frame
+      const targetTime = videoDuration * 0.75;
+      const seekResult = await viewerPage.evaluate(async (seekTo: number) => {
+        const v = document.querySelector("[data-testid='viewer-video']") as HTMLVideoElement;
+        return await new Promise<{ currentTime: number; readyState: number; error: number | null }>((resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error(`Seek timed out (readyState=${v.readyState}, currentTime=${v.currentTime})`)),
+            25_000
+          );
+          const onSeeked = () => {
+            clearTimeout(timer);
+            resolve({
+              currentTime: v.currentTime,
+              readyState: v.readyState,
+              error: v.error ? v.error.code : null,
+            });
+          };
+          const onError = () => {
+            clearTimeout(timer);
+            reject(new Error(`Video error code=${v.error?.code}`));
+          };
+          v.addEventListener("seeked", onSeeked, { once: true });
+          v.addEventListener("error", onError, { once: true });
+          v.currentTime = seekTo;
+        });
+      }, targetTime);
+
+      expect(seekResult.error).toBeNull();
+      expect(seekResult.readyState).toBeGreaterThanOrEqual(2);
+      expect(Math.abs(seekResult.currentTime - targetTime)).toBeLessThan(1.5);
+
+      // Verify seeking fetched at least one NEW chunk beyond initial load
+      const postSeekServerChunks = new Set(serverChunkGetLog.filter((e) => e.fileId === fileId).map((e) => e.chunkIndex));
+      const newChunksAfterSeek = [...postSeekServerChunks].filter((idx) => !initialServerChunks.has(idx));
+      expect(
+        newChunksAfterSeek.length,
+        `Expected seek to 75% to fetch at least one new chunk beyond [${[...initialServerChunks].join(",")}], got [${[...postSeekServerChunks].join(",")}]`
+      ).toBeGreaterThanOrEqual(1);
+
+      // Verify live re-sign occurred on server during SW streaming
+      const resignedEvents = serverChunkGetLog.filter((e) => e.fileId === fileId && e.resigned);
+      expect(resignedEvents.length).toBeGreaterThanOrEqual(1);
+
+      // 9. Click Download (decrypted) and verify exact SHA-256 byte-for-byte match
+      const downloadPromise = viewerPage.waitForEvent("download", { timeout: 60_000 });
+      await viewerPage.getByTestId("download-btn").click();
+      const download = await downloadPromise;
+      const downloadedPath = path.join(tempDir, "downloaded.webm");
+      await download.saveAs(downloadedPath);
+      const downloadedBytes = fs.readFileSync(downloadedPath);
+      expect(downloadedBytes.byteLength).toBe(originalVideoBytes.byteLength);
+      expect(sha256File(downloadedBytes)).toBe(originalSha256);
+
+      // Verify ZERO decryption key leakage across EVERY backend API request (uploader + viewer + SW)
+      expect(serverApiRequests.length).toBeGreaterThan(0);
+      for (const req of serverApiRequests) {
+        expect(req.url).not.toContain(keyBase64Url);
+        expect(req.headers).not.toContain(keyBase64Url);
+      }
+    } finally {
+      await viewerContext.close();
+    }
 
     // 10. File List & Live Synchronized Delete (DB + Discord 404 verification)
     await page.reload({ waitUntil: "networkidle" });

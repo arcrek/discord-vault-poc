@@ -710,4 +710,107 @@ describe("DiscordVault Backend, Pool, Proxy, and Security", () => {
     expect(healthRes.status).toBe(200);
     expect(await healthRes.json()).toEqual({ ok: true });
   });
+
+  it("enforces MIME validation, bounded body streaming (413), and upload state guards", async () => {
+    const harness = createMockDiscordHarness();
+    const db = createTestDb();
+    const app = createApp({
+      config: makeTestConfig([WEBHOOK_A]),
+      db,
+      pool: new WebhookPool([WEBHOOK_A]),
+      discord: new DiscordClient({ fetchImpl: harness.fetchImpl }),
+    });
+
+    // Reject CRLF / malformed MIME types
+    const badMimeRes = await app.request("/api/files/init", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "bad.bin",
+        mimeType: "text/html\r\nX-Injected: 1",
+        size: 16,
+        chunkSize: 64,
+        totalChunks: 1,
+        noncePrefix: encodeBase64Url(generateNoncePrefix()),
+        webhookMode: "pool",
+      }),
+    });
+    expect(badMimeRes.status).toBe(400);
+
+    // Reject oversized /api/files/init body (> 64 KiB)
+    const hugeInitRes = await app.request("/api/files/init", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "huge.bin",
+        padding: "A".repeat(70 * 1024),
+      }),
+    });
+    expect(hugeInitRes.status).toBe(413);
+
+    // Create valid small-chunk file (chunkSize = 64 => max ciphertext = 80 bytes)
+    const initRes = await app.request("/api/files/init", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "bounded.bin",
+        mimeType: "video/webm",
+        size: 64,
+        chunkSize: 64,
+        totalChunks: 1,
+        noncePrefix: encodeBase64Url(generateNoncePrefix()),
+        webhookMode: "pool",
+      }),
+    });
+    expect(initRes.status).toBe(201);
+    const { fileId } = (await initRes.json()) as { fileId: string };
+
+    // Stream an oversized body WITHOUT Content-Length header to prove bounded reader aborts with 413
+    let chunksSent = 0;
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (chunksSent >= 10) {
+          controller.close();
+          return;
+        }
+        chunksSent++;
+        controller.enqueue(new Uint8Array(32)); // 32 * 3 = 96 > 80 bytes
+      },
+    });
+    const oversizedReq = new Request(`http://localhost/api/files/${fileId}/chunks/0`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: oversizedStream,
+      duplex: "half",
+    } as RequestInit);
+    const oversizedRes = await app.request(oversizedReq);
+    expect(oversizedRes.status).toBe(413);
+    expect(chunksSent).toBeLessThan(10); // Stream was aborted early without reading all chunks
+
+    // Reject payload shorter than 16-byte GCM tag
+    const shortRes = await app.request(`/api/files/${fileId}/chunks/0`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: new Uint8Array(8),
+    });
+    expect(shortRes.status).toBe(400);
+
+    // Upload valid chunk and complete, then reject subsequent chunk overwrite (409)
+    const validRes = await app.request(`/api/files/${fileId}/chunks/0`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: new Uint8Array(80),
+    });
+    expect(validRes.status).toBe(201);
+
+    const completeRes = await app.request(`/api/files/${fileId}/complete`, { method: "POST" });
+    expect(completeRes.status).toBe(200);
+
+    const overwriteRes = await app.request(`/api/files/${fileId}/chunks/0`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: new Uint8Array(80),
+    });
+    expect(overwriteRes.status).toBe(409);
+  });
 });

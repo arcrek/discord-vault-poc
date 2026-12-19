@@ -784,7 +784,14 @@ function renderMediaPreview(file: FileMetadata): void {
     return;
   }
 
-  if (mime.startsWith("image/")) {
+  const safeInlineImages = new Set([
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/avif",
+  ]);
+  if (safeInlineImages.has(mime)) {
     const img = document.createElement("img");
     img.alt = file.name;
     img.dataset.testid = "viewer-image";

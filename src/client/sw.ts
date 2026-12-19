@@ -277,13 +277,36 @@ function buildContentDisposition(filename: string): string {
   return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`;
 }
 
+const SAFE_INLINE_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+]);
+const SAFE_MEDIA_SYNTAX = /^(video|audio)\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/i;
+
+function resolveSafeContentType(rawMime: string, isDownload: boolean): { contentType: string; forceAttachment: boolean } {
+  if (isDownload) {
+    return { contentType: "application/octet-stream", forceAttachment: true };
+  }
+  const normalized = (rawMime || "").trim().toLowerCase();
+  if (SAFE_INLINE_IMAGE_MIMES.has(normalized) || SAFE_MEDIA_SYNTAX.test(normalized)) {
+    return { contentType: normalized, forceAttachment: false };
+  }
+  return { contentType: "application/octet-stream", forceAttachment: true };
+}
+
 function buildBaseHeaders(file: FileMetadata, isDownload: boolean): Headers {
+  const { contentType, forceAttachment } = resolveSafeContentType(file.mimeType, isDownload);
   const headers = new Headers({
-    "Content-Type": file.mimeType || "application/octet-stream",
+    "Content-Type": contentType,
     "Accept-Ranges": "bytes",
     "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
   });
-  if (isDownload) {
+  if (forceAttachment) {
     headers.set("Content-Disposition", buildContentDisposition(file.name));
   }
   return headers;
@@ -480,7 +503,18 @@ swSelf.addEventListener("fetch", (event: FetchEvent) => {
     return;
   }
 
-  const fileId = decodeURIComponent(match[1]!);
+  let fileId: string;
+  try {
+    fileId = decodeURIComponent(match[1]!);
+  } catch {
+    event.respondWith(
+      new Response(JSON.stringify({ error: "Invalid file identifier encoding" }), {
+        status: 400,
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+      })
+    );
+    return;
+  }
   const isDownload = url.searchParams.get("download") === "1";
   event.respondWith(handleStreamRequest(event.request, fileId, isDownload));
 });
