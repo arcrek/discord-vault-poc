@@ -3,7 +3,39 @@
 > **Technical Research POC Only — Do NOT use for production or irreplaceable data.**
 > Using Discord as external file/CDN storage violates Discord's Terms of Service and carries data-loss / account-suspension risks. Run only against a disposable test server/channel to study chunked AEAD encryption, signed-URL refreshing, CORS proxying, and Service Worker HTTP `206 Partial Content` streaming.
 
-## Setup
+## What This POC Demonstrates
 
-1. Copy `.env.example` to `.env` and add one or more disposable Discord test Webhook URLs in `DISCORD_WEBHOOK_URLS`.
-2. `.env` and local SQLite files are `.gitignore`d by default — never commit real webhook URLs.
+- **Client-Side Chunked AES-256-GCM**: Splits files into configurable chunks (`256 KiB`–`8 MiB`, default `4 MiB`), derives a per-file 256-bit key via HKDF-SHA256 (`salt = fileId`), encrypts each chunk with deterministic nonces (`8-byte random prefix || uint32BE chunkIndex`), and binds `(version, fileId, chunkIndex, totalChunks, isFinal)` in AAD to prevent tampering, reordering, and truncation.
+- **Client-Only Key Handling**: The 256-bit master key stays strictly in the URL `#k=<base64url>` fragment (and optional uploader `localStorage`) — never sent to backend `/api/*` requests and never stored in SQLite.
+- **Multi-Webhook Pool & BYO Override**: Supports a server-configured comma-separated pool (`DISCORD_WEBHOOK_URLS`) distributed round-robin across chunks, or per-upload BYO Discord Webhook URL override. Respects Discord HTTP `429 Retry-After`.
+- **Automatic Signed CDN Re-Signing & Streaming CORS Proxy**: Stores only chunk `message_id` and cached CDN URL metadata in local `node:sqlite`. Checks `ex` hex expiry timestamps (proactive 60s margin + reactive 403/404/410 fallback) and re-signs via `GET /webhooks/{id}/{token}/messages/{messageId}`, streaming ciphertext directly from `cdn.discordapp.com` / `media.discordapp.net` (SSRF host allowlist) without buffering whole files in backend RAM.
+- **In-Browser Streaming & Seeking (Service Worker HTTP 206)**: `/sw.js` intercepts `/sw-stream/:fileId`, receives the decryption key via `MessageChannel`, maps HTTP `Range` headers to exact chunk indices, fetches and decrypts only required chunks, and returns `206 Partial Content`.
+- **File List & Synchronized Deletion**: Lists locally indexed files and deletes both local SQLite rows and Discord chunk messages (`DELETE /webhooks/{id}/{token}/messages/{messageId}`).
+
+## Requirements
+
+- Node.js `>= 22.13` (tested on Node `26.x` with built-in `node:sqlite`)
+- One or more disposable Discord test Webhook URLs
+
+## Quick Start
+
+1. Copy `.env.example` to `.env` and configure `DISCORD_WEBHOOK_URLS`:
+   ```bash
+   cp .env.example .env
+   ```
+2. Install, build, and run:
+   ```bash
+   npm install
+   npm run build
+   npm start
+   ```
+3. Open `http://127.0.0.1:3000`.
+
+## Verification Commands
+
+```bash
+npm run typecheck   # TypeScript type-check across shared, server, client, tests
+npm run build       # Build server (tsc) + client SPA (vite) + Service Worker (esbuild)
+npm test            # Vitest unit & integration tests (crypto tamper/reorder/truncation + pool/re-sign/SSRF)
+npm run test:e2e    # Live Playwright E2E against DISCORD_WEBHOOK_URLS in .env (cleans up all Discord messages)
+```
