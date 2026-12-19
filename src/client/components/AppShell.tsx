@@ -405,7 +405,6 @@ export function AppShell({
         variant="temporary"
         open={mobileOpen}
         onClose={() => setMobileOpen(false)}
-        ModalProps={{ keepMounted: true }}
         sx={{
           display: { xs: "block", md: "none" },
           "& .MuiDrawer-paper": { width: DRAWER_WIDTH, boxSizing: "border-box" },

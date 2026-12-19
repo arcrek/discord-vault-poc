@@ -9,18 +9,7 @@ export default defineConfig({
     outDir: resolve(__dirname, "dist/public"),
     emptyOutDir: true,
     target: "es2022",
-    rollupOptions: {
-      output: {
-        manualChunks: {
-          react: ["react", "react-dom"],
-          mui: ["@mui/material", "@mui/icons-material", "@emotion/react", "@emotion/styled"],
-          "mui-x-grid": ["@mui/x-data-grid"],
-          "mui-x-tree": ["@mui/x-tree-view"],
-          "mui-x-charts": ["@mui/x-charts"],
-          "mui-x-pickers": ["@mui/x-date-pickers", "dayjs"],
-        },
-      },
-    },
+    chunkSizeWarningLimit: 1200,
   },
   server: {
     port: 5173,

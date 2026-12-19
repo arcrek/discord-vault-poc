@@ -149,6 +149,7 @@ function AuthenticatedApp() {
     setSection(next);
     if (next === "drive") {
       setSearchQuery("");
+      setActiveFolderId(null);
     }
   }, []);
 
