@@ -1,0 +1,997 @@
+import crypto from "node:crypto";
+import { encodeBase64Url, inferMimeTypeFromName } from "../../shared/crypto.js";
+import type {
+  BreadcrumbItem,
+  EffectivePermission,
+  FolderTreeItem,
+  ListNodesResponse,
+  NodeDto,
+} from "../../shared/types.js";
+import { generateNoncePrefix } from "../crypto.js";
+import type { NodeRecord, VaultDb } from "../db.js";
+import { toNodeDto } from "../db.js";
+import { QuotaExceededError, StorageService } from "./storage.js";
+
+const MAX_NAME_LENGTH = 255;
+export const VIRTUAL_SHARED_DIR_NAME = "_Shared";
+
+export class FsError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "FsError";
+    this.status = status;
+  }
+}
+
+export function validateNodeName(raw: string, isRootLevel = false): string {
+  const name = raw.trim();
+  if (!name || name.length > MAX_NAME_LENGTH) {
+    throw new FsError(400, "Invalid name length");
+  }
+  if (name === "." || name === ".." || name.includes("/") || name.includes("\\") || name.includes("\0")) {
+    throw new FsError(400, "Name contains forbidden characters");
+  }
+  if (isRootLevel && name.toLowerCase() === VIRTUAL_SHARED_DIR_NAME.toLowerCase()) {
+    throw new FsError(400, `Name '${VIRTUAL_SHARED_DIR_NAME}' is reserved at root for WebDAV shared items`);
+  }
+  return name;
+}
+
+export class FsService {
+  private readonly db: VaultDb;
+  private readonly storage: StorageService;
+
+  constructor(db: VaultDb, storage: StorageService) {
+    this.db = db;
+    this.storage = storage;
+  }
+
+  getEffectivePermission(userId: string, node: NodeRecord): EffectivePermission | null {
+    if (node.ownerId === userId) {
+      return "owner";
+    }
+    if (node.trashedAt !== null) {
+      return null;
+    }
+    const ancestors = this.db.getAncestors(node.id);
+    if (ancestors.some((a) => a.trashedAt !== null)) {
+      return null;
+    }
+    const share = this.db.findShareForUserOnNodes(
+      userId,
+      ancestors.map((a) => a.id)
+    );
+    return share ? share.permission : null;
+  }
+
+  assertRead(userId: string, nodeId: string): { node: NodeRecord; permission: EffectivePermission } {
+    const node = this.db.getNode(nodeId);
+    if (!node || node.status !== "ready") {
+      throw new FsError(404, "Item not found");
+    }
+    const perm = this.getEffectivePermission(userId, node);
+    if (!perm) {
+      throw new FsError(403, "Access denied");
+    }
+    return { node, permission: perm };
+  }
+
+  assertWrite(userId: string, nodeId: string): { node: NodeRecord; permission: EffectivePermission } {
+    const { node, permission } = this.assertRead(userId, nodeId);
+    if (permission !== "owner" && permission !== "write") {
+      throw new FsError(403, "Write permission required");
+    }
+    return { node, permission };
+  }
+
+  assertOwner(userId: string, nodeId: string, allowTrashed = false): NodeRecord {
+    const node = this.db.getNode(nodeId);
+    if (!node) {
+      throw new FsError(404, "Item not found");
+    }
+    if (node.ownerId !== userId) {
+      throw new FsError(403, "Only the owner can perform this action");
+    }
+    if (!allowTrashed && node.trashedAt !== null) {
+      throw new FsError(404, "Item is in trash");
+    }
+    return node;
+  }
+
+  private resolveTargetContainer(
+    actorUserId: string,
+    parentId: string | null
+  ): { ownerId: string; parentNode: NodeRecord | null; permission: EffectivePermission } {
+    if (parentId === null) {
+      return { ownerId: actorUserId, parentNode: null, permission: "owner" };
+    }
+    const { node, permission } = this.assertWrite(actorUserId, parentId);
+    if (node.type !== "folder" || node.trashedAt !== null) {
+      throw new FsError(400, "Target parent must be an active folder");
+    }
+    return { ownerId: node.ownerId, parentNode: node, permission };
+  }
+
+  listFolder(actorUserId: string, folderId: string | null): ListNodesResponse {
+    if (folderId === null) {
+      const children = this.db.listChildren(actorUserId, null);
+      return {
+        folder: null,
+        breadcrumbs: [{ id: null, name: "Ổ đĩa của tôi" }],
+        nodes: children.map((n) => toNodeDto(n, { permission: "owner" })),
+      };
+    }
+
+    const { node: folder, permission } = this.assertRead(actorUserId, folderId);
+    if (folder.type !== "folder" || folder.trashedAt !== null) {
+      throw new FsError(400, "Target is not an active folder");
+    }
+
+    const children = this.db.listChildren(folder.ownerId, folder.id);
+    const ownerUser = this.db.getUserById(folder.ownerId);
+
+    let breadcrumbs: BreadcrumbItem[];
+    if (permission === "owner") {
+      const ancestors = this.db.getAncestors(folder.id);
+      breadcrumbs = [
+        { id: null, name: "Ổ đĩa của tôi" },
+        ...ancestors.map((a) => ({ id: a.id, name: a.name })),
+      ];
+    } else {
+      const ancestors = this.db.getAncestors(folder.id);
+      let sharedRootIndex = 0;
+      for (let i = 0; i < ancestors.length; i++) {
+        const share = this.db.findShareForUserOnNodes(actorUserId, [ancestors[i]!.id]);
+        if (share) {
+          sharedRootIndex = i;
+          break;
+        }
+      }
+      breadcrumbs = [
+        { id: null, name: "Được chia sẻ" },
+        ...ancestors.slice(sharedRootIndex).map((a) => ({ id: a.id, name: a.name })),
+      ];
+    }
+
+    return {
+      folder: toNodeDto(folder, { permission, ownerUsername: ownerUser?.username }),
+      breadcrumbs,
+      nodes: children.map((n) =>
+        toNodeDto(n, { permission, ownerUsername: ownerUser?.username })
+      ),
+    };
+  }
+
+  getFolderTree(userId: string): FolderTreeItem[] {
+    return this.db.listAllFolders(userId).map((f) => ({
+      id: f.id,
+      parentId: f.parentId,
+      name: f.name,
+    }));
+  }
+
+  search(userId: string, query: string, mimeFilter?: string): NodeDto[] {
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+    return this.db
+      .searchNodes(userId, trimmed, mimeFilter)
+      .map((n) => toNodeDto(n, { permission: "owner" }));
+  }
+
+  createFolder(actorUserId: string, parentId: string | null, rawName: string): NodeDto {
+    const { ownerId, permission } = this.resolveTargetContainer(actorUserId, parentId);
+    const name = validateNodeName(rawName, parentId === null);
+
+    const existing = this.db.findActiveChildByName(ownerId, parentId, name);
+    if (existing) {
+      throw new FsError(409, `An item named '${name}' already exists here`);
+    }
+
+    const created = this.db.createNode({
+      ownerId,
+      parentId,
+      name,
+      type: "folder",
+      status: "ready",
+    });
+    return toNodeDto(created, { permission });
+  }
+
+  /**
+   * Atomically overwrites an existing authorized file IN PLACE by incrementing its activeGeneration,
+   * preserving its node ID, internal shares, public links, WebDAV locks, and dead properties.
+   * Works cleanly for directly-shared files without requiring parent-folder write permission.
+   */
+  async overwriteExistingFileStream(
+    actorUserId: string,
+    targetNodeId: string,
+    input: {
+      mimeType?: string;
+      contentLength?: number | null;
+      stream: ReadableStream<Uint8Array> | null;
+      extraCommitCheck?: () => void;
+    }
+  ): Promise<{ node: NodeDto; overwritten: true }> {
+    const { node: existing, permission } = this.assertWrite(actorUserId, targetNodeId);
+    if (existing.type !== "file" || existing.trashedAt !== null) {
+      throw new FsError(409, `Cannot overwrite non-file item '${existing.name}'`);
+    }
+
+    const owner = this.db.getUserById(existing.ownerId);
+    if (!owner || owner.disabled) {
+      throw new FsError(403, "Owner account is unavailable");
+    }
+
+    const mimeType =
+      input.mimeType && input.mimeType.trim() !== "" && input.mimeType !== "application/octet-stream"
+        ? input.mimeType.trim().toLowerCase()
+        : existing.mimeType || inferMimeTypeFromName(existing.name);
+
+    const availableQuotaBytes = Math.max(0, owner.quotaBytes - (owner.usedBytes - existing.size));
+    if (
+      typeof input.contentLength === "number" &&
+      Number.isFinite(input.contentLength) &&
+      input.contentLength > availableQuotaBytes
+    ) {
+      throw new QuotaExceededError();
+    }
+
+    // Atomically reserve a strictly unique generation in SQLite so concurrent writers never collide!
+    const nextGeneration = this.db.allocateNodeGeneration(existing.id);
+    const noncePrefixBytes = generateNoncePrefix();
+    const noncePrefix = encodeBase64Url(noncePrefixBytes);
+
+    const uploadRes = await this.storage.uploadStreamToNode({
+      nodeId: existing.id,
+      cryptoFileId: existing.id,
+      generation: nextGeneration,
+      ownerId: existing.ownerId,
+      noncePrefix: noncePrefixBytes,
+      stream: input.stream,
+      availableQuotaBytes,
+    });
+
+    try {
+      this.db.transaction(() => {
+        if (input.extraCommitCheck) {
+          input.extraCommitCheck();
+        }
+        const { node: freshNode } = this.assertWrite(actorUserId, existing.id);
+        if (freshNode.type !== "file" || freshNode.trashedAt !== null) {
+          throw new FsError(409, "Target file is no longer active");
+        }
+        const freshOwner = this.db.getUserById(freshNode.ownerId);
+        if (!freshOwner || freshOwner.disabled) {
+          throw new FsError(403, "Owner account is unavailable");
+        }
+        const effectiveUsed = freshOwner.usedBytes - freshNode.size + uploadRes.totalSize;
+        if (effectiveUsed > freshOwner.quotaBytes) {
+          throw new QuotaExceededError();
+        }
+
+        const prevGeneration = freshNode.activeGeneration;
+        this.db.finalizeFileNode(freshNode.id, {
+          size: uploadRes.totalSize,
+          chunkSize: uploadRes.chunkSizeCeiling,
+          totalChunks: uploadRes.totalChunks,
+          mimeType,
+          noncePrefix,
+          activeGeneration: nextGeneration,
+          cryptoFileId: null,
+        });
+        // Retire ONLY the previous active generation (never another concurrent writer's in-flight generation!)
+        if (prevGeneration !== nextGeneration) {
+          this.db.enqueueAndDeleteChunksForGeneration(freshNode.id, prevGeneration);
+        }
+        this.db.recalculateUserUsage(freshNode.ownerId);
+      });
+    } catch (err) {
+      // Roll back ONLY our own reserved generation directly in SQLite!
+      const queued = this.db.transaction(() =>
+        this.db.enqueueAndDeleteChunksForGeneration(existing.id, nextGeneration)
+      );
+      if (queued > 0) {
+        await this.storage.drainPendingDiscordDeletes();
+      }
+      throw err;
+    }
+
+    await this.storage.drainPendingDiscordDeletes();
+    const finalNode = this.db.getNode(existing.id)!;
+    return {
+      node: toNodeDto(finalNode, { permission }),
+      overwritten: true,
+    };
+  }
+
+  async uploadFileStream(
+    actorUserId: string,
+    input: {
+      parentId: string | null;
+      name: string;
+      mimeType?: string;
+      contentLength?: number | null;
+      stream: ReadableStream<Uint8Array> | null;
+      overwrite?: boolean;
+      resolveTrailingParentId?: () => Promise<string | null>;
+    }
+  ): Promise<{ node: NodeDto; overwritten: boolean }> {
+    const { ownerId, permission } = this.resolveTargetContainer(actorUserId, input.parentId);
+    const name = validateNodeName(input.name, input.parentId === null);
+
+    // Only take in-place fast-path when parentId is already known upfront
+    const existing = !input.resolveTrailingParentId
+      ? this.db.findActiveChildByName(ownerId, input.parentId, name)
+      : null;
+    if (existing) {
+      if (!input.overwrite) {
+        throw new FsError(409, `An item named '${name}' already exists`);
+      }
+      if (existing.type !== "file") {
+        throw new FsError(409, `Cannot overwrite folder '${name}' with a file`);
+      }
+      return this.overwriteExistingFileStream(actorUserId, existing.id, {
+        mimeType: input.mimeType,
+        contentLength: input.contentLength,
+        stream: input.stream,
+      });
+    }
+
+    const mimeType =
+      input.mimeType && input.mimeType.trim() !== "" && input.mimeType !== "application/octet-stream"
+        ? input.mimeType.trim().toLowerCase()
+        : inferMimeTypeFromName(name);
+
+    const owner = this.db.getUserById(ownerId);
+    if (!owner || owner.disabled) {
+      throw new FsError(403, "Owner account is unavailable");
+    }
+
+    const availableQuotaBytes = Math.max(0, owner.quotaBytes - owner.usedBytes);
+    if (
+      typeof input.contentLength === "number" &&
+      Number.isFinite(input.contentLength) &&
+      input.contentLength > availableQuotaBytes
+    ) {
+      throw new QuotaExceededError();
+    }
+
+    const nodeId = crypto.randomUUID();
+    const noncePrefixBytes = generateNoncePrefix();
+    const noncePrefix = encodeBase64Url(noncePrefixBytes);
+
+    this.db.createNode({
+      id: nodeId,
+      ownerId,
+      parentId: input.parentId,
+      name,
+      type: "file",
+      mimeType,
+      size: 0,
+      chunkSize: 0,
+      totalChunks: 0,
+      noncePrefix,
+      activeGeneration: 1,
+      status: "uploading",
+    });
+
+    let uploadRes;
+    try {
+      uploadRes = await this.storage.uploadStreamToNode({
+        nodeId,
+        generation: 1,
+        ownerId,
+        noncePrefix: noncePrefixBytes,
+        stream: input.stream,
+        availableQuotaBytes,
+      });
+    } catch (err) {
+      this.db.deleteNodeRow(nodeId);
+      throw err;
+    }
+
+    let finalParentId = input.parentId;
+    if (input.resolveTrailingParentId) {
+      try {
+        finalParentId = await input.resolveTrailingParentId();
+      } catch (err) {
+        this.db.transaction(() => {
+          this.db.enqueueSubtreeChunksForDelete(nodeId);
+          this.db.deleteNodeRow(nodeId);
+        });
+        await this.storage.drainPendingDiscordDeletes();
+        throw err;
+      }
+    }
+
+    let finalOwnerId = ownerId;
+    let finalPermission = permission;
+    let finalNodeId: string = nodeId;
+    let overwritten = false;
+    try {
+      this.db.transaction(() => {
+        const resolvedTarget = this.resolveTargetContainer(actorUserId, finalParentId);
+        finalOwnerId = resolvedTarget.ownerId;
+        finalPermission = resolvedTarget.permission;
+        const validatedFinalName = validateNodeName(input.name, finalParentId === null);
+
+        const freshOwner = this.db.getUserById(finalOwnerId);
+        if (!freshOwner || freshOwner.disabled) {
+          throw new FsError(403, "Owner account is unavailable");
+        }
+
+        const currentExisting = this.db.findActiveChildByName(
+          finalOwnerId,
+          finalParentId,
+          validatedFinalName
+        );
+        if (currentExisting) {
+          if (!input.overwrite || currentExisting.type !== "file") {
+            throw new FsError(409, `An item named '${validatedFinalName}' already exists`);
+          }
+          const effectiveUsed = freshOwner.usedBytes - currentExisting.size + uploadRes.totalSize;
+          if (effectiveUsed > freshOwner.quotaBytes) {
+            throw new QuotaExceededError();
+          }
+          // Preserve currentExisting's logical ID, shares, public links, locks & dead properties!
+          const prevGen = currentExisting.activeGeneration;
+          const nextGen = this.db.reserveNextGenerationInTx(currentExisting.id);
+          this.db.reassignStagingChunksToNode(nodeId, currentExisting.id, nextGen);
+          this.db.finalizeFileNode(currentExisting.id, {
+            size: uploadRes.totalSize,
+            chunkSize: uploadRes.chunkSizeCeiling,
+            totalChunks: uploadRes.totalChunks,
+            mimeType,
+            noncePrefix,
+            activeGeneration: nextGen,
+            cryptoFileId: nodeId, // Preserve AAD/key binding to the staging fileId!
+          });
+          this.db.enqueueAndDeleteChunksForGeneration(currentExisting.id, prevGen);
+          this.db.deleteNodeRow(nodeId);
+          finalNodeId = currentExisting.id;
+          overwritten = true;
+        } else {
+          if (freshOwner.usedBytes + uploadRes.totalSize > freshOwner.quotaBytes) {
+            throw new QuotaExceededError();
+          }
+          if (finalParentId !== input.parentId || finalOwnerId !== ownerId) {
+            this.db.updateNodeMetadata(nodeId, {
+              ownerId: finalOwnerId,
+              parentId: finalParentId,
+              name: validatedFinalName,
+            });
+          }
+          this.db.finalizeFileNode(nodeId, {
+            size: uploadRes.totalSize,
+            chunkSize: uploadRes.chunkSizeCeiling,
+            totalChunks: uploadRes.totalChunks,
+            mimeType,
+            noncePrefix,
+            activeGeneration: 1,
+          });
+        }
+        this.db.recalculateUserUsage(finalOwnerId);
+      });
+    } catch (err) {
+      this.db.transaction(() => {
+        this.db.enqueueSubtreeChunksForDelete(nodeId);
+        this.db.deleteNodeRow(nodeId);
+      });
+      await this.storage.drainPendingDiscordDeletes();
+      throw err;
+    }
+
+    if (overwritten) {
+      await this.storage.drainPendingDiscordDeletes();
+    }
+
+    const finalNode = this.db.getNode(finalNodeId)!;
+    return {
+      node: toNodeDto(finalNode, { permission: finalPermission }),
+      overwritten,
+    };
+  }
+
+  renameNode(actorUserId: string, nodeId: string, rawNewName: string): NodeDto {
+    const { node, permission } = this.assertWrite(actorUserId, nodeId);
+    if (node.trashedAt !== null) {
+      throw new FsError(400, "Cannot rename a trashed item");
+    }
+    const newName = validateNodeName(rawNewName, node.parentId === null);
+    if (newName === node.name) {
+      return toNodeDto(node, { permission });
+    }
+    const conflict = this.db.findActiveChildByName(node.ownerId, node.parentId, newName);
+    if (conflict) {
+      throw new FsError(409, `An item named '${newName}' already exists here`);
+    }
+    const updatedMime =
+      node.type === "file" ? inferMimeTypeFromName(newName, node.mimeType) : node.mimeType;
+    const updated = this.db.updateNodeMetadata(node.id, { name: newName, mimeType: updatedMime })!;
+    return toNodeDto(updated, { permission });
+  }
+
+  async moveNode(
+    actorUserId: string,
+    nodeId: string,
+    targetParentId: string | null,
+    options: {
+      newName?: string;
+      overwrite?: boolean;
+      extraCommitCheck?: (conflict: NodeRecord | null) => void;
+    } = {}
+  ): Promise<{ node: NodeDto; overwritten: boolean }> {
+    const { node, permission } = this.assertWrite(actorUserId, nodeId);
+    if (node.trashedAt !== null) {
+      throw new FsError(400, "Cannot move a trashed item");
+    }
+
+    const { ownerId: targetOwnerId } = this.resolveTargetContainer(actorUserId, targetParentId);
+    if (targetOwnerId !== node.ownerId) {
+      throw new FsError(403, "Moving items across different owners is not supported; use Copy instead");
+    }
+
+    if (node.type === "folder" && targetParentId !== null) {
+      const targetAncestors = this.db.getAncestors(targetParentId);
+      if (targetAncestors.some((a) => a.id === node.id)) {
+        throw new FsError(400, "Cannot move a folder into itself or its subfolder");
+      }
+    }
+
+    const finalName = options.newName
+      ? validateNodeName(options.newName, targetParentId === null)
+      : validateNodeName(node.name, targetParentId === null);
+
+    if (node.parentId === targetParentId && node.name === finalName) {
+      return { node: toNodeDto(node, { permission }), overwritten: false };
+    }
+
+    let overwritten = false;
+    let updated!: NodeRecord;
+
+    this.db.transaction(() => {
+      // Re-verify inside transaction
+      const { node: freshNode } = this.assertWrite(actorUserId, nodeId);
+      if (freshNode.trashedAt !== null) {
+        throw new FsError(400, "Cannot move a trashed item");
+      }
+      const { ownerId: freshTargetOwnerId } = this.resolveTargetContainer(actorUserId, targetParentId);
+      if (freshTargetOwnerId !== freshNode.ownerId) {
+        throw new FsError(403, "Moving items across different owners is not supported; use Copy instead");
+      }
+      if (freshNode.type === "folder" && targetParentId !== null) {
+        const targetAncestors = this.db.getAncestors(targetParentId);
+        if (targetAncestors.some((a) => a.id === freshNode.id)) {
+          throw new FsError(400, "Cannot move a folder into itself or its subfolder");
+        }
+      }
+
+      const conflict = this.db.findActiveChildByName(freshTargetOwnerId, targetParentId, finalName);
+      if (options.extraCommitCheck) {
+        options.extraCommitCheck(conflict && conflict.id !== freshNode.id ? conflict : null);
+      }
+      if (conflict && conflict.id !== freshNode.id) {
+        if (!options.overwrite) {
+          throw new FsError(409, `An item named '${finalName}' already exists at destination`);
+        }
+        const sourceAncestors = this.db.getAncestors(freshNode.id);
+        if (sourceAncestors.some((a) => a.id === conflict.id)) {
+          throw new FsError(400, "Cannot overwrite an ancestor of the source item");
+        }
+        this.db.enqueueSubtreeChunksForDelete(conflict.id);
+        this.db.deleteNodeRow(conflict.id);
+        overwritten = true;
+      }
+
+      const updatedMime =
+        freshNode.type === "file" ? inferMimeTypeFromName(finalName, freshNode.mimeType) : freshNode.mimeType;
+      updated = this.db.updateNodeMetadata(freshNode.id, {
+        parentId: targetParentId,
+        name: finalName,
+        mimeType: updatedMime,
+      })!;
+      if (overwritten) {
+        this.db.recalculateUserUsage(freshNode.ownerId);
+      }
+    });
+
+    if (overwritten) {
+      await this.storage.drainPendingDiscordDeletes();
+    }
+
+    return { node: toNodeDto(updated, { permission }), overwritten };
+  }
+
+  /**
+   * Non-destructive staged COPY:
+   * - Rejects identical & overlapping (self/ancestor/descendant) destinations BEFORE touching anything.
+   * - Stages the entire copied subtree with status='uploading'.
+   * - Inside a single BEGIN IMMEDIATE commit transaction: re-checks permissions & quota,
+   *   atomically replaces destination (if overwrite), flips staged subtree to 'ready',
+   *   and enqueues old replaced chunks into pending_discord_deletes.
+   * - On ANY error, deletes the staged subtree and enqueues/drains all staged Discord chunks.
+   */
+  async copyNode(
+    actorUserId: string,
+    nodeId: string,
+    targetParentId: string | null,
+    options: {
+      newName?: string;
+      overwrite?: boolean;
+      extraCommitCheck?: (conflict: NodeRecord | null) => void;
+    } = {}
+  ): Promise<{ node: NodeDto; overwritten: boolean }> {
+    const { node: source } = this.assertRead(actorUserId, nodeId);
+    if (source.trashedAt !== null) {
+      throw new FsError(400, "Cannot copy a trashed item");
+    }
+
+    const { ownerId: targetOwnerId, permission } = this.resolveTargetContainer(
+      actorUserId,
+      targetParentId
+    );
+
+    if (source.type === "folder" && targetParentId !== null) {
+      const targetAncestors = this.db.getAncestors(targetParentId);
+      if (targetAncestors.some((a) => a.id === source.id)) {
+        throw new FsError(400, "Cannot copy a folder into itself or its subfolder");
+      }
+    }
+
+    const baseName = options.newName
+      ? validateNodeName(options.newName, targetParentId === null)
+      : validateNodeName(source.name, targetParentId === null);
+
+    let finalName = baseName;
+    const existingConflict = this.db.findActiveChildByName(targetOwnerId, targetParentId, baseName);
+
+    if (existingConflict) {
+      if (existingConflict.id === source.id) {
+        if (!options.newName && !options.overwrite && targetParentId === source.parentId) {
+          finalName = this.generateUniqueName(targetOwnerId, targetParentId, baseName);
+        } else {
+          throw new FsError(400, "Cannot copy an item onto itself");
+        }
+      } else if (!options.overwrite) {
+        if (!options.newName && targetParentId === source.parentId) {
+          finalName = this.generateUniqueName(targetOwnerId, targetParentId, baseName);
+        } else {
+          throw new FsError(409, `An item named '${baseName}' already exists at destination`);
+        }
+      } else {
+        // Prevent overwriting an ancestor of source!
+        const sourceAncestors = this.db.getAncestors(source.id);
+        if (sourceAncestors.some((a) => a.id === existingConflict.id)) {
+          throw new FsError(400, "Cannot overwrite an ancestor of the source item");
+        }
+      }
+    }
+
+    const subtree = this.db
+      .getSubtreeNodes(source.id)
+      .filter((n) => n.trashedAt === null && n.status === "ready");
+    const totalCopySize = subtree
+      .filter((n) => n.type === "file")
+      .reduce((acc, n) => acc + n.size, 0);
+
+    const targetOwner = this.db.getUserById(targetOwnerId);
+    if (!targetOwner || targetOwner.disabled) {
+      throw new FsError(403, "Target owner unavailable");
+    }
+
+    const conflictExistingSize =
+      existingConflict && options.overwrite && existingConflict.id !== source.id
+        ? this.db
+            .getSubtreeNodes(existingConflict.id)
+            .filter((n) => n.type === "file" && n.status === "ready")
+            .reduce((acc, n) => acc + n.size, 0)
+        : 0;
+    const availableForCopy = Math.max(
+      0,
+      targetOwner.quotaBytes - (targetOwner.usedBytes - conflictExistingSize)
+    );
+    if (totalCopySize > availableForCopy) {
+      throw new QuotaExceededError();
+    }
+
+    // Special fast-path: overwriting an existing file preserves its logical ID & shares,
+    // while strictly revalidating source read authorization inside the commit transaction!
+    if (
+      source.type === "file" &&
+      existingConflict &&
+      existingConflict.id !== source.id &&
+      options.overwrite &&
+      existingConflict.type === "file"
+    ) {
+      const streamed = this.storage.streamFileContent(source, { forWebDav: true });
+      const res = await this.overwriteExistingFileStream(actorUserId, existingConflict.id, {
+        mimeType: source.mimeType,
+        contentLength: source.size,
+        stream: streamed.body,
+        extraCommitCheck: () => {
+          const { node: freshSource } = this.assertRead(actorUserId, source.id);
+          if (freshSource.trashedAt !== null) {
+            throw new FsError(404, "Source item is no longer available");
+          }
+          if (options.extraCommitCheck) {
+            const freshConflict = this.db.getNode(existingConflict.id);
+            options.extraCommitCheck(freshConflict);
+          }
+        },
+      });
+      return { node: res.node, overwritten: true };
+    }
+
+    // Stage the entire copy tree as status='uploading' (invisible until atomic commit)
+    let stagedRootId: string | null = null;
+    const remainingBudget = { bytes: availableForCopy };
+
+    try {
+      const stagedRoot = await this.stageCopySubtreeRecursive(
+        source,
+        targetOwnerId,
+        targetParentId,
+        finalName,
+        remainingBudget
+      );
+      stagedRootId = stagedRoot.id;
+    } catch (err) {
+      if (stagedRootId) {
+        await this.cleanupStagedSubtree(stagedRootId);
+      }
+      throw err;
+    }
+
+    let overwritten = false;
+    try {
+      this.db.transaction(() => {
+        // Re-verify authorization, BOTH ancestry/overlap checks, & quota atomically at commit time!
+        const { node: freshSource } = this.assertRead(actorUserId, source.id);
+        if (freshSource.trashedAt !== null) {
+          throw new FsError(404, "Source item is no longer available");
+        }
+        this.resolveTargetContainer(actorUserId, targetParentId);
+
+        if (freshSource.type === "folder" && targetParentId !== null) {
+          const targetAncestors = this.db.getAncestors(targetParentId);
+          if (targetAncestors.some((a) => a.id === freshSource.id)) {
+            throw new FsError(400, "Cannot copy a folder into itself or its subfolder");
+          }
+        }
+
+        const freshOwner = this.db.getUserById(targetOwnerId);
+        if (!freshOwner || freshOwner.disabled) {
+          throw new FsError(403, "Target owner unavailable");
+        }
+
+        const stagedNodes = this.db.getSubtreeNodes(stagedRootId!);
+        const stagedTotalBytes = stagedNodes
+          .filter((n) => n.type === "file")
+          .reduce((acc, n) => acc + n.size, 0);
+
+        const currentConflict = this.db.findActiveChildByName(targetOwnerId, targetParentId, finalName);
+        if (options.extraCommitCheck) {
+          options.extraCommitCheck(currentConflict);
+        }
+        let freedBytes = 0;
+
+        if (currentConflict) {
+          if (currentConflict.id === freshSource.id) {
+            throw new FsError(400, "Cannot copy an item onto itself");
+          }
+          if (!options.overwrite) {
+            throw new FsError(409, `An item named '${finalName}' already exists at destination`);
+          }
+          const sourceAncestors = this.db.getAncestors(freshSource.id);
+          if (sourceAncestors.some((a) => a.id === currentConflict.id)) {
+            throw new FsError(400, "Cannot overwrite an ancestor of the source item");
+          }
+          const conflictSubtree = this.db.getSubtreeNodes(currentConflict.id);
+          freedBytes = conflictSubtree
+            .filter((n) => n.type === "file" && n.status === "ready")
+            .reduce((acc, n) => acc + n.size, 0);
+
+          if (freshOwner.usedBytes - freedBytes + stagedTotalBytes > freshOwner.quotaBytes) {
+            throw new QuotaExceededError();
+          }
+
+          this.db.enqueueSubtreeChunksForDelete(currentConflict.id);
+          this.db.deleteNodeRow(currentConflict.id);
+          overwritten = true;
+        } else if (freshOwner.usedBytes + stagedTotalBytes > freshOwner.quotaBytes) {
+          throw new QuotaExceededError();
+        }
+
+        this.db.markSubtreeReady(stagedRootId!);
+        this.db.recalculateUserUsage(targetOwnerId);
+      });
+    } catch (err) {
+      await this.cleanupStagedSubtree(stagedRootId!);
+      throw err;
+    }
+
+    if (overwritten) {
+      await this.storage.drainPendingDiscordDeletes();
+    }
+
+    const finalRoot = this.db.getNode(stagedRootId!)!;
+    return { node: toNodeDto(finalRoot, { permission }), overwritten };
+  }
+
+  private async cleanupStagedSubtree(stagedRootId: string): Promise<void> {
+    this.db.transaction(() => {
+      this.db.enqueueSubtreeChunksForDelete(stagedRootId);
+      this.db.deleteNodeRow(stagedRootId);
+    });
+    await this.storage.drainPendingDiscordDeletes();
+  }
+
+  private async stageCopySubtreeRecursive(
+    source: NodeRecord,
+    targetOwnerId: string,
+    targetParentId: string | null,
+    targetName: string,
+    remainingBudget: { bytes: number }
+  ): Promise<NodeRecord> {
+    if (source.type === "folder") {
+      const stagedFolder = this.db.createNode({
+        ownerId: targetOwnerId,
+        parentId: targetParentId,
+        name: targetName,
+        type: "folder",
+        status: "uploading",
+      });
+      try {
+        const children = this.db.listChildren(source.ownerId, source.id);
+        for (const child of children) {
+          await this.stageCopySubtreeRecursive(
+            child,
+            targetOwnerId,
+            stagedFolder.id,
+            child.name,
+            remainingBudget
+          );
+        }
+        return stagedFolder;
+      } catch (err) {
+        await this.cleanupStagedSubtree(stagedFolder.id);
+        throw err;
+      }
+    }
+
+    const newId = crypto.randomUUID();
+    const noncePrefixBytes = generateNoncePrefix();
+    const noncePrefix = encodeBase64Url(noncePrefixBytes);
+
+    this.db.createNode({
+      id: newId,
+      ownerId: targetOwnerId,
+      parentId: targetParentId,
+      name: targetName,
+      type: "file",
+      mimeType: source.mimeType,
+      noncePrefix,
+      activeGeneration: 1,
+      status: "uploading",
+    });
+
+    try {
+      const copyRes = await this.storage.copyFileContent({
+        sourceNode: source,
+        targetNodeId: newId,
+        targetGeneration: 1,
+        targetOwnerId,
+        targetNoncePrefix: noncePrefixBytes,
+        availableQuotaBytes: remainingBudget.bytes,
+      });
+      remainingBudget.bytes = Math.max(0, remainingBudget.bytes - copyRes.totalSize);
+      this.db.updateStagingFileMetadata(newId, {
+        size: copyRes.totalSize,
+        chunkSize: copyRes.chunkSizeCeiling,
+        totalChunks: copyRes.totalChunks,
+      });
+      return this.db.getNode(newId)!;
+    } catch (err) {
+      await this.cleanupStagedSubtree(newId);
+      throw err;
+    }
+  }
+
+  trashNode(actorUserId: string, nodeId: string): NodeDto {
+    const { node, permission } = this.assertWrite(actorUserId, nodeId);
+    if (node.trashedAt !== null) {
+      return toNodeDto(node, { permission });
+    }
+    const now = new Date().toISOString();
+    const batchId = crypto.randomUUID();
+    this.db.markSubtreeTrashed(node.id, now, batchId);
+    return toNodeDto(this.db.getNode(node.id)!, { permission });
+  }
+
+  restoreNode(userId: string, nodeId: string): NodeDto {
+    const node = this.assertOwner(userId, nodeId, true);
+    if (node.trashedAt === null) {
+      return toNodeDto(node, { permission: "owner" });
+    }
+
+    let targetParentId = node.parentId;
+    if (targetParentId !== null) {
+      const parent = this.db.getNode(targetParentId);
+      if (!parent || parent.trashedAt !== null) {
+        targetParentId = null;
+      }
+    }
+
+    this.db.transaction(() => {
+      const fresh = this.assertOwner(userId, nodeId, true);
+      let finalName = fresh.name;
+      const conflict = this.db.findActiveChildByName(userId, targetParentId, finalName);
+      if (conflict && conflict.id !== fresh.id) {
+        finalName = this.generateUniqueName(userId, targetParentId, finalName);
+      }
+      this.db.updateNodeMetadata(fresh.id, { parentId: targetParentId, name: finalName });
+      // Restore ONLY descendants belonging to the same trash batch so independently trashed children stay in trash!
+      this.db.restoreSubtreeByBatch(fresh.id, fresh.trashBatchId);
+    });
+
+    return toNodeDto(this.db.getNode(node.id)!, { permission: "owner" });
+  }
+
+  async permanentlyDeleteNode(
+    userId: string,
+    nodeId: string
+  ): Promise<{ deletedMessages: number; failedMessages: number }> {
+    const node = this.assertOwner(userId, nodeId, true);
+    return this.permanentlyDeleteNodeInternal(node);
+  }
+
+  async permanentlyDeleteNodeInternal(
+    node: NodeRecord
+  ): Promise<{ deletedMessages: number; failedMessages: number }> {
+    this.db.transaction(() => {
+      this.db.enqueueSubtreeChunksForDelete(node.id);
+      this.db.deleteNodeRow(node.id);
+      this.db.recalculateUserUsage(node.ownerId);
+    });
+
+    const drained = await this.storage.drainPendingDiscordDeletes();
+    return {
+      deletedMessages: drained.deleted,
+      failedMessages: drained.failed,
+    };
+  }
+
+  async emptyTrash(userId: string): Promise<{ deletedNodes: number; deletedMessages: number; failedMessages: number }> {
+    const roots = this.db.listTrashedRoots(userId);
+    let deletedMessages = 0;
+    let failedMessages = 0;
+    for (const root of roots) {
+      // Re-fetch in case a prior parent deletion already cascaded this row
+      const fresh = this.db.getNode(root.id);
+      if (!fresh) continue;
+      const res = await this.permanentlyDeleteNodeInternal(fresh);
+      deletedMessages += res.deletedMessages;
+      failedMessages += res.failedMessages;
+    }
+    return {
+      deletedNodes: roots.length,
+      deletedMessages,
+      failedMessages,
+    };
+  }
+
+  private generateUniqueName(ownerId: string, parentId: string | null, originalName: string): string {
+    const dotIdx = originalName.lastIndexOf(".");
+    const hasExt = dotIdx > 0;
+    const stem = hasExt ? originalName.slice(0, dotIdx) : originalName;
+    const ext = hasExt ? originalName.slice(dotIdx) : "";
+    for (let i = 1; i <= 999; i++) {
+      const candidate = `${stem} (${i})${ext}`;
+      if (!this.db.findActiveChildByName(ownerId, parentId, candidate)) {
+        return candidate;
+      }
+    }
+    return `${stem}-${Date.now()}${ext}`;
+  }
+}

@@ -284,6 +284,18 @@ export class DiscordClient {
     };
   }
 
+  async testWebhook(webhookUrl: string): Promise<{ ok: boolean; status: number }> {
+    if (!validateWebhookUrl(webhookUrl)) {
+      throw new Error("Invalid Discord webhook URL");
+    }
+    const response = await this.fetchWithRateLimitRetry(
+      () => this.fetchImpl(webhookUrl, { method: "GET" }),
+      "testWebhook"
+    );
+    await response.body?.cancel().catch(() => {});
+    return { ok: response.ok, status: response.status };
+  }
+
   async deleteMessage(webhookUrl: string, messageId: string): Promise<"deleted"> {
     if (!validateWebhookUrl(webhookUrl)) {
       throw new Error("Invalid Discord webhook URL");

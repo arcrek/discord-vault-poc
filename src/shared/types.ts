@@ -1,82 +1,185 @@
-export type WebhookMode = "pool" | "byo";
-export type ChunkMode = "random" | "fixed";
+export type UserRole = "admin" | "member";
+export type NodeType = "file" | "folder";
+export type NodeStatus = "uploading" | "ready";
+export type SharePermission = "read" | "write";
+export type EffectivePermission = "owner" | "write" | "read";
+export type AppPasswordScope = "read" | "write";
 
-export interface PublicConfigResponse {
-  poolSize: number;
-  defaultChunkSizeBytes: number;
-  defaultMinChunkSizeBytes: number;
-  maxChunkSizeBytes: number;
-  defaultRandomizeChunks: boolean;
-}
-
-export interface FileInitRequest {
-  name: string;
-  mimeType: string;
-  size: number;
-  chunkSize: number; // Max chunk plaintext size ceiling (or exact fixed size when chunkMode === "fixed")
-  totalChunks: number;
-  noncePrefix: string; // base64url encoded 8-byte prefix (public, never secret)
-  webhookMode: WebhookMode;
-  chunkMode?: ChunkMode;
-  webhookUrl?: string; // only when webhookMode === "byo"
-}
-
-export interface FileInitResponse {
-  fileId: string;
-  webhookMode: WebhookMode;
-  poolSizeUsed: number;
-}
-
-export interface ChunkUploadResponse {
-  fileId: string;
-  chunkIndex: number;
-  messageId: string;
-  webhookIndex: number;
-  ciphertextSize: number;
-}
-
-export interface FileMetadata {
+export interface UserPublic {
   id: string;
-  name: string;
-  mimeType: string;
-  size: number;
-  chunkSize: number;
-  totalChunks: number;
-  noncePrefix: string;
-  webhookMode: WebhookMode;
-  status: "uploading" | "ready";
+  username: string;
+  role: UserRole;
+  quotaBytes: number;
+  usedBytes: number;
+  byoWebhookConfigured: boolean;
+  disabled: boolean;
   createdAt: string;
 }
 
-export interface FileDetailResponse {
-  file: FileMetadata;
-  chunks: Array<{
-    chunkIndex: number;
-    plaintextSize: number;
-    ciphertextSize: number;
-    webhookIndex: number;
-    hasCachedUrl: boolean;
+export interface AppSettings {
+  allowPublicSignup: boolean;
+  allowUserByoWebhook: boolean;
+  defaultQuotaBytes: number;
+  trashRetentionDays: number;
+  orphanUploadHours: number;
+}
+
+export interface AuthStatusResponse {
+  needsSetup: boolean;
+  allowPublicSignup: boolean;
+  allowUserByoWebhook: boolean;
+  user: UserPublic | null;
+}
+
+export interface NodeDto {
+  id: string;
+  ownerId: string;
+  ownerUsername?: string;
+  parentId: string | null;
+  name: string;
+  type: NodeType;
+  mimeType: string;
+  size: number;
+  totalChunks: number;
+  status: NodeStatus;
+  trashedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  permission?: EffectivePermission;
+}
+
+export interface BreadcrumbItem {
+  id: string | null;
+  name: string;
+}
+
+export interface FolderTreeItem {
+  id: string;
+  parentId: string | null;
+  name: string;
+}
+
+export interface ListNodesResponse {
+  folder: NodeDto | null;
+  breadcrumbs: BreadcrumbItem[];
+  nodes: NodeDto[];
+}
+
+export interface InternalShareDto {
+  id: string;
+  nodeId: string;
+  nodeName: string;
+  nodeType: NodeType;
+  nodeSize: number;
+  nodeMimeType: string;
+  ownerId: string;
+  ownerUsername: string;
+  targetUserId: string;
+  targetUsername: string;
+  permission: SharePermission;
+  createdAt: string;
+}
+
+export interface PublicLinkDto {
+  id: string;
+  token: string;
+  nodeId: string;
+  nodeName: string;
+  nodeType: NodeType;
+  hasPassword: boolean;
+  expiresAt: string | null;
+  downloadCount: number;
+  createdAt: string;
+}
+
+export interface PublicLinkInfoResponse {
+  token: string;
+  nodeId: string;
+  nodeName: string;
+  nodeType: NodeType;
+  mimeType: string;
+  size: number;
+  requiresPassword: boolean;
+  unlocked: boolean;
+  expiresAt: string | null;
+  children?: Array<{
+    id: string;
+    name: string;
+    type: NodeType;
+    mimeType: string;
+    size: number;
+    updatedAt: string;
   }>;
 }
 
-export interface DeleteFileResponse {
-  fileId: string;
-  deletedMessages: number;
-  failedMessages: number;
+export interface AppPasswordDto {
+  id: string;
+  label: string;
+  prefix: string;
+  scope: AppPasswordScope;
+  lastUsedAt: string | null;
+  createdAt: string;
 }
 
-export interface StreamRegistrationPayload {
-  type: "REGISTER_FILE";
-  fileId: string;
-  keyBase64Url: string;
-  file: FileMetadata;
-  chunkSizes: number[];
+export interface CreateAppPasswordResponse {
+  appPassword: AppPasswordDto;
+  secret: string;
 }
 
-export interface StreamChunkEvent {
-  type: "CHUNK_FETCHED";
-  fileId: string;
-  chunkIndex: number;
-  resigned: boolean;
-  cacheStatus: string;
+export interface WebhookDto {
+  id: string;
+  label: string;
+  maskedUrl: string;
+  enabled: boolean;
+  lastStatus: number | null;
+  lastCheckedAt: string | null;
+  createdAt: string;
+}
+
+export interface AuditLogDto {
+  id: number;
+  userId: string | null;
+  username: string | null;
+  action: string;
+  targetType: string | null;
+  targetId: string | null;
+  detail: string | null;
+  ip: string | null;
+  createdAt: string;
+}
+
+export interface AdminUserUsageItem {
+  userId: string;
+  username: string;
+  usedBytes: number;
+  quotaBytes: number;
+  fileCount: number;
+}
+
+export interface AdminMimeBreakdownItem {
+  category: string;
+  bytes: number;
+  count: number;
+}
+
+export interface AdminStatsResponse {
+  totalUsers: number;
+  activeUsers: number;
+  totalFiles: number;
+  totalFolders: number;
+  totalChunks: number;
+  totalUsedBytes: number;
+  totalQuotaBytes: number;
+  enabledWebhooks: number;
+  totalWebhooks: number;
+  trashedCount: number;
+  userUsage: AdminUserUsageItem[];
+  mimeBreakdown: AdminMimeBreakdownItem[];
+}
+
+export interface CleanupResult {
+  purgedOrphans: number;
+  purgedTrashed: number;
+  deletedDiscordMessages: number;
+  failedDiscordMessages: number;
 }

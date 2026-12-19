@@ -1,0 +1,17 @@
+services:
+  discord-vault:
+    build: .
+    ports:
+      - "${PORT:-3000}:3000"
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 3000
+      DB_PATH: /app/data/vault-v2.sqlite
+    volumes:
+      - vault_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  vault_data:

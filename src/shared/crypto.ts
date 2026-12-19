@@ -8,24 +8,20 @@ export const MAX_CHUNKS = 0xffffffff;
 // headroom for 16-byte AES-GCM tag + multipart/form-data headers & payload_json).
 export const DISCORD_STANDARD_MAX_CHUNK_BYTES = 9_961_472; // 9.5 MiB
 export const DEFAULT_RANDOM_MIN_CHUNK_BYTES = 2_097_152; // 2 MiB
-
-const HKDF_INFO = new TextEncoder().encode("discord-vault-poc-aes256gcm-v1");
-const AAD_MAGIC = new Uint8Array([0x44, 0x56, 0x32]); // "DV2"
-
-export interface ChunkCryptoParams {
-  fileId: string;
-  noncePrefix: Uint8Array;
-  chunkIndex: number;
-  totalChunks: number;
-  isFinal: boolean;
-  chunkByteOffset: number;
-  plaintextSize: number;
-}
+export const DEFAULT_USER_QUOTA_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB
 
 export interface PlannedChunk {
   chunkIndex: number;
   offset: number;
   plaintextSize: number;
+}
+
+export interface ChunkSlicePlan {
+  chunkIndex: number;
+  chunkStartOffset: number;
+  chunkPlaintextSize: number;
+  sliceStartInChunk: number;
+  sliceEndInChunk: number; // exclusive
 }
 
 export function encodeBase64Url(bytes: Uint8Array): string {
@@ -45,180 +41,6 @@ export function decodeBase64Url(input: string): Uint8Array {
     out[i] = binary.charCodeAt(i);
   }
   return out;
-}
-
-export function generateMasterKey(): Uint8Array {
-  const key = new Uint8Array(MASTER_KEY_BYTES);
-  globalThis.crypto.getRandomValues(key);
-  return key;
-}
-
-export function generateNoncePrefix(): Uint8Array {
-  const prefix = new Uint8Array(NONCE_PREFIX_BYTES);
-  globalThis.crypto.getRandomValues(prefix);
-  return prefix;
-}
-
-export async function deriveFileKey(masterKey: Uint8Array, fileId: string): Promise<CryptoKey> {
-  if (masterKey.byteLength !== MASTER_KEY_BYTES) {
-    throw new Error(`Invalid master key length: expected ${MASTER_KEY_BYTES} bytes, got ${masterKey.byteLength}`);
-  }
-  const ikm = await globalThis.crypto.subtle.importKey(
-    "raw",
-    masterKey.buffer.slice(masterKey.byteOffset, masterKey.byteOffset + masterKey.byteLength) as ArrayBuffer,
-    "HKDF",
-    false,
-    ["deriveKey"]
-  );
-  const salt = new TextEncoder().encode(fileId);
-  return globalThis.crypto.subtle.deriveKey(
-    {
-      name: "HKDF",
-      hash: "SHA-256",
-      salt,
-      info: HKDF_INFO,
-    },
-    ikm,
-    {
-      name: "AES-GCM",
-      length: 256,
-    },
-    false,
-    ["encrypt", "decrypt"]
-  );
-}
-
-export function buildChunkNonce(noncePrefix: Uint8Array, chunkIndex: number): Uint8Array {
-  if (noncePrefix.byteLength !== NONCE_PREFIX_BYTES) {
-    throw new Error(`Invalid nonce prefix length: expected ${NONCE_PREFIX_BYTES}, got ${noncePrefix.byteLength}`);
-  }
-  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex > MAX_CHUNKS) {
-    throw new Error(`Invalid chunkIndex: ${chunkIndex}`);
-  }
-  const nonce = new Uint8Array(NONCE_BYTES);
-  nonce.set(noncePrefix, 0);
-  const view = new DataView(nonce.buffer, nonce.byteOffset, nonce.byteLength);
-  view.setUint32(NONCE_PREFIX_BYTES, chunkIndex, false);
-  return nonce;
-}
-
-export function buildChunkAad(
-  fileId: string,
-  chunkIndex: number,
-  totalChunks: number,
-  isFinal: boolean,
-  chunkByteOffset: number,
-  plaintextSize: number
-): Uint8Array {
-  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex > MAX_CHUNKS) {
-    throw new Error(`Invalid chunkIndex: ${chunkIndex}`);
-  }
-  if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > MAX_CHUNKS) {
-    throw new Error(`Invalid totalChunks: ${totalChunks}`);
-  }
-  if (!Number.isSafeInteger(chunkByteOffset) || chunkByteOffset < 0) {
-    throw new Error(`Invalid chunkByteOffset: ${chunkByteOffset}`);
-  }
-  if (!Number.isInteger(plaintextSize) || plaintextSize < 0 || plaintextSize > MAX_CHUNKS) {
-    throw new Error(`Invalid plaintextSize: ${plaintextSize}`);
-  }
-  const fileIdBytes = new TextEncoder().encode(fileId);
-  // "DV2"(3) + fileId + 0x00(1) + chunkIndex(4) + totalChunks(4) + isFinal(1) + chunkByteOffset(8) + plaintextSize(4)
-  const aad = new Uint8Array(AAD_MAGIC.length + fileIdBytes.length + 1 + 4 + 4 + 1 + 8 + 4);
-  let offset = 0;
-  aad.set(AAD_MAGIC, offset);
-  offset += AAD_MAGIC.length;
-  aad.set(fileIdBytes, offset);
-  offset += fileIdBytes.length;
-  aad[offset++] = 0x00;
-  const view = new DataView(aad.buffer, aad.byteOffset, aad.byteLength);
-  view.setUint32(offset, chunkIndex, false);
-  offset += 4;
-  view.setUint32(offset, totalChunks, false);
-  offset += 4;
-  aad[offset++] = isFinal ? 1 : 0;
-  view.setBigUint64(offset, BigInt(chunkByteOffset), false);
-  offset += 8;
-  view.setUint32(offset, plaintextSize, false);
-  return aad;
-}
-
-export async function encryptChunk(
-  fileKey: CryptoKey,
-  plaintext: Uint8Array,
-  params: ChunkCryptoParams
-): Promise<Uint8Array> {
-  if (plaintext.byteLength !== params.plaintextSize) {
-    throw new Error(
-      `Plaintext length mismatch: buffer has ${plaintext.byteLength} bytes, params.plaintextSize is ${params.plaintextSize}`
-    );
-  }
-  const nonce = buildChunkNonce(params.noncePrefix, params.chunkIndex);
-  const aad = buildChunkAad(
-    params.fileId,
-    params.chunkIndex,
-    params.totalChunks,
-    params.isFinal,
-    params.chunkByteOffset,
-    params.plaintextSize
-  );
-  const plainBuf = plaintext.buffer.slice(plaintext.byteOffset, plaintext.byteOffset + plaintext.byteLength) as ArrayBuffer;
-  const encrypted = await globalThis.crypto.subtle.encrypt(
-    {
-      name: "AES-GCM",
-      iv: nonce as Uint8Array<ArrayBuffer>,
-      additionalData: aad as Uint8Array<ArrayBuffer>,
-      tagLength: GCM_TAG_BYTES * 8,
-    },
-    fileKey,
-    plainBuf
-  );
-  return new Uint8Array(encrypted);
-}
-
-export async function decryptChunk(
-  fileKey: CryptoKey,
-  ciphertext: Uint8Array,
-  params: ChunkCryptoParams
-): Promise<Uint8Array> {
-  if (ciphertext.byteLength < GCM_TAG_BYTES) {
-    throw new Error("Ciphertext shorter than AES-GCM authentication tag");
-  }
-  const nonce = buildChunkNonce(params.noncePrefix, params.chunkIndex);
-  const aad = buildChunkAad(
-    params.fileId,
-    params.chunkIndex,
-    params.totalChunks,
-    params.isFinal,
-    params.chunkByteOffset,
-    params.plaintextSize
-  );
-  const cipherBuf = ciphertext.buffer.slice(ciphertext.byteOffset, ciphertext.byteOffset + ciphertext.byteLength) as ArrayBuffer;
-  const decrypted = await globalThis.crypto.subtle.decrypt(
-    {
-      name: "AES-GCM",
-      iv: nonce as Uint8Array<ArrayBuffer>,
-      additionalData: aad as Uint8Array<ArrayBuffer>,
-      tagLength: GCM_TAG_BYTES * 8,
-    },
-    fileKey,
-    cipherBuf
-  );
-  const plain = new Uint8Array(decrypted);
-  if (plain.byteLength !== params.plaintextSize) {
-    throw new Error(
-      `Decrypted length mismatch: expected ${params.plaintextSize} bytes, got ${plain.byteLength}`
-    );
-  }
-  return plain;
-}
-
-export interface ChunkSlicePlan {
-  chunkIndex: number;
-  chunkStartOffset: number;
-  chunkPlaintextSize: number;
-  sliceStartInChunk: number;
-  sliceEndInChunk: number; // exclusive
 }
 
 export function computeTotalChunks(totalSize: number, chunkSize: number): number {
@@ -251,7 +73,11 @@ function defaultCryptoRandomFloat(): number {
   return arr[0]! / 0x100000000;
 }
 
-function randomIntInclusive(min: number, max: number, randomFloat: () => number): number {
+export function randomIntInclusive(
+  min: number,
+  max: number,
+  randomFloat: () => number = defaultCryptoRandomFloat
+): number {
   if (min >= max) return min;
   const r = Math.min(0.999999999999, Math.max(0, randomFloat()));
   return min + Math.floor(r * (max - min + 1));
@@ -287,7 +113,6 @@ export function planRandomChunks(
     if (remaining <= maxChunkSize) {
       size = remaining;
     } else if (remaining >= 2 * minChunkSize && remaining < maxChunkSize + minChunkSize) {
-      // Split the final two chunks so both remain within [minChunkSize, maxChunkSize]
       const upper = Math.min(maxChunkSize, remaining - minChunkSize);
       const lower = Math.max(minChunkSize, remaining - maxChunkSize);
       size = randomIntInclusive(lower, upper, randomFloat);
@@ -366,27 +191,41 @@ export function planChunksForVariableByteRange(
   return plans;
 }
 
-export function planChunksForByteRange(
-  totalSize: number,
-  chunkSize: number,
-  rangeStart: number,
-  rangeEndInclusive: number
-): ChunkSlicePlan[] {
-  if (totalSize === 0) {
-    return [];
-  }
-  const fixed = planFixedChunks(totalSize, chunkSize);
-  return planChunksForVariableByteRange(
-    fixed.map((c) => c.plaintextSize),
-    rangeStart,
-    rangeEndInclusive
-  );
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  const idx = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  const value = bytes / Math.pow(1024, idx);
+  return `${idx === 0 ? value : value.toFixed(2)} ${units[idx]}`;
 }
 
-export async function sha256Hex(data: Uint8Array): Promise<string> {
-  const buf = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
-  const digest = await globalThis.crypto.subtle.digest("SHA-256", buf);
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+export function inferMimeTypeFromName(filename: string, fallback = "application/octet-stream"): string {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".mp4") || lower.endsWith(".m4v")) return "video/mp4";
+  if (lower.endsWith(".webm")) return "video/webm";
+  if (lower.endsWith(".mkv")) return "video/x-matroska";
+  if (lower.endsWith(".ogv")) return "video/ogg";
+  if (lower.endsWith(".mov")) return "video/quicktime";
+  if (lower.endsWith(".mp3")) return "audio/mpeg";
+  if (lower.endsWith(".wav")) return "audio/wav";
+  if (lower.endsWith(".ogg")) return "audio/ogg";
+  if (lower.endsWith(".flac")) return "audio/flac";
+  if (lower.endsWith(".m4a")) return "audio/mp4";
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".gif")) return "image/gif";
+  if (lower.endsWith(".svg")) return "image/svg+xml";
+  if (lower.endsWith(".pdf")) return "application/pdf";
+  if (lower.endsWith(".json")) return "application/json";
+  if (lower.endsWith(".xml")) return "application/xml";
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
+  if (lower.endsWith(".css")) return "text/css";
+  if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "text/javascript";
+  if (lower.endsWith(".ts") || lower.endsWith(".tsx")) return "text/typescript";
+  if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".log") || lower.endsWith(".csv")) {
+    return "text/plain";
+  }
+  if (lower.endsWith(".zip")) return "application/zip";
+  return fallback;
 }

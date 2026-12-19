@@ -2,16 +2,22 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   DEFAULT_RANDOM_MIN_CHUNK_BYTES,
+  DEFAULT_USER_QUOTA_BYTES,
   DISCORD_STANDARD_MAX_CHUNK_BYTES,
 } from "../shared/crypto.js";
+import { parseMasterKey } from "./crypto.js";
 import { redactWebhookSecrets, validateWebhookUrl } from "./discord.js";
 
 export const DEFAULT_PORT = 3000;
 export const DEFAULT_HOST = "127.0.0.1";
-export const DEFAULT_CHUNK_SIZE_BYTES = DISCORD_STANDARD_MAX_CHUNK_BYTES; // 9.5 MiB (standard Discord max safe ceiling)
+export const DEFAULT_CHUNK_SIZE_BYTES = DISCORD_STANDARD_MAX_CHUNK_BYTES; // 9.5 MiB
 export const DEFAULT_MIN_CHUNK_SIZE_BYTES = DEFAULT_RANDOM_MIN_CHUNK_BYTES; // 2 MiB
 export const MAX_CHUNK_SIZE_BYTES = DISCORD_STANDARD_MAX_CHUNK_BYTES; // 9.5 MiB
-export const DEFAULT_DB_PATH = "./data/vault.sqlite";
+export const DEFAULT_DB_PATH = "./data/vault-v2.sqlite";
+export const DEFAULT_SESSION_TTL_DAYS = 7;
+export const DEFAULT_TRASH_RETENTION_DAYS = 30;
+export const DEFAULT_ORPHAN_UPLOAD_HOURS = 6;
+export const DEFAULT_CLEANUP_INTERVAL_MS = 15 * 60 * 1000;
 
 export interface ServerConfig {
   port: number;
@@ -20,7 +26,16 @@ export interface ServerConfig {
   minChunkSizeBytes: number;
   maxChunkSizeBytes: number;
   dbPath: string;
+  masterKey: Buffer;
   webhookUrls: string[];
+  defaultQuotaBytes: number;
+  sessionTtlDays: number;
+  trashRetentionDays: number;
+  orphanUploadHours: number;
+  cleanupIntervalMs: number;
+  cookieSecure: "auto" | "true" | "false";
+  adminUsername: string | null;
+  adminPassword: string | null;
 }
 
 export interface LoadConfigOptions {
@@ -96,6 +111,14 @@ export function loadConfig(options: LoadConfigOptions = {}): ServerConfig {
     }
   }
 
+  const rawMasterKey = merged.VAULT_MASTER_KEY?.trim() ?? "";
+  if (!rawMasterKey) {
+    throw new Error(
+      "VAULT_MASTER_KEY is required (generate with `openssl rand -hex 32` and set in .env)"
+    );
+  }
+  const masterKey = parseMasterKey(rawMasterKey);
+
   const port = merged.PORT && merged.PORT.trim() !== "" ? parseStrictInt(merged.PORT, "PORT") : DEFAULT_PORT;
   if (port < 0 || port > 65535) {
     throw new Error("PORT must be between 0 and 65535");
@@ -140,6 +163,38 @@ export function loadConfig(options: LoadConfigOptions = {}): ServerConfig {
     }
   }
 
+  const defaultQuotaBytes =
+    merged.DEFAULT_QUOTA_BYTES && merged.DEFAULT_QUOTA_BYTES.trim() !== ""
+      ? parseStrictInt(merged.DEFAULT_QUOTA_BYTES, "DEFAULT_QUOTA_BYTES")
+      : DEFAULT_USER_QUOTA_BYTES;
+
+  const sessionTtlDays =
+    merged.SESSION_TTL_DAYS && merged.SESSION_TTL_DAYS.trim() !== ""
+      ? Math.max(1, parseStrictInt(merged.SESSION_TTL_DAYS, "SESSION_TTL_DAYS"))
+      : DEFAULT_SESSION_TTL_DAYS;
+
+  const trashRetentionDays =
+    merged.TRASH_RETENTION_DAYS && merged.TRASH_RETENTION_DAYS.trim() !== ""
+      ? Math.max(1, parseStrictInt(merged.TRASH_RETENTION_DAYS, "TRASH_RETENTION_DAYS"))
+      : DEFAULT_TRASH_RETENTION_DAYS;
+
+  const orphanUploadHours =
+    merged.ORPHAN_UPLOAD_HOURS && merged.ORPHAN_UPLOAD_HOURS.trim() !== ""
+      ? Math.max(1, parseStrictInt(merged.ORPHAN_UPLOAD_HOURS, "ORPHAN_UPLOAD_HOURS"))
+      : DEFAULT_ORPHAN_UPLOAD_HOURS;
+
+  const cleanupIntervalMs =
+    merged.CLEANUP_INTERVAL_MS && merged.CLEANUP_INTERVAL_MS.trim() !== ""
+      ? parseStrictInt(merged.CLEANUP_INTERVAL_MS, "CLEANUP_INTERVAL_MS")
+      : DEFAULT_CLEANUP_INTERVAL_MS;
+
+  const rawCookieSecure = (merged.COOKIE_SECURE ?? "auto").trim().toLowerCase();
+  const cookieSecure: "auto" | "true" | "false" =
+    rawCookieSecure === "true" || rawCookieSecure === "false" ? rawCookieSecure : "auto";
+
+  const adminUsername = merged.ADMIN_USERNAME?.trim() || null;
+  const adminPassword = merged.ADMIN_PASSWORD?.trim() || null;
+
   return {
     port,
     host,
@@ -147,6 +202,15 @@ export function loadConfig(options: LoadConfigOptions = {}): ServerConfig {
     minChunkSizeBytes,
     maxChunkSizeBytes: MAX_CHUNK_SIZE_BYTES,
     dbPath,
+    masterKey,
     webhookUrls,
+    defaultQuotaBytes,
+    sessionTtlDays,
+    trashRetentionDays,
+    orphanUploadHours,
+    cleanupIntervalMs,
+    cookieSecure,
+    adminUsername,
+    adminPassword,
   };
 }
