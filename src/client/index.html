@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="vi">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="referrer" content="no-referrer" />
+    <title>DiscordVault POC — Zero-Knowledge Chunked E2EE Storage</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="poc-banner" role="banner">
+      <div class="poc-banner-inner">
+        <span class="poc-badge">RESEARCH POC</span>
+        <span class="poc-text">
+          POC Nghiên Cứu Kỹ Thuật — Chỉ dùng trên kênh Discord test. Mã hóa AES-256-GCM phía trình duyệt, khóa chỉ nằm trong <code>#k=...</code> (không gửi lên server).
+        </span>
+      </div>
+    </div>
+
+    <header class="app-header">
+      <div class="container header-inner">
+        <a href="/" class="brand" id="brand-home-link">
+          <span class="brand-mark" aria-hidden="true">DV</span>
+          <div>
+            <div class="brand-title">DiscordVault <span class="muted">POC</span></div>
+            <div class="brand-subtitle">Chunked AES-256-GCM · HTTP 206 Service Worker Streaming</div>
+          </div>
+        </a>
+        <div class="header-meta">
+          <span class="status-pill" id="sw-status-pill" title="Trạng thái Service Worker">SW: Đang khởi tạo…</span>
+          <span class="status-pill" id="pool-status-pill" title="Số lượng webhook trong pool">Pool: …</span>
+        </div>
+      </div>
+    </header>
+
+    <main class="container main-content">
+      <!-- HOME VIEW: Uploader + File List -->
+      <section id="home-section" class="view-container">
+        <div class="panel upload-panel">
+          <div class="panel-header">
+            <div>
+              <h2>Tải lên &amp; Mã hóa E2EE</h2>
+              <p class="panel-desc">
+                Tệp được cắt theo chunk, sinh khóa 256-bit ngẫu nhiên trên trình duyệt, mã hóa AES-256-GCM + HKDF + AAD trước khi đẩy lên Discord.
+              </p>
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <div class="form-field">
+              <label class="field-label">Chế độ Webhook</label>
+              <div class="radio-group">
+                <label class="radio-card">
+                  <input
+                    type="radio"
+                    name="webhookMode"
+                    value="pool"
+                    data-testid="webhook-mode-pool"
+                    checked
+                  />
+                  <span>
+                    <strong>Server Pool</strong>
+                    <small>Xoay vòng round-robin qua pool webhook</small>
+                  </span>
+                </label>
+                <label class="radio-card">
+                  <input
+                    type="radio"
+                    name="webhookMode"
+                    value="byo"
+                    data-testid="webhook-mode-byo"
+                  />
+                  <span>
+                    <strong>BYO Webhook</strong>
+                    <small>Tự nhập Discord Webhook URL kênh test</small>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div class="form-field">
+              <label class="field-label" for="chunk-size-select">Kích thước Chunk</label>
+              <select
+                id="chunk-size-select"
+                class="input-control"
+                data-testid="chunk-size-select"
+              >
+                <option value="262144">256 KiB (262,144 B)</option>
+                <option value="524288">512 KiB (524,288 B)</option>
+                <option value="1048576">1 MiB (1,048,576 B)</option>
+                <option value="4194304" selected>4 MiB (4,194,304 B)</option>
+                <option value="8388608">8 MiB (8,388,608 B)</option>
+              </select>
+              <span class="field-hint">Nhỏ hơn → seek video chính xác hơn, nhiều chunk hơn.</span>
+            </div>
+          </div>
+
+          <div class="form-field hidden" id="byo-webhook-row">
+            <label class="field-label" for="byo-webhook-input">Discord Webhook URL (BYO)</label>
+            <input
+              id="byo-webhook-input"
+              type="url"
+              class="input-control mono"
+              placeholder="https://discord.com/api/webhooks/..."
+              autocomplete="off"
+              data-testid="byo-webhook-input"
+            />
+          </div>
+
+          <div class="upload-dropzone" id="upload-dropzone">
+            <input
+              id="file-input"
+              type="file"
+              class="file-input"
+              data-testid="file-input"
+            />
+            <div class="dropzone-info" id="selected-file-info">
+              Chưa chọn tệp nào — chọn tệp từ máy hoặc kéo thả vào đây.
+            </div>
+          </div>
+
+          <div class="action-row">
+            <button
+              type="button"
+              class="btn btn-primary"
+              id="upload-btn"
+              data-testid="upload-btn"
+            >
+              Mã hóa &amp; Tải lên
+            </button>
+            <span class="inline-status" id="upload-error" role="alert"></span>
+          </div>
+
+          <div class="progress-box hidden" id="upload-progress" data-testid="upload-progress">
+            <div class="progress-header">
+              <span id="upload-progress-label">Đang chuẩn bị…</span>
+              <span class="mono" id="upload-progress-pct">0%</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="upload-progress-bar" style="width: 0%"></div>
+            </div>
+            <div class="progress-detail mono" id="upload-progress-detail"></div>
+          </div>
+
+          <div class="share-result hidden" id="share-result-box">
+            <div class="share-header">
+              <span class="badge badge-success">Hoàn tất E2EE</span>
+              <span class="muted">Khóa giải mã chỉ có trong <code>#k=</code> bên dưới và localStorage trình duyệt này.</span>
+            </div>
+            <div class="share-input-row">
+              <input
+                type="text"
+                readonly
+                class="input-control mono"
+                id="share-link-input"
+                data-testid="share-link-input"
+              />
+              <button type="button" class="btn btn-secondary" id="copy-share-link-btn">
+                Copy link
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary"
+                id="open-view-btn"
+                data-testid="open-view-btn"
+              >
+                Mở Xem / Stream
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel files-panel">
+          <div class="panel-header">
+            <div>
+              <h2>Tệp đã lưu</h2>
+              <p class="panel-desc">Metadata lưu tại SQLite cục bộ; ciphertext lưu dưới dạng attachment trên Discord.</p>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="refresh-files-btn">
+              Làm mới
+            </button>
+          </div>
+          <div class="file-list" id="file-list" data-testid="file-list">
+            <div class="empty-state">Đang tải danh sách tệp…</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEWER / STREAMER VIEW -->
+      <section id="viewer-section" class="view-container hidden" data-testid="viewer-section">
+        <div class="viewer-topbar">
+          <button
+            type="button"
+            class="btn btn-ghost"
+            id="back-home-btn"
+            data-testid="back-home-btn"
+          >
+            ← Quay lại danh sách
+          </button>
+          <div class="viewer-actions">
+            <button type="button" class="btn btn-secondary" id="viewer-copy-link-btn">
+              Copy share link
+            </button>
+            <button
+              type="button"
+              class="btn btn-primary"
+              id="download-btn"
+              data-testid="download-btn"
+            >
+              Tải xuống (Giải mã)
+            </button>
+          </div>
+        </div>
+
+        <div class="panel viewer-card">
+          <div class="viewer-header">
+            <div>
+              <h2 class="viewer-filename" id="viewer-filename" data-testid="viewer-filename">—</h2>
+              <div class="viewer-meta mono" id="viewer-meta"></div>
+            </div>
+            <span class="badge badge-info" id="viewer-mode-badge">AES-256-GCM</span>
+          </div>
+
+          <div class="inline-status" id="viewer-status" role="status"></div>
+
+          <!-- Manual key prompt when #k= and localStorage are both absent -->
+          <div class="unlock-box hidden" id="manual-key-box">
+            <h3>Yêu cầu khóa giải mã</h3>
+            <p class="panel-desc">
+              URL không có <code>#k=...</code> và trình duyệt này chưa lưu khóa của tệp. Dán khóa Base64URL hoặc toàn bộ đường dẫn chia sẻ để mở khóa cục bộ.
+            </p>
+            <div class="unlock-row">
+              <input
+                type="password"
+                class="input-control mono"
+                id="manual-key-input"
+                placeholder="Dán khóa #k=... hoặc link chia sẻ"
+                autocomplete="off"
+                data-testid="manual-key-input"
+              />
+              <button
+                type="button"
+                class="btn btn-primary"
+                id="unlock-btn"
+                data-testid="unlock-btn"
+              >
+                Mở khóa
+              </button>
+            </div>
+          </div>
+
+          <!-- Media / Preview container -->
+          <div class="media-stage" id="media-stage"></div>
+
+          <!-- Download decryption progress -->
+          <div class="progress-box hidden" id="download-progress">
+            <div class="progress-header">
+              <span id="download-progress-label">Đang giải mã…</span>
+              <span class="mono" id="download-progress-pct">0%</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="download-progress-bar" style="width: 0%"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Streaming & Re-sign Telemetry -->
+        <div class="panel telemetry-panel">
+          <div class="panel-header">
+            <div>
+              <h3>Telemetry Stream &amp; Auto Re-Sign</h3>
+              <p class="panel-desc">
+                Theo dõi trực tiếp các chunk mà Service Worker tải qua <code>/sw-stream/:fileId</code> (HTTP 206 Partial Content) và trạng thái re-sign URL CDN Discord.
+              </p>
+            </div>
+            <button type="button" class="btn btn-ghost btn-sm" id="clear-telemetry-btn">
+              Xóa log
+            </button>
+          </div>
+
+          <div class="telemetry-stats">
+            <div class="stat-card">
+              <span class="stat-label">Chunks đã tải</span>
+              <span class="stat-value mono" id="chunks-fetched-count" data-testid="chunks-fetched-count">0</span>
+            </div>
+            <div class="stat-card">
+              <span class="stat-label">Lượt Re-Sign CDN</span>
+              <span class="stat-value mono accent-amber" id="resigned-count" data-testid="resigned-count">0</span>
+            </div>
+            <div class="stat-card">
+              <span class="stat-label">Tổng số Chunks tệp</span>
+              <span class="stat-value mono" id="total-chunks-count">0</span>
+            </div>
+          </div>
+
+          <div class="chunk-log mono" id="chunk-log" data-testid="chunk-log">
+            <div class="chunk-log-empty">Chưa có sự kiện tải chunk nào.</div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
