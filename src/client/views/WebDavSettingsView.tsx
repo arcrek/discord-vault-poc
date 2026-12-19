@@ -19,6 +19,7 @@ import IconButton from "@mui/material/IconButton";
 import InputLabel from "@mui/material/InputLabel";
 import MenuItem from "@mui/material/MenuItem";
 import Select from "@mui/material/Select";
+import Skeleton from "@mui/material/Skeleton";
 import Stack from "@mui/material/Stack";
 import Tab from "@mui/material/Tab";
 import Tabs from "@mui/material/Tabs";
@@ -164,6 +165,7 @@ export function WebDavSettingsView({ user, onNotify }: WebDavSettingsViewProps) 
           <Tooltip title="Thu hồi App Password">
             <IconButton
               size="small"
+              tabIndex={params.tabIndex}
               color="error"
               onClick={() => void handleRevoke(params.row.id)}
               aria-label={`Thu hồi ${params.row.label}`}
@@ -181,7 +183,9 @@ export function WebDavSettingsView({ user, onNotify }: WebDavSettingsViewProps) 
     <Box sx={{ flex: 1, overflow: "auto", p: { xs: 2, md: 3 } }}>
       <Stack spacing={3} sx={{ maxWidth: 1000 }}>
         <Box>
-          <Typography variant="h6">WebDAV & App Password</Typography>
+          <Typography component="h1" variant="h6">
+            WebDAV & App Password
+          </Typography>
           <Typography variant="body2" color="text.secondary">
             Gắn kết DiscordVault như ổ đĩa mạng trên máy tính hoặc phát video trực tiếp từ VLC / Infuse.
           </Typography>
@@ -240,7 +244,7 @@ export function WebDavSettingsView({ user, onNotify }: WebDavSettingsViewProps) 
             <Box
               sx={{
                 p: 2,
-                borderRadius: 3,
+                borderRadius: 2,
                 bgcolor: "background.paper",
                 border: (t) => `1px solid ${(t.vars ?? t).palette.divider}`,
               }}
@@ -351,6 +355,9 @@ rclone mount discordvault: ~/DiscordVault --vfs-cache-mode writes`}
                     mt: 0.5,
                     borderRadius: 2,
                     bgcolor: "background.paper",
+                    color: "text.primary",
+                    border: (t) => `1px solid ${(t.vars ?? t).palette.divider}`,
+                    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
                     fontWeight: 700,
                     wordBreak: "break-all",
                   }}
@@ -366,11 +373,11 @@ rclone mount discordvault: ~/DiscordVault --vfs-cache-mode writes`}
                   size="small"
                   fullWidth
                   label="Nhãn thiết bị / ứng dụng"
-                  placeholder="VD: MacBook Finder, Infuse Apple TV, rclone..."
+                  placeholder="VD: MacBook Finder, Infuse Apple TV, rclone…"
                   value={label}
                   onChange={(e) => setLabel(e.target.value)}
                   slotProps={{
-                    htmlInput: { "data-testid": "webdav-label-input" },
+                    htmlInput: { "data-testid": "webdav-label-input", autoComplete: "off" },
                   }}
                 />
                 <FormControl size="small" sx={{ minWidth: 160 }}>
@@ -390,17 +397,20 @@ rclone mount discordvault: ~/DiscordVault --vfs-cache-mode writes`}
                   type="submit"
                   variant="contained"
                   disabled={creating || !label.trim()}
+                  startIcon={creating ? <CircularProgress size={16} color="inherit" /> : undefined}
                   data-testid="webdav-create-btn"
                   sx={{ flexShrink: 0 }}
                 >
-                  {creating ? "Đang tạo..." : "Tạo mật khẩu"}
+                  {creating ? "Đang tạo…" : "Tạo mật khẩu"}
                 </Button>
               </Stack>
             </Box>
 
             {loading ? (
-              <Stack sx={{ alignItems: "center", py: 4 }}>
-                <CircularProgress size={28} />
+              <Stack spacing={1.25} aria-busy="true" aria-label="Đang tải danh sách App Password">
+                <Skeleton variant="rounded" height={44} sx={{ borderRadius: 3 }} />
+                <Skeleton variant="rounded" height={48} sx={{ borderRadius: 2 }} />
+                <Skeleton variant="rounded" height={48} sx={{ borderRadius: 2 }} />
               </Stack>
             ) : passwords.length === 0 ? (
               <Typography variant="body2" color="text.secondary" sx={{ py: 2 }}>
@@ -419,7 +429,7 @@ rclone mount discordvault: ~/DiscordVault --vfs-cache-mode writes`}
                   border: "none",
                   "& .MuiDataGrid-columnHeaders": {
                     bgcolor: "surfaceContainer",
-                    borderRadius: 3,
+                    borderRadius: 1,
                   },
                 }}
               />

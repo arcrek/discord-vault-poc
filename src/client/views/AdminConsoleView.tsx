@@ -28,6 +28,7 @@ import IconButton from "@mui/material/IconButton";
 import InputLabel from "@mui/material/InputLabel";
 import MenuItem from "@mui/material/MenuItem";
 import Select from "@mui/material/Select";
+import Skeleton from "@mui/material/Skeleton";
 import Stack from "@mui/material/Stack";
 import Switch from "@mui/material/Switch";
 import Tab from "@mui/material/Tab";
@@ -35,6 +36,9 @@ import Tabs from "@mui/material/Tabs";
 import TextField from "@mui/material/TextField";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
+import { useColorScheme } from "@mui/material/styles";
+import useMediaQuery from "@mui/material/useMediaQuery";
+import { useTheme } from "@mui/material/styles";
 import { BarChart } from "@mui/x-charts/BarChart";
 import { PieChart } from "@mui/x-charts/PieChart";
 import { DataGrid, type GridColDef } from "@mui/x-data-grid";
@@ -80,6 +84,11 @@ export default function AdminConsoleView({
   onSettingsChanged,
   onNotify,
 }: AdminConsoleViewProps) {
+  const muiTheme = useTheme();
+  const { mode, systemMode } = useColorScheme();
+  const isDark = (mode === "system" ? systemMode ?? "light" : mode ?? "light") === "dark";
+  const isSmallScreen = useMediaQuery(muiTheme.breakpoints.down("sm"));
+
   const [tab, setTab] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -410,7 +419,12 @@ export default function AdminConsoleView({
         renderCell: (params) => (
           <Stack direction="row" spacing={0.25} sx={{ alignItems: "center", justifyContent: "flex-end", height: "100%" }}>
             <Tooltip title="Chỉnh sửa">
-              <IconButton size="small" onClick={() => openEditUser(params.row)}>
+              <IconButton
+                size="small"
+                tabIndex={params.tabIndex}
+                onClick={() => openEditUser(params.row)}
+                aria-label={`Chỉnh sửa ${params.row.username}`}
+              >
                 <EditRoundedIcon fontSize="small" />
               </IconButton>
             </Tooltip>
@@ -418,9 +432,11 @@ export default function AdminConsoleView({
               <span>
                 <IconButton
                   size="small"
+                  tabIndex={params.tabIndex}
                   color="error"
                   disabled={params.row.id === currentUser.id}
                   onClick={() => setDeleteUserTarget(params.row)}
+                  aria-label={`Xóa tài khoản ${params.row.username}`}
                 >
                   <DeleteOutlineRoundedIcon fontSize="small" />
                 </IconButton>
@@ -477,6 +493,12 @@ export default function AdminConsoleView({
             size="small"
             checked={params.row.enabled}
             onChange={() => void handleToggleWebhook(params.row)}
+            slotProps={{
+              input: {
+                "aria-label": `Bật hoặc tắt webhook ${params.row.label}`,
+                tabIndex: params.tabIndex,
+              },
+            }}
           />
         ),
       },
@@ -492,9 +514,11 @@ export default function AdminConsoleView({
             <Tooltip title="Kiểm tra kết nối">
               <IconButton
                 size="small"
+                tabIndex={params.tabIndex}
                 color="primary"
                 disabled={testingWhId === params.row.id}
                 onClick={() => void handleTestWebhook(params.row)}
+                aria-label="Kiểm tra kết nối"
               >
                 <NetworkCheckRoundedIcon fontSize="small" />
               </IconButton>
@@ -502,8 +526,10 @@ export default function AdminConsoleView({
             <Tooltip title="Xóa webhook">
               <IconButton
                 size="small"
+                tabIndex={params.tabIndex}
                 color="error"
                 onClick={() => void handleDeleteWebhook(params.row)}
+                aria-label={`Xóa webhook ${params.row.label}`}
               >
                 <DeleteOutlineRoundedIcon fontSize="small" />
               </IconButton>
@@ -580,7 +606,9 @@ export default function AdminConsoleView({
       <Box sx={{ px: { xs: 2, md: 3 }, pt: 2.5, pb: 0 }}>
         <Stack direction="row" sx={{ alignItems: "center", justifyContent: "space-between", mb: 1.5 }}>
           <Box>
-            <Typography variant="h6">Bảng điều khiển Quản trị</Typography>
+            <Typography component="h1" variant="h6">
+              Bảng điều khiển Quản trị
+            </Typography>
             <Typography variant="body2" color="text.secondary">
               Thống kê lưu trữ, quản lý người dùng, Discord Webhook Pool và nhật ký kiểm toán
             </Typography>
@@ -629,14 +657,42 @@ export default function AdminConsoleView({
 
       <Box sx={{ flex: 1, overflow: "auto", p: { xs: 2, md: 3 } }}>
         {error && (
-          <Alert severity="error" sx={{ mb: 2, borderRadius: 3 }}>
+          <Alert
+            severity="error"
+            sx={{ mb: 2, borderRadius: 3 }}
+            action={
+              <Button color="inherit" size="small" onClick={() => void loadAll()}>
+                Thử lại
+              </Button>
+            }
+          >
             {error}
           </Alert>
         )}
 
         {loading ? (
-          <Stack sx={{ alignItems: "center", py: 10 }}>
-            <CircularProgress />
+          <Stack spacing={3} aria-busy="true" aria-label="Đang tải dữ liệu quản trị">
+            <Box
+              sx={{
+                display: "grid",
+                gridTemplateColumns: { xs: "1fr", sm: "repeat(2, 1fr)", lg: "repeat(4, 1fr)" },
+                gap: 2,
+              }}
+            >
+              {[0, 1, 2, 3].map((k) => (
+                <Skeleton key={k} variant="rounded" height={116} sx={{ borderRadius: 2 }} />
+              ))}
+            </Box>
+            <Box
+              sx={{
+                display: "grid",
+                gridTemplateColumns: { xs: "1fr", lg: "1.3fr 1fr" },
+                gap: 2.5,
+              }}
+            >
+              <Skeleton variant="rounded" height={320} sx={{ borderRadius: 2 }} />
+              <Skeleton variant="rounded" height={320} sx={{ borderRadius: 2 }} />
+            </Box>
           </Stack>
         ) : tab === 0 && stats ? (
           <Stack spacing={3}>
@@ -645,10 +701,12 @@ export default function AdminConsoleView({
               sx={{
                 display: "grid",
                 gridTemplateColumns: {
-                  xs: "repeat(2, 1fr)",
-                  md: "repeat(4, 1fr)",
+                  xs: "1fr",
+                  sm: "repeat(2, 1fr)",
+                  lg: "repeat(4, 1fr)",
                 },
                 gap: 2,
+                fontVariantNumeric: "tabular-nums",
               }}
             >
               <Card sx={{ bgcolor: "surfaceContainer" }}>
@@ -723,14 +781,18 @@ export default function AdminConsoleView({
                       Chưa có dữ liệu người dùng.
                     </Typography>
                   ) : (
-                    <Box sx={{ width: "100%", overflowX: "auto" }}>
+                    <Box
+                      role="img"
+                      aria-label={`Biểu đồ cột dung lượng sử dụng theo người dùng: ${userBarData.labels.map((l, i) => `${l} ${userBarData.usedMb[i]} MiB`).join(", ")}`}
+                      sx={{ width: "100%", overflowX: "auto" }}
+                    >
                       <BarChart
                         xAxis={[{ scaleType: "band", data: userBarData.labels }]}
                         series={[
                           {
                             data: userBarData.usedMb,
                             label: "Đã dùng (MiB)",
-                            color: "#3b5ba9",
+                            color: isDark ? "#adc6ff" : "#3b5ba9",
                           },
                         ]}
                         height={280}
@@ -750,18 +812,37 @@ export default function AdminConsoleView({
                       Chưa có tệp nào trong hệ thống.
                     </Typography>
                   ) : (
-                    <PieChart
-                      series={[
-                        {
-                          data: mimePieData,
-                          innerRadius: 48,
-                          outerRadius: 96,
-                          paddingAngle: 3,
-                          cornerRadius: 6,
-                        },
-                      ]}
-                      height={280}
-                    />
+                    <Box
+                      role="img"
+                      aria-label={`Biểu đồ tròn phân loại tệp: ${mimePieData.map((d) => d.label).join(", ")}`}
+                      sx={{ width: "100%", overflowX: "auto" }}
+                    >
+                      <PieChart
+                        colors={
+                          isDark
+                            ? ["#adc6ff", "#fdd663", "#f28b82", "#80cbc4", "#81c995", "#c58af9"]
+                            : ["#3b5ba9", "#e37400", "#c5221f", "#00796b", "#188038", "#8430ce"]
+                        }
+                        series={[
+                          {
+                            data: mimePieData,
+                            innerRadius: isSmallScreen ? 36 : 48,
+                            outerRadius: isSmallScreen ? 76 : 96,
+                            paddingAngle: 3,
+                            cornerRadius: 6,
+                          },
+                        ]}
+                        slotProps={{
+                          legend: isSmallScreen
+                            ? {
+                                direction: "horizontal",
+                                position: { vertical: "bottom", horizontal: "center" },
+                              }
+                            : undefined,
+                        }}
+                        height={isSmallScreen ? 320 : 280}
+                      />
+                    </Box>
                   )}
                 </CardContent>
               </Card>
@@ -796,7 +877,7 @@ export default function AdminConsoleView({
                     border: "none",
                     "& .MuiDataGrid-columnHeaders": {
                       bgcolor: "surfaceContainer",
-                      borderRadius: 3,
+                      borderRadius: 1,
                     },
                   }}
                 />
@@ -869,21 +950,33 @@ export default function AdminConsoleView({
                     <Stack direction="row" spacing={1.5} useFlexGap sx={{ flexWrap: "wrap" }}>
                       <Button
                         variant="contained"
-                        startIcon={<SaveRoundedIcon />}
+                        startIcon={
+                          savingSettings ? (
+                            <CircularProgress size={16} color="inherit" />
+                          ) : (
+                            <SaveRoundedIcon />
+                          )
+                        }
                         disabled={savingSettings}
                         onClick={() => void handleSaveSettings()}
                         data-testid="admin-save-settings-btn"
                       >
-                        {savingSettings ? "Đang lưu..." : "Lưu cấu hình"}
+                        {savingSettings ? "Đang lưu…" : "Lưu cấu hình"}
                       </Button>
                       <Button
                         variant="outlined"
-                        startIcon={<CleaningServicesRoundedIcon />}
+                        startIcon={
+                          cleaningUp ? (
+                            <CircularProgress size={16} color="inherit" />
+                          ) : (
+                            <CleaningServicesRoundedIcon />
+                          )
+                        }
                         disabled={cleaningUp}
                         onClick={() => void handleRunCleanup()}
                         data-testid="admin-cleanup-btn"
                       >
-                        {cleaningUp ? "Đang dọn dẹp..." : "Chạy dọn dẹp ngay"}
+                        {cleaningUp ? "Đang dọn dẹp…" : "Chạy dọn dẹp ngay"}
                       </Button>
                     </Stack>
 
@@ -937,7 +1030,7 @@ export default function AdminConsoleView({
                     border: "none",
                     "& .MuiDataGrid-columnHeaders": {
                       bgcolor: "surfaceContainer",
-                      borderRadius: 3,
+                      borderRadius: 1,
                     },
                   }}
                 />
@@ -960,9 +1053,14 @@ export default function AdminConsoleView({
                 <Stack direction="row" spacing={1}>
                   <TextField
                     size="small"
-                    placeholder="Lọc theo action (vd: file.upload)..."
+                    placeholder="Lọc theo action (vd: file.upload)…"
                     value={auditFilter}
                     onChange={(e) => setAuditFilter(e.target.value)}
+                    slotProps={{
+                      htmlInput: {
+                        "aria-label": "Lọc nhật ký theo hành động",
+                      },
+                    }}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") {
                         void handleRefreshAudit(auditFilter);
@@ -992,7 +1090,7 @@ export default function AdminConsoleView({
                   border: "none",
                   "& .MuiDataGrid-columnHeaders": {
                     bgcolor: "surfaceContainer",
-                    borderRadius: 3,
+                    borderRadius: 1,
                   },
                 }}
               />
@@ -1053,9 +1151,10 @@ export default function AdminConsoleView({
             variant="contained"
             onClick={() => void handleCreateUser()}
             disabled={creatingUser || !newUsername.trim() || newUserPassword.length < 8}
+            startIcon={creatingUser ? <CircularProgress size={16} color="inherit" /> : undefined}
             data-testid="admin-create-user-submit"
           >
-            {creatingUser ? "Đang tạo..." : "Tạo tài khoản"}
+            {creatingUser ? "Đang tạo…" : "Tạo tài khoản"}
           </Button>
         </DialogActions>
       </Dialog>
@@ -1110,8 +1209,13 @@ export default function AdminConsoleView({
           <Button onClick={() => setEditUser(null)} disabled={savingUser}>
             Hủy
           </Button>
-          <Button variant="contained" onClick={() => void handleSaveUser()} disabled={savingUser}>
-            {savingUser ? "Đang lưu..." : "Lưu thay đổi"}
+          <Button
+            variant="contained"
+            onClick={() => void handleSaveUser()}
+            disabled={savingUser}
+            startIcon={savingUser ? <CircularProgress size={16} color="inherit" /> : undefined}
+          >
+            {savingUser ? "Đang lưu…" : "Lưu thay đổi"}
           </Button>
         </DialogActions>
       </Dialog>
@@ -1139,8 +1243,9 @@ export default function AdminConsoleView({
             color="error"
             onClick={() => void handleDeleteUser()}
             disabled={deletingUser}
+            startIcon={deletingUser ? <CircularProgress size={16} color="inherit" /> : undefined}
           >
-            {deletingUser ? "Đang xóa..." : "Xóa vĩnh viễn"}
+            {deletingUser ? "Đang xóa…" : "Xóa vĩnh viễn"}
           </Button>
         </DialogActions>
       </Dialog>
@@ -1162,11 +1267,18 @@ export default function AdminConsoleView({
             <TextField
               size="small"
               fullWidth
+              type="url"
               label="Discord Webhook URL"
-              placeholder="https://discord.com/api/webhooks/..."
+              placeholder="https://discord.com/api/webhooks/…"
               value={whUrl}
               onChange={(e) => setWhUrl(e.target.value)}
-              slotProps={{ htmlInput: { "data-testid": "admin-webhook-url" } }}
+              slotProps={{
+                htmlInput: {
+                  "data-testid": "admin-webhook-url",
+                  spellCheck: false,
+                  autoCapitalize: "none",
+                },
+              }}
             />
           </Stack>
         </DialogContent>
@@ -1178,9 +1290,10 @@ export default function AdminConsoleView({
             variant="contained"
             onClick={() => void handleAddWebhook()}
             disabled={addingWh || !whLabel.trim() || !whUrl.trim()}
+            startIcon={addingWh ? <CircularProgress size={16} color="inherit" /> : undefined}
             data-testid="admin-webhook-submit"
           >
-            {addingWh ? "Đang thêm..." : "Thêm Webhook"}
+            {addingWh ? "Đang thêm…" : "Thêm Webhook"}
           </Button>
         </DialogActions>
       </Dialog>

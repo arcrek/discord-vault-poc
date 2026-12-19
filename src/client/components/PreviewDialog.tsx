@@ -102,7 +102,7 @@ export function PreviewDialog({ open, target, onClose }: PreviewDialogProps) {
       slotProps={{
         paper: {
           sx: {
-            maxHeight: "90vh",
+            maxHeight: "90dvh",
           },
         },
       }}
@@ -177,7 +177,7 @@ export function PreviewDialog({ open, target, onClose }: PreviewDialogProps) {
               width: "100%",
               py: 5,
               px: 3,
-              borderRadius: 4,
+              borderRadius: 2,
               bgcolor: "surfaceContainer",
             }}
           >
@@ -189,9 +189,10 @@ export function PreviewDialog({ open, target, onClose }: PreviewDialogProps) {
             component="img"
             src={target.contentUrl}
             alt={target.name}
+            loading="eager"
             sx={{
               maxWidth: "100%",
-              maxHeight: "68vh",
+              maxHeight: "68dvh",
               objectFit: "contain",
               borderRadius: 3,
             }}
@@ -252,7 +253,7 @@ export function PreviewDialog({ open, target, onClose }: PreviewDialogProps) {
               alignItems: "center",
               py: 6,
               px: 4,
-              borderRadius: 4,
+              borderRadius: 2,
               bgcolor: "surfaceContainer",
               width: "100%",
             }}

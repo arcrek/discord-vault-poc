@@ -7,10 +7,11 @@ import PeopleRoundedIcon from "@mui/icons-material/PeopleRounded";
 import RefreshRoundedIcon from "@mui/icons-material/RefreshRounded";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
+import Button from "@mui/material/Button";
 import Chip from "@mui/material/Chip";
-import CircularProgress from "@mui/material/CircularProgress";
 import Divider from "@mui/material/Divider";
 import IconButton from "@mui/material/IconButton";
+import Skeleton from "@mui/material/Skeleton";
 import Stack from "@mui/material/Stack";
 import Tab from "@mui/material/Tab";
 import Tabs from "@mui/material/Tabs";
@@ -152,23 +153,36 @@ export function MySharesView({ onNotify }: MySharesViewProps) {
         renderCell: (params) => (
           <Stack direction="row" spacing={0.25} sx={{ alignItems: "center", justifyContent: "flex-end", height: "100%" }}>
             <Tooltip title="Sao chép liên kết">
-              <IconButton size="small" onClick={() => void handleCopy(params.row.token)}>
+              <IconButton
+                size="small"
+                tabIndex={params.tabIndex}
+                onClick={() => void handleCopy(params.row.token)}
+                aria-label={`Sao chép liên kết ${params.row.nodeName}`}
+              >
                 <ContentCopyRoundedIcon fontSize="small" />
               </IconButton>
             </Tooltip>
             <Tooltip title="Mở liên kết">
               <IconButton
                 size="small"
+                tabIndex={params.tabIndex}
                 component="a"
                 href={`/s/${params.row.token}`}
                 target="_blank"
                 rel="noopener noreferrer"
+                aria-label={`Mở liên kết ${params.row.nodeName}`}
               >
                 <OpenInNewRoundedIcon fontSize="small" />
               </IconButton>
             </Tooltip>
             <Tooltip title="Thu hồi">
-              <IconButton size="small" color="error" onClick={() => void handleRevokePublic(params.row.id)}>
+              <IconButton
+                size="small"
+                tabIndex={params.tabIndex}
+                color="error"
+                onClick={() => void handleRevokePublic(params.row.id)}
+                aria-label={`Thu hồi liên kết ${params.row.nodeName}`}
+              >
                 <DeleteOutlineRoundedIcon fontSize="small" />
               </IconButton>
             </Tooltip>
@@ -233,8 +247,10 @@ export function MySharesView({ onNotify }: MySharesViewProps) {
           <Tooltip title="Thu hồi quyền">
             <IconButton
               size="small"
+              tabIndex={params.tabIndex}
               color="error"
               onClick={() => void handleRevokeInternal(params.row.id)}
+              aria-label={`Thu hồi quyền chia sẻ ${params.row.nodeName} của ${params.row.targetUsername}`}
             >
               <DeleteOutlineRoundedIcon fontSize="small" />
             </IconButton>
@@ -250,7 +266,9 @@ export function MySharesView({ onNotify }: MySharesViewProps) {
       <Box sx={{ px: { xs: 2, md: 3 }, pt: 2.5, pb: 0 }}>
         <Stack direction="row" sx={{ alignItems: "center", justifyContent: "space-between", mb: 1.5 }}>
           <Box>
-            <Typography variant="h6">Chia sẻ của tôi</Typography>
+            <Typography component="h1" variant="h6">
+              Chia sẻ của tôi
+            </Typography>
             <Typography variant="body2" color="text.secondary">
               Quản lý toàn bộ liên kết công khai và quyền chia sẻ nội bộ bạn đã cấp
             </Typography>
@@ -280,20 +298,31 @@ export function MySharesView({ onNotify }: MySharesViewProps) {
 
       <Box sx={{ flex: 1, p: { xs: 1.5, md: 2.5 }, overflow: "auto" }}>
         {error && (
-          <Alert severity="error" sx={{ mb: 2, borderRadius: 3 }}>
+          <Alert
+            severity="error"
+            sx={{ mb: 2, borderRadius: 3 }}
+            action={
+              <Button color="inherit" size="small" onClick={() => void loadData()}>
+                Thử lại
+              </Button>
+            }
+          >
             {error}
           </Alert>
         )}
 
         {loading ? (
-          <Stack sx={{ alignItems: "center", py: 8 }}>
-            <CircularProgress />
+          <Stack spacing={1.25} aria-busy="true" aria-label="Đang tải danh sách chia sẻ">
+            <Skeleton variant="rounded" height={48} sx={{ borderRadius: 3 }} />
+            {[0, 1, 2, 3].map((k) => (
+              <Skeleton key={k} variant="rounded" height={52} sx={{ borderRadius: 2 }} />
+            ))}
           </Stack>
-        ) : tab === 0 ? (
+        ) : error && publicLinks.length === 0 && internalShares.length === 0 ? null : tab === 0 ? (
           publicLinks.length === 0 ? (
             <Stack
               spacing={1.5}
-              sx={{ alignItems: "center", py: 10, px: 3, borderRadius: 5, bgcolor: "surfaceContainer", textAlign: "center" }}
+              sx={{ alignItems: "center", py: 10, px: 3, borderRadius: 2, bgcolor: "surfaceContainer", textAlign: "center" }}
             >
               <LinkRoundedIcon sx={{ fontSize: 52, color: "text.disabled" }} />
               <Typography variant="h6" color="text.secondary">
@@ -316,7 +345,7 @@ export function MySharesView({ onNotify }: MySharesViewProps) {
                 border: "none",
                 "& .MuiDataGrid-columnHeaders": {
                   bgcolor: "surfaceContainer",
-                  borderRadius: 3,
+                  borderRadius: 1,
                 },
               }}
             />
@@ -324,7 +353,7 @@ export function MySharesView({ onNotify }: MySharesViewProps) {
         ) : internalShares.length === 0 ? (
           <Stack
             spacing={1.5}
-            sx={{ alignItems: "center", py: 10, px: 3, borderRadius: 5, bgcolor: "surfaceContainer", textAlign: "center" }}
+            sx={{ alignItems: "center", py: 10, px: 3, borderRadius: 2, bgcolor: "surfaceContainer", textAlign: "center" }}
           >
             <PeopleRoundedIcon sx={{ fontSize: 52, color: "text.disabled" }} />
             <Typography variant="h6" color="text.secondary">
@@ -347,7 +376,7 @@ export function MySharesView({ onNotify }: MySharesViewProps) {
               border: "none",
               "& .MuiDataGrid-columnHeaders": {
                 bgcolor: "surfaceContainer",
-                borderRadius: 3,
+                borderRadius: 1,
               },
             }}
           />

@@ -9,6 +9,7 @@ import InsertDriveFileRoundedIcon from "@mui/icons-material/InsertDriveFileRound
 import PictureAsPdfRoundedIcon from "@mui/icons-material/PictureAsPdfRounded";
 import VideoFileRoundedIcon from "@mui/icons-material/VideoFileRounded";
 import type { SvgIconProps } from "@mui/material/SvgIcon";
+import type { SxProps, Theme } from "@mui/material/styles";
 import type { NodeType } from "../../shared/types.js";
 
 export interface FileIconProps extends SvgIconProps {
@@ -16,6 +17,13 @@ export interface FileIconProps extends SvgIconProps {
   mimeType?: string;
   name?: string;
   shared?: boolean;
+}
+
+function adaptiveColor(light: string, dark: string): SxProps<Theme> {
+  return (theme) => ({
+    color: light,
+    ...theme.applyStyles("dark", { color: dark }),
+  });
 }
 
 export function FileIcon({
@@ -26,25 +34,28 @@ export function FileIcon({
   sx,
   ...rest
 }: FileIconProps) {
+  const mergeSx = (colorSx: SxProps<Theme>): SxProps<Theme> =>
+    sx ? [colorSx, ...(Array.isArray(sx) ? sx : [sx])] : colorSx;
+
   if (type === "folder") {
     const FolderComp = shared ? FolderSharedRoundedIcon : FolderRoundedIcon;
-    return <FolderComp sx={{ color: "#4b6cb7", ...sx }} {...rest} />;
+    return <FolderComp aria-hidden="true" sx={mergeSx(adaptiveColor("#3b5ba9", "#adc6ff"))} {...rest} />;
   }
 
   const lower = mimeType.toLowerCase();
   const ext = name.toLowerCase();
 
   if (lower.startsWith("video/")) {
-    return <VideoFileRoundedIcon sx={{ color: "#d93025", ...sx }} {...rest} />;
+    return <VideoFileRoundedIcon aria-hidden="true" sx={mergeSx(adaptiveColor("#c5221f", "#f28b82"))} {...rest} />;
   }
   if (lower.startsWith("image/")) {
-    return <ImageRoundedIcon sx={{ color: "#1e8e3e", ...sx }} {...rest} />;
+    return <ImageRoundedIcon aria-hidden="true" sx={mergeSx(adaptiveColor("#188038", "#81c995"))} {...rest} />;
   }
   if (lower.startsWith("audio/")) {
-    return <AudioFileRoundedIcon sx={{ color: "#9334e6", ...sx }} {...rest} />;
+    return <AudioFileRoundedIcon aria-hidden="true" sx={mergeSx(adaptiveColor("#8430ce", "#c58af9"))} {...rest} />;
   }
   if (lower === "application/pdf" || ext.endsWith(".pdf")) {
-    return <PictureAsPdfRoundedIcon sx={{ color: "#ea4335", ...sx }} {...rest} />;
+    return <PictureAsPdfRoundedIcon aria-hidden="true" sx={mergeSx(adaptiveColor("#d93025", "#f28b82"))} {...rest} />;
   }
   if (
     lower.includes("zip") ||
@@ -52,7 +63,14 @@ export function FileIcon({
     lower.includes("gzip") ||
     /\.(zip|rar|7z|tar|gz)$/.test(ext)
   ) {
-    return <FolderZipRoundedIcon sx={{ color: "#f29900", ...sx }} {...rest} />;
+    return <FolderZipRoundedIcon aria-hidden="true" sx={mergeSx(adaptiveColor("#b06000", "#fdd663"))} {...rest} />;
+  }
+  if (
+    lower.includes("wordprocessingml") ||
+    lower.includes("msword") ||
+    /\.(doc|docx|odt|rtf)$/.test(ext)
+  ) {
+    return <DescriptionRoundedIcon aria-hidden="true" sx={mergeSx(adaptiveColor("#1967d2", "#8ab4f8"))} {...rest} />;
   }
   if (
     lower.includes("json") ||
@@ -61,11 +79,11 @@ export function FileIcon({
     lower.includes("xml") ||
     /\.(ts|tsx|js|jsx|json|py|go|rs|html|css|sql|sh)$/.test(ext)
   ) {
-    return <CodeRoundedIcon sx={{ color: "#00897b", ...sx }} {...rest} />;
+    return <CodeRoundedIcon aria-hidden="true" sx={mergeSx(adaptiveColor("#00796b", "#80cbc4"))} {...rest} />;
   }
-  if (lower.startsWith("text/") || /\.(txt|md|csv|log|doc|docx)$/.test(ext)) {
-    return <DescriptionRoundedIcon sx={{ color: "#1a73e8", ...sx }} {...rest} />;
+  if (lower.startsWith("text/") || /\.(txt|md|csv|log)$/.test(ext)) {
+    return <DescriptionRoundedIcon aria-hidden="true" sx={mergeSx(adaptiveColor("#1967d2", "#8ab4f8"))} {...rest} />;
   }
 
-  return <InsertDriveFileRoundedIcon sx={{ color: "text.secondary", ...sx }} {...rest} />;
+  return <InsertDriveFileRoundedIcon aria-hidden="true" sx={mergeSx({ color: "text.secondary" })} {...rest} />;
 }

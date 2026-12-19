@@ -13,6 +13,7 @@ import DialogContentText from "@mui/material/DialogContentText";
 import DialogTitle from "@mui/material/DialogTitle";
 import Divider from "@mui/material/Divider";
 import IconButton from "@mui/material/IconButton";
+import Skeleton from "@mui/material/Skeleton";
 import Stack from "@mui/material/Stack";
 import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
@@ -148,6 +149,7 @@ export function TrashView({ onDataMutated, onNotify }: TrashViewProps) {
             <Tooltip title="Khôi phục">
               <IconButton
                 size="small"
+                tabIndex={params.tabIndex}
                 color="primary"
                 onClick={() => void handleRestore(params.row)}
                 aria-label={`Khôi phục ${params.row.name}`}
@@ -158,6 +160,7 @@ export function TrashView({ onDataMutated, onNotify }: TrashViewProps) {
             <Tooltip title="Xóa vĩnh viễn">
               <IconButton
                 size="small"
+                tabIndex={params.tabIndex}
                 color="error"
                 onClick={() => setConfirmDeleteNode(params.row)}
                 aria-label={`Xóa vĩnh viễn ${params.row.name}`}
@@ -184,7 +187,9 @@ export function TrashView({ onDataMutated, onNotify }: TrashViewProps) {
           }}
         >
           <Box>
-            <Typography variant="h6">Thùng rác</Typography>
+            <Typography component="h1" variant="h6">
+              Thùng rác
+            </Typography>
             <Typography variant="body2" color="text.secondary">
               Các mục trong thùng rác vẫn tính vào hạn mức cho đến khi bị xóa vĩnh viễn
             </Typography>
@@ -214,19 +219,30 @@ export function TrashView({ onDataMutated, onNotify }: TrashViewProps) {
 
       <Box sx={{ flex: 1, p: { xs: 1.5, md: 2.5 }, overflow: "auto" }}>
         {error && (
-          <Alert severity="error" sx={{ mb: 2, borderRadius: 3 }}>
+          <Alert
+            severity="error"
+            sx={{ mb: 2, borderRadius: 3 }}
+            action={
+              <Button color="inherit" size="small" onClick={() => void loadTrash()}>
+                Thử lại
+              </Button>
+            }
+          >
             {error}
           </Alert>
         )}
 
         {loading ? (
-          <Stack sx={{ alignItems: "center", py: 8 }}>
-            <CircularProgress />
+          <Stack spacing={1.25} aria-busy="true" aria-label="Đang tải thùng rác">
+            <Skeleton variant="rounded" height={48} sx={{ borderRadius: 3 }} />
+            {[0, 1, 2, 3].map((k) => (
+              <Skeleton key={k} variant="rounded" height={52} sx={{ borderRadius: 2 }} />
+            ))}
           </Stack>
-        ) : nodes.length === 0 ? (
+        ) : error && nodes.length === 0 ? null : nodes.length === 0 ? (
           <Stack
             spacing={1.5}
-            sx={{ alignItems: "center", py: 10, px: 3, borderRadius: 5, bgcolor: "surfaceContainer", textAlign: "center" }}
+            sx={{ alignItems: "center", py: 10, px: 3, borderRadius: 2, bgcolor: "surfaceContainer", textAlign: "center" }}
           >
             <DeleteOutlineRoundedIcon sx={{ fontSize: 52, color: "text.disabled" }} />
             <Typography variant="h6" color="text.secondary">
@@ -247,9 +263,10 @@ export function TrashView({ onDataMutated, onNotify }: TrashViewProps) {
             initialState={{ pagination: { paginationModel: { pageSize: 25, page: 0 } } }}
             sx={{
               border: "none",
+              fontVariantNumeric: "tabular-nums",
               "& .MuiDataGrid-columnHeaders": {
                 bgcolor: "surfaceContainer",
-                borderRadius: 3,
+                borderRadius: 1,
               },
             }}
           />
@@ -279,9 +296,10 @@ export function TrashView({ onDataMutated, onNotify }: TrashViewProps) {
             color="error"
             onClick={() => void handleEmptyTrash()}
             disabled={busy}
+            startIcon={busy ? <CircularProgress size={16} color="inherit" /> : undefined}
             data-testid="confirm-empty-trash-btn"
           >
-            {busy ? "Đang xóa..." : "Xóa vĩnh viễn tất cả"}
+            {busy ? "Đang xóa…" : "Xóa vĩnh viễn tất cả"}
           </Button>
         </DialogActions>
       </Dialog>
@@ -309,8 +327,9 @@ export function TrashView({ onDataMutated, onNotify }: TrashViewProps) {
             color="error"
             onClick={() => void handlePermanentDelete()}
             disabled={busy}
+            startIcon={busy ? <CircularProgress size={16} color="inherit" /> : undefined}
           >
-            {busy ? "Đang xóa..." : "Xóa vĩnh viễn"}
+            {busy ? "Đang xóa…" : "Xóa vĩnh viễn"}
           </Button>
         </DialogActions>
       </Dialog>
