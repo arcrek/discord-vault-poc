@@ -1,0 +1,221 @@
+export const MASTER_KEY_BYTES = 32;
+export const NONCE_PREFIX_BYTES = 8;
+export const NONCE_BYTES = 12;
+export const GCM_TAG_BYTES = 16;
+export const MAX_CHUNKS = 0xffffffff;
+
+const HKDF_INFO = new TextEncoder().encode("discord-vault-poc-aes256gcm-v1");
+const AAD_MAGIC = new Uint8Array([0x44, 0x56, 0x31]); // "DV1"
+
+export interface ChunkCryptoParams {
+  fileId: string;
+  noncePrefix: Uint8Array;
+  chunkIndex: number;
+  totalChunks: number;
+  isFinal: boolean;
+}
+
+export function encodeBase64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+export function decodeBase64Url(input: string): Uint8Array {
+  const normalized = input.replace(/-/g, "+").replace(/_/g, "/");
+  const pad = normalized.length % 4 === 0 ? "" : "=".repeat(4 - (normalized.length % 4));
+  const binary = atob(normalized + pad);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+export function generateMasterKey(): Uint8Array {
+  const key = new Uint8Array(MASTER_KEY_BYTES);
+  globalThis.crypto.getRandomValues(key);
+  return key;
+}
+
+export function generateNoncePrefix(): Uint8Array {
+  const prefix = new Uint8Array(NONCE_PREFIX_BYTES);
+  globalThis.crypto.getRandomValues(prefix);
+  return prefix;
+}
+
+export async function deriveFileKey(masterKey: Uint8Array, fileId: string): Promise<CryptoKey> {
+  if (masterKey.byteLength !== MASTER_KEY_BYTES) {
+    throw new Error(`Invalid master key length: expected ${MASTER_KEY_BYTES} bytes, got ${masterKey.byteLength}`);
+  }
+  const ikm = await globalThis.crypto.subtle.importKey(
+    "raw",
+    masterKey.buffer.slice(masterKey.byteOffset, masterKey.byteOffset + masterKey.byteLength) as ArrayBuffer,
+    "HKDF",
+    false,
+    ["deriveKey"]
+  );
+  const salt = new TextEncoder().encode(fileId);
+  return globalThis.crypto.subtle.deriveKey(
+    {
+      name: "HKDF",
+      hash: "SHA-256",
+      salt,
+      info: HKDF_INFO,
+    },
+    ikm,
+    {
+      name: "AES-GCM",
+      length: 256,
+    },
+    false,
+    ["encrypt", "decrypt"]
+  );
+}
+
+export function buildChunkNonce(noncePrefix: Uint8Array, chunkIndex: number): Uint8Array {
+  if (noncePrefix.byteLength !== NONCE_PREFIX_BYTES) {
+    throw new Error(`Invalid nonce prefix length: expected ${NONCE_PREFIX_BYTES}, got ${noncePrefix.byteLength}`);
+  }
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex > MAX_CHUNKS) {
+    throw new Error(`Invalid chunkIndex: ${chunkIndex}`);
+  }
+  const nonce = new Uint8Array(NONCE_BYTES);
+  nonce.set(noncePrefix, 0);
+  const view = new DataView(nonce.buffer, nonce.byteOffset, nonce.byteLength);
+  view.setUint32(NONCE_PREFIX_BYTES, chunkIndex, false);
+  return nonce;
+}
+
+export function buildChunkAad(
+  fileId: string,
+  chunkIndex: number,
+  totalChunks: number,
+  isFinal: boolean
+): Uint8Array {
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex > MAX_CHUNKS) {
+    throw new Error(`Invalid chunkIndex: ${chunkIndex}`);
+  }
+  if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > MAX_CHUNKS) {
+    throw new Error(`Invalid totalChunks: ${totalChunks}`);
+  }
+  const fileIdBytes = new TextEncoder().encode(fileId);
+  const aad = new Uint8Array(AAD_MAGIC.length + fileIdBytes.length + 1 + 4 + 4 + 1);
+  let offset = 0;
+  aad.set(AAD_MAGIC, offset);
+  offset += AAD_MAGIC.length;
+  aad.set(fileIdBytes, offset);
+  offset += fileIdBytes.length;
+  aad[offset++] = 0x00;
+  const view = new DataView(aad.buffer, aad.byteOffset, aad.byteLength);
+  view.setUint32(offset, chunkIndex, false);
+  offset += 4;
+  view.setUint32(offset, totalChunks, false);
+  offset += 4;
+  aad[offset] = isFinal ? 1 : 0;
+  return aad;
+}
+
+export async function encryptChunk(
+  fileKey: CryptoKey,
+  plaintext: Uint8Array,
+  params: ChunkCryptoParams
+): Promise<Uint8Array> {
+  const nonce = buildChunkNonce(params.noncePrefix, params.chunkIndex);
+  const aad = buildChunkAad(params.fileId, params.chunkIndex, params.totalChunks, params.isFinal);
+  const plainBuf = plaintext.buffer.slice(plaintext.byteOffset, plaintext.byteOffset + plaintext.byteLength) as ArrayBuffer;
+  const encrypted = await globalThis.crypto.subtle.encrypt(
+    {
+      name: "AES-GCM",
+      iv: nonce as Uint8Array<ArrayBuffer>,
+      additionalData: aad as Uint8Array<ArrayBuffer>,
+      tagLength: GCM_TAG_BYTES * 8,
+    },
+    fileKey,
+    plainBuf
+  );
+  return new Uint8Array(encrypted);
+}
+
+export async function decryptChunk(
+  fileKey: CryptoKey,
+  ciphertext: Uint8Array,
+  params: ChunkCryptoParams
+): Promise<Uint8Array> {
+  if (ciphertext.byteLength < GCM_TAG_BYTES) {
+    throw new Error("Ciphertext shorter than AES-GCM authentication tag");
+  }
+  const nonce = buildChunkNonce(params.noncePrefix, params.chunkIndex);
+  const aad = buildChunkAad(params.fileId, params.chunkIndex, params.totalChunks, params.isFinal);
+  const cipherBuf = ciphertext.buffer.slice(ciphertext.byteOffset, ciphertext.byteOffset + ciphertext.byteLength) as ArrayBuffer;
+  const decrypted = await globalThis.crypto.subtle.decrypt(
+    {
+      name: "AES-GCM",
+      iv: nonce as Uint8Array<ArrayBuffer>,
+      additionalData: aad as Uint8Array<ArrayBuffer>,
+      tagLength: GCM_TAG_BYTES * 8,
+    },
+    fileKey,
+    cipherBuf
+  );
+  return new Uint8Array(decrypted);
+}
+
+export interface ChunkSlicePlan {
+  chunkIndex: number;
+  chunkStartOffset: number;
+  chunkPlaintextSize: number;
+  sliceStartInChunk: number;
+  sliceEndInChunk: number; // exclusive
+}
+
+export function computeTotalChunks(totalSize: number, chunkSize: number): number {
+  if (!Number.isInteger(totalSize) || totalSize < 0) {
+    throw new Error(`Invalid totalSize: ${totalSize}`);
+  }
+  if (!Number.isInteger(chunkSize) || chunkSize <= 0) {
+    throw new Error(`Invalid chunkSize: ${chunkSize}`);
+  }
+  return totalSize === 0 ? 1 : Math.ceil(totalSize / chunkSize);
+}
+
+export function planChunksForByteRange(
+  totalSize: number,
+  chunkSize: number,
+  rangeStart: number,
+  rangeEndInclusive: number
+): ChunkSlicePlan[] {
+  if (totalSize === 0) {
+    return [];
+  }
+  if (rangeStart < 0 || rangeEndInclusive >= totalSize || rangeStart > rangeEndInclusive) {
+    throw new Error(`Range out of bounds: ${rangeStart}-${rangeEndInclusive} for size ${totalSize}`);
+  }
+  const firstChunk = Math.floor(rangeStart / chunkSize);
+  const lastChunk = Math.floor(rangeEndInclusive / chunkSize);
+  const plans: ChunkSlicePlan[] = [];
+  for (let i = firstChunk; i <= lastChunk; i++) {
+    const chunkStartOffset = i * chunkSize;
+    const chunkPlaintextSize = Math.min(chunkSize, totalSize - chunkStartOffset);
+    const sliceStartInChunk = Math.max(0, rangeStart - chunkStartOffset);
+    const sliceEndInChunk = Math.min(chunkPlaintextSize, rangeEndInclusive - chunkStartOffset + 1);
+    plans.push({
+      chunkIndex: i,
+      chunkStartOffset,
+      chunkPlaintextSize,
+      sliceStartInChunk,
+      sliceEndInChunk,
+    });
+  }
+  return plans;
+}
+
+export async function sha256Hex(data: Uint8Array): Promise<string> {
+  const buf = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", buf);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
