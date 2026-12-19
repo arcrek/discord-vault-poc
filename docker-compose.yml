@@ -8,7 +8,10 @@ services:
     environment:
       HOST: 0.0.0.0
       PORT: 3000
-      DB_PATH: /app/data/vault.sqlite
+      DB_PATH: /app/data/vault-v2.sqlite
     volumes:
-      - ./data:/app/data
+      - vault_data:/app/data
     restart: unless-stopped
+
+volumes:
+  vault_data:

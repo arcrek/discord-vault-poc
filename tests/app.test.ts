@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApp } from "../src/server/app.js";
 import { loadConfig, type ServerConfig } from "../src/server/config.js";
@@ -10,6 +11,7 @@ import { VaultDb } from "../src/server/db.js";
 import { DiscordClient, isAllowedDiscordCdnHost, redactWebhookSecrets } from "../src/server/discord.js";
 
 const TEST_MASTER_KEY_HEX = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const MASTER_KEY_BUF = parseMasterKey(TEST_MASTER_KEY_HEX);
 const POOL_WEBHOOK_1 = "https://discord.com/api/webhooks/100000000000000001/SUPER_SECRET_POOL_TOKEN_AAA111";
 const POOL_WEBHOOK_2 = "https://discord.com/api/webhooks/100000000000000002/SUPER_SECRET_POOL_TOKEN_BBB222";
 const BYO_WEBHOOK = "https://discord.com/api/webhooks/200000000000000003/SUPER_SECRET_BYO_TOKEN_CCC333";
@@ -838,7 +840,7 @@ describe("CDN Re-Sign Deduplication & Reactive Refresh", () => {
     const chunk = h.db.listChunks(node.id)[0]!;
 
     // Force chunk CDN URL to be expired
-    h.db.updateChunkCdnUrl(node.id, 0, chunk.cdnUrl!, Date.now() - 120_000);
+    h.db.updateChunkCdnUrl(node.id, 1, 0, chunk.cdnUrl!, Date.now() - 120_000);
     h.mockDiscord.resignDelayMs = 40;
 
     // Fire 2 concurrent Range requests hitting the same expired chunk
@@ -1117,7 +1119,9 @@ describe("CleanupService background retention & orphan purge", () => {
     });
     h.db.upsertChunk({
       nodeId: orphanNode.id,
+      generation: 1,
       chunkIndex: 0,
+      byteOffset: 0,
       messageId: orphanUploaded.messageId,
       webhookId: null,
       webhookUrl: POOL_WEBHOOK_1,
@@ -1151,5 +1155,211 @@ describe("CleanupService background retention & orphan purge", () => {
     }
     expect(h.db.getNode(trashedNode.id)).toBeNull();
     expect(h.db.getUserById(admin.id)!.usedBytes).toBe(0);
+  });
+});
+
+describe("Security, Upgrade Safety, Concurrency, and Data-Integrity Regressions", () => {
+  it("refuses incompatible legacy POC databases without dropping existing tables", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dv-legacy-db-"));
+    const legacyPath = path.join(tmpDir, "vault.sqlite");
+    try {
+      const legacy = new DatabaseSync(legacyPath);
+      legacy.exec(`
+        CREATE TABLE files (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+        CREATE TABLE chunks (file_id TEXT NOT NULL, chunk_index INTEGER NOT NULL, message_id TEXT NOT NULL);
+        INSERT INTO files VALUES ('f1', 'precious.bin');
+        INSERT INTO chunks VALUES ('f1', 0, 'msg-123');
+      `);
+      legacy.close();
+
+      expect(() => new VaultDb(legacyPath, MASTER_KEY_BUF)).toThrow(/Incompatible legacy DiscordVault POC database/i);
+
+      // Verify legacy rows were NOT destroyed
+      const verify = new DatabaseSync(legacyPath);
+      const row = verify.prepare(`SELECT name FROM files WHERE id = 'f1'`).get() as { name: string };
+      expect(row.name).toBe("precious.bin");
+      verify.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles concurrent POST /api/auth/setup atomically so only one admin is created", async () => {
+    const h = createTestHarness();
+    const responses = await Promise.all(
+      [1, 2, 3, 4, 5].map((i) =>
+        h.app.fetch(
+          new Request("http://localhost/api/auth/setup", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username: `admin${i}`, password: "StrongPassword123!" }),
+          })
+        )
+      )
+    );
+    const statuses = responses.map((r) => r.status).sort();
+    expect(statuses.filter((s) => s === 201)).toHaveLength(1);
+    expect(statuses.filter((s) => s === 409)).toHaveLength(4);
+    expect(h.db.countUsers()).toBe(1);
+  });
+
+  it("prevents stored XSS on HTML/SVG uploads, supports safe text preview, and handles Vietnamese Content-Disposition filenames", async () => {
+    const h = createTestHarness();
+    const jar = new CookieJar();
+    await h.req(jar, "POST", "/api/auth/setup", {
+      json: { username: "admin", password: "AdminPassword123!" },
+    });
+
+    // Upload active HTML & SVG payloads
+    const htmlUp = await h.req(jar, "POST", "/api/nodes/upload?name=evil.html&mimeType=text/html", {
+      body: Buffer.from("<script>alert(1)</script>"),
+    });
+    expect(htmlUp.status).toBe(201);
+    const htmlNode = ((await htmlUp.json()) as { node: { id: string } }).node;
+
+    const htmlGet = await h.req(jar, "GET", `/api/nodes/${htmlNode.id}/content`);
+    expect(htmlGet.status).toBe(200);
+    expect(htmlGet.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(htmlGet.headers.get("content-security-policy")).toContain("default-src 'none'");
+    expect(htmlGet.headers.get("content-disposition")).toContain("attachment");
+    expect(htmlGet.headers.get("content-type")).toBe("application/octet-stream");
+
+    // Safe text preview mode serves text/plain + sandbox CSP
+    const htmlTextPreview = await h.req(jar, "GET", `/api/nodes/${htmlNode.id}/content?preview=text`);
+    expect(htmlTextPreview.status).toBe(200);
+    expect(htmlTextPreview.headers.get("content-type")).toContain("text/plain");
+    expect(htmlTextPreview.headers.get("content-security-policy")).toContain("sandbox");
+
+    const svgUp = await h.req(jar, "POST", "/api/nodes/upload?name=xss.svg&mimeType=image/svg+xml", {
+      body: Buffer.from('<svg onload="alert(1)"/>'),
+    });
+    const svgNode = ((await svgUp.json()) as { node: { id: string } }).node;
+    const svgGet = await h.req(jar, "GET", `/api/nodes/${svgNode.id}/content`);
+    expect(svgGet.headers.get("content-disposition")).toContain("attachment");
+    expect(svgGet.headers.get("content-type")).toBe("application/octet-stream");
+
+    // Vietnamese Unicode filename download must NOT throw ByteString TypeError
+    const vnName = "Tài liệu tiếng Việt — báo cáo.pdf";
+    const vnUp = await h.req(
+      jar,
+      "POST",
+      `/api/nodes/upload?name=${encodeURIComponent(vnName)}&mimeType=application/pdf`,
+      { body: Buffer.from("%PDF-1.4 fake pdf bytes") }
+    );
+    expect(vnUp.status).toBe(201);
+    const vnNode = ((await vnUp.json()) as { node: { id: string } }).node;
+
+    const vnDl = await h.req(jar, "GET", `/api/nodes/${vnNode.id}/content?download=1`);
+    expect(vnDl.status).toBe(200);
+    const cd = vnDl.headers.get("content-disposition") ?? "";
+    expect(cd).toContain("attachment;");
+    expect(cd).toContain("filename*=");
+    expect(cd).toContain(encodeURIComponent(vnName));
+  });
+
+  it("rejects self-COPY without destroying source, preserves shares/links on overwrite, and isolates independent trash batches", async () => {
+    const h = createTestHarness();
+    const adminJar = new CookieJar();
+    await h.req(adminJar, "POST", "/api/auth/setup", {
+      json: { username: "admin", password: "AdminPassword123!" },
+    });
+    await h.req(adminJar, "POST", "/api/admin/users", {
+      json: { username: "bob", password: "BobPassword123!", role: "member" },
+    });
+    const bobJar = new CookieJar();
+    await h.req(bobJar, "POST", "/api/auth/login", {
+      json: { username: "bob", password: "BobPassword123!" },
+    });
+
+    // 1. Self-copy of folder with overwrite=true must fail cleanly and NOT delete its children
+    const fRes = await h.req(adminJar, "POST", "/api/nodes/folder", { json: { name: "VaultDir" } });
+    const folder = ((await fRes.json()) as { node: { id: string } }).node;
+    const childRes = await h.req(
+      adminJar,
+      "POST",
+      `/api/nodes/upload?parentId=${folder.id}&name=keep.txt`,
+      { body: Buffer.from("important-v1") }
+    );
+    const child = ((await childRes.json()) as { node: { id: string } }).node;
+
+    const selfCopy = await h.req(adminJar, "POST", `/api/nodes/${folder.id}/copy`, {
+      json: { targetParentId: null, newName: "VaultDir", overwrite: true },
+    });
+    expect(selfCopy.status).toBe(400);
+    expect(h.db.getNode(child.id)).not.toBeNull();
+
+    // 2. Overwriting a file preserves its node ID, internal shares, and public links!
+    const shareRes = await h.req(adminJar, "POST", "/api/shares/internal", {
+      json: { nodeId: child.id, username: "bob", permission: "read" },
+    });
+    expect(shareRes.status).toBe(201);
+    const shareBody = (await shareRes.json()) as { share: { nodeName: string; targetUsername: string } };
+    expect(shareBody.share.nodeName).toBe("keep.txt");
+    expect(shareBody.share.targetUsername).toBe("bob");
+
+    const pubRes = await h.req(adminJar, "POST", "/api/shares/public", {
+      json: { nodeId: child.id },
+    });
+    const pubToken = ((await pubRes.json()) as { link: { token: string } }).link.token;
+
+    const ovRes = await h.req(
+      adminJar,
+      "POST",
+      `/api/nodes/upload?parentId=${folder.id}&name=keep.txt&overwrite=true`,
+      { body: Buffer.from("important-v2-updated") }
+    );
+    expect(ovRes.status).toBe(201);
+    const ovNode = ((await ovRes.json()) as { node: { id: string } }).node;
+    expect(ovNode.id).toBe(child.id); // Preserved logical ID!
+
+    // Bob's internal share AND public link still work and serve v2 content!
+    const bobRead = await h.req(bobJar, "GET", `/api/nodes/${child.id}/content`);
+    expect(bobRead.status).toBe(200);
+    expect(await bobRead.text()).toBe("important-v2-updated");
+
+    const pubRead = await h.req(new CookieJar(), "GET", `/api/public/${pubToken}/content`);
+    expect(pubRead.status).toBe(200);
+    expect(await pubRead.text()).toBe("important-v2-updated");
+
+    // 3. Independent trash batches: trash child -> recreate same name -> trash parent -> restore parent!
+    expect((await h.req(adminJar, "DELETE", `/api/nodes/${child.id}`)).status).toBe(200);
+
+    const newChildRes = await h.req(
+      adminJar,
+      "POST",
+      `/api/nodes/upload?parentId=${folder.id}&name=keep.txt`,
+      { body: Buffer.from("fresh-replacement") }
+    );
+    expect(newChildRes.status).toBe(201);
+    const newChild = ((await newChildRes.json()) as { node: { id: string } }).node;
+
+    // Trash parent folder, then restore parent folder
+    expect((await h.req(adminJar, "DELETE", `/api/nodes/${folder.id}`)).status).toBe(200);
+    const restoreRes = await h.req(adminJar, "POST", `/api/nodes/${folder.id}/restore`);
+    expect(restoreRes.status).toBe(200);
+
+    // Fresh child is restored; independently trashed old child stays safely in trash!
+    expect(h.db.getNode(newChild.id)!.trashedAt).toBeNull();
+    expect(h.db.getNode(child.id)!.trashedAt).not.toBeNull();
+  });
+
+  it("blocks cross-site cookie-authenticated mutations (CSRF protection)", async () => {
+    const h = createTestHarness();
+    const jar = new CookieJar();
+    await h.req(jar, "POST", "/api/auth/setup", {
+      json: { username: "admin", password: "AdminPassword123!" },
+    });
+
+    const badOrigin = await h.req(jar, "POST", "/api/nodes/folder", {
+      headers: { Origin: "https://evil.example.com" },
+      json: { name: "CsrfDir" },
+    });
+    expect(badOrigin.status).toBe(403);
+
+    const badFetchSite = await h.req(jar, "POST", "/api/nodes/folder", {
+      headers: { "Sec-Fetch-Site": "cross-site" },
+      json: { name: "CsrfDir2" },
+    });
+    expect(badFetchSite.status).toBe(403);
   });
 });

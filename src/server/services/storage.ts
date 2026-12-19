@@ -1,7 +1,6 @@
 import {
   GCM_TAG_BYTES,
   decodeBase64Url,
-  planChunksForVariableByteRange,
   randomIntInclusive,
 } from "../../shared/crypto.js";
 import type { ServerConfig } from "../config.js";
@@ -10,6 +9,43 @@ import type { ChunkRecord, NodeRecord, VaultDb } from "../db.js";
 import type { DiscordClient, ResignedAttachmentResult } from "../discord.js";
 
 const CDN_EXPIRY_BUFFER_MS = 60_000;
+
+/**
+ * Strict allowlist of MIME types safe to render inline on the application origin with
+ * restrictive CSP + nosniff. Active/scriptable formats (HTML, SVG, XML, JS, etc.)
+ * are NEVER served inline and are always forced to download as application/octet-stream.
+ */
+export const SAFE_INLINE_MIME_TYPES = new Set([
+  "video/mp4",
+  "video/webm",
+  "video/ogg",
+  "video/quicktime",
+  "audio/mpeg",
+  "audio/wav",
+  "audio/ogg",
+  "audio/flac",
+  "audio/mp4",
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+  "application/pdf",
+  "text/plain",
+]);
+
+export function buildContentDisposition(filename: string, disposition: "attachment" | "inline"): string {
+  // Produce a genuine printable ASCII-only fallback for ByteString header safety
+  const asciiFallback =
+    filename
+      .normalize("NFKD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^\x20-\x7E]/g, "_")
+      .replace(/["\\;\r\n]/g, "_")
+      .trim() || "download";
+  const encodedUtf8 = encodeURIComponent(filename);
+  return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`;
+}
 
 export class QuotaExceededError extends Error {
   readonly status = 507;
@@ -48,7 +84,6 @@ export function parseSingleByteRange(header: string, totalSize: number): ParsedB
     return null;
   }
   const spec = trimmed.slice(6).trim();
-  // Support single range (multiple ranges fall back to 200 or first range check)
   if (spec.includes(",") || spec === "") {
     return null;
   }
@@ -67,7 +102,6 @@ export function parseSingleByteRange(header: string, totalSize: number): ParsedB
   let end: number;
 
   if (startStr === "") {
-    // Suffix range: bytes=-500
     if (!/^\d+$/.test(endStr)) {
       throw new RangeNotSatisfiableError(totalSize);
     }
@@ -150,25 +184,24 @@ export class StorageService {
 
   /**
    * Streams an incoming byte stream into randomized encrypted chunks (2-9.5 MiB) directly to Discord,
-   * maintaining O(1) RAM (~1 chunk per stream) and enforcing user quota on the fly.
-   * Uses lookahead buffering so isFinal is authenticated accurately even when Content-Length is unknown.
+   * maintaining O(1) RAM (~1 chunk per stream), persisting indexed byte_offset per chunk, and
+   * storing rollback state in SQLite (no unbounded in-memory chunk tracking array).
    */
   async uploadStreamToNode(params: {
     nodeId: string;
+    generation: number;
     ownerId: string;
     noncePrefix: Uint8Array;
     stream: ReadableStream<Uint8Array> | null;
     availableQuotaBytes: number;
   }): Promise<StreamUploadResult> {
-    const { nodeId, ownerId, noncePrefix, stream, availableQuotaBytes } = params;
+    const { nodeId, generation, ownerId, noncePrefix, stream, availableQuotaBytes } = params;
     const fileKey = deriveFileKey(this.config.masterKey, nodeId);
 
-    const uploadedChunks: Array<{ webhookUrl: string; messageId: string }> = [];
     let chunkIndex = 0;
     let totalBytesWritten = 0;
     let targetSize = this.pickRandomChunkTarget();
 
-    // Maintain a small queue of unread buffers so we always know if more bytes follow (lookahead)
     const pendingBuffers: Uint8Array[] = [];
     let pendingLength = 0;
 
@@ -205,13 +238,14 @@ export class StorageService {
       });
 
       const webhook = this.pickWebhookForUser(ownerId);
-      const attachmentName = `${nodeId}.chunk.${chunkIndex}.enc`;
+      const attachmentName = `${nodeId}.g${generation}.chunk.${chunkIndex}.enc`;
       const uploaded = await this.discord.uploadChunk(webhook.url, ciphertext, attachmentName);
-      uploadedChunks.push({ webhookUrl: webhook.url, messageId: uploaded.messageId });
 
       this.db.upsertChunk({
         nodeId,
+        generation,
         chunkIndex,
+        byteOffset: chunkByteOffset,
         messageId: uploaded.messageId,
         webhookId: webhook.id,
         webhookUrl: webhook.url,
@@ -226,15 +260,15 @@ export class StorageService {
       targetSize = this.pickRandomChunkTarget();
     };
 
-    const rollbackUploaded = async (): Promise<void> => {
-      for (const item of uploadedChunks) {
-        try {
-          await this.discord.deleteMessage(item.webhookUrl, item.messageId);
-        } catch {
-          // Best-effort cleanup of failed upload chunks
-        }
+    const rollbackGeneration = async (): Promise<void> => {
+      const stagedChunks = this.db.listChunks(nodeId, generation);
+      if (stagedChunks.length > 0) {
+        this.db.transaction(() => {
+          this.db.enqueuePendingDiscordDeletes(stagedChunks);
+          this.db.deleteChunksForGeneration(nodeId, generation);
+        });
+        await this.drainPendingDiscordDeletes();
       }
-      this.db.deleteChunksForNode(nodeId);
     };
 
     const reader = stream?.getReader() ?? null;
@@ -256,7 +290,7 @@ export class StorageService {
           pendingBuffers.push(value);
           pendingLength += value.byteLength;
 
-          // Flush full chunks ONLY when pendingLength > targetSize (guarantees >= 1 byte lookahead, so isFinal === false!)
+          // Flush full chunks ONLY when pendingLength > targetSize (guarantees >= 1 byte lookahead => isFinal === false)
           while (pendingLength > targetSize) {
             const plain = takeBytes(targetSize);
             await flushChunk(plain, false);
@@ -264,9 +298,7 @@ export class StorageService {
         }
       }
 
-      // Stream reached EOF: flush remaining bytes (could be > maxChunkSize if last read was huge, or 0 bytes)
       if (pendingLength === 0 && chunkIndex === 0) {
-        // 0-byte file: store 1 authenticated empty chunk so Range/GET logic is completely uniform
         await flushChunk(new Uint8Array(0), true);
       } else {
         while (pendingLength > this.config.chunkSizeBytes) {
@@ -285,7 +317,7 @@ export class StorageService {
         chunkSizeCeiling: this.config.chunkSizeBytes,
       };
     } catch (err) {
-      await rollbackUploaded();
+      await rollbackGeneration();
       throw err;
     } finally {
       reader?.releaseLock();
@@ -293,7 +325,7 @@ export class StorageService {
   }
 
   private async resignChunkDeduped(chunk: ChunkRecord): Promise<ResignedAttachmentResult> {
-    const key = `${chunk.nodeId}:${chunk.chunkIndex}`;
+    const key = `${chunk.nodeId}:${chunk.generation}:${chunk.chunkIndex}`;
     const existing = this.inflightResigns.get(key);
     if (existing) {
       return existing;
@@ -302,7 +334,13 @@ export class StorageService {
     const promise = this.discord
       .resignMessageAttachment(webhookUrl, chunk.messageId)
       .then((fresh) => {
-        this.db.updateChunkCdnUrl(chunk.nodeId, chunk.chunkIndex, fresh.cdnUrl, fresh.expiresAt);
+        this.db.updateChunkCdnUrl(
+          chunk.nodeId,
+          chunk.generation,
+          chunk.chunkIndex,
+          fresh.cdnUrl,
+          fresh.expiresAt
+        );
         return fresh;
       })
       .finally(() => {
@@ -354,7 +392,6 @@ export class StorageService {
   async decryptSingleChunk(
     node: NodeRecord,
     chunk: ChunkRecord,
-    chunkByteOffset: number,
     isFinal: boolean
   ): Promise<Buffer> {
     if (!node.noncePrefix) {
@@ -368,33 +405,59 @@ export class StorageService {
       noncePrefix,
       chunkIndex: chunk.chunkIndex,
       isFinal,
-      chunkByteOffset,
+      chunkByteOffset: chunk.byteOffset,
       plaintextSize: chunk.plaintextSize,
     });
   }
 
   streamFileContent(
     node: NodeRecord,
-    options: { rangeHeader?: string | null; headOnly?: boolean; download?: boolean } = {}
+    options: {
+      rangeHeader?: string | null;
+      headOnly?: boolean;
+      download?: boolean;
+      rawTextPreview?: boolean;
+      forWebDav?: boolean;
+    } = {}
   ): StreamFileResult {
-    const chunks = this.db.listChunks(node.id);
-    const chunkSizes = chunks.map((c) => c.plaintextSize);
     const totalSize = node.size;
-    const etag = `"${node.id}-${node.size}-${Date.parse(node.updatedAt) || 0}"`;
+    const etag = `"${node.id}-g${node.activeGeneration}-${node.size}-${Date.parse(node.updatedAt) || 0}"`;
     const lastModified = new Date(node.updatedAt).toUTCString();
 
+    const normalizedMime = (node.mimeType || "application/octet-stream").trim().toLowerCase();
+    const isSafeInline = SAFE_INLINE_MIME_TYPES.has(normalizedMime);
+
     const headers = new Headers({
-      "Content-Type": node.mimeType || "application/octet-stream",
       "Accept-Ranges": "bytes",
       ETag: etag,
       "Last-Modified": lastModified,
       "Cache-Control": "private, max-age=0, must-revalidate",
+      "X-Content-Type-Options": "nosniff",
     });
 
-    if (options.download) {
-      const safeAscii = node.name.replace(/["\\\r\n]/g, "_");
-      const encoded = encodeURIComponent(node.name);
-      headers.set("Content-Disposition", `attachment; filename="${safeAscii}"; filename*=UTF-8''${encoded}`);
+    if (options.forWebDav) {
+      // WebDAV clients expect the original stored MIME type without Content-Disposition attachment forced
+      headers.set("Content-Type", normalizedMime);
+      headers.set("Content-Security-Policy", "default-src 'none'; sandbox");
+    } else if (options.rawTextPreview) {
+      // Safe plain-text fetch for client-side <pre> rendering (never executed as HTML/SVG/JS)
+      headers.set("Content-Type", "text/plain; charset=utf-8");
+      headers.set("Content-Security-Policy", "default-src 'none'; sandbox");
+      headers.set("Content-Disposition", buildContentDisposition(node.name, "inline"));
+    } else if (options.download || !isSafeInline) {
+      // Force download for explicit downloads AND all active/untrusted MIME types (HTML, SVG, XML, JS, etc.)
+      headers.set("Content-Type", options.download && isSafeInline ? normalizedMime : "application/octet-stream");
+      headers.set("Content-Security-Policy", "default-src 'none'; sandbox");
+      headers.set("Content-Disposition", buildContentDisposition(node.name, "attachment"));
+    } else {
+      // Safe inline media/image/PDF/plain-text preview with restrictive CSP
+      headers.set("Content-Type", normalizedMime === "text/plain" ? "text/plain; charset=utf-8" : normalizedMime);
+      if (normalizedMime === "application/pdf") {
+        headers.set("Content-Security-Policy", "default-src 'none'; script-src 'none'; base-uri 'none'");
+      } else {
+        headers.set("Content-Security-Policy", "default-src 'none'; sandbox");
+      }
+      headers.set("Content-Disposition", buildContentDisposition(node.name, "inline"));
     }
 
     let status: 200 | 206 = 200;
@@ -430,32 +493,37 @@ export class StorageService {
       };
     }
 
-    const slicePlans = planChunksForVariableByteRange(chunkSizes, rangeStart, rangeEnd);
-    const totalChunks = chunks.length;
-    let planIdx = 0;
+    // Indexed O(log N) lookup returning ONLY chunks overlapping [rangeStart, rangeEnd]
+    const matchingChunks = this.db.listChunksInByteRange(
+      node.id,
+      node.activeGeneration,
+      rangeStart,
+      rangeEnd
+    );
+    const totalChunks = node.totalChunks;
+    let cursor = 0;
 
     const body = new ReadableStream<Uint8Array>({
       pull: async (controller) => {
-        if (planIdx >= slicePlans.length) {
+        if (cursor >= matchingChunks.length) {
           controller.close();
           return;
         }
-        const plan = slicePlans[planIdx++]!;
-        const chunkRecord = chunks[plan.chunkIndex];
-        if (!chunkRecord) {
-          controller.error(new Error(`Missing chunk #${plan.chunkIndex} for node ${node.id}`));
-          return;
-        }
+        const chunkRecord = matchingChunks[cursor++]!;
         try {
           const plaintext = await this.decryptSingleChunk(
             node,
             chunkRecord,
-            plan.chunkStartOffset,
-            plan.chunkIndex === totalChunks - 1
+            chunkRecord.chunkIndex === totalChunks - 1
           );
-          const slice = plaintext.subarray(plan.sliceStartInChunk, plan.sliceEndInChunk);
+          const sliceStart = Math.max(0, rangeStart - chunkRecord.byteOffset);
+          const sliceEnd = Math.min(
+            chunkRecord.plaintextSize,
+            rangeEnd - chunkRecord.byteOffset + 1
+          );
+          const slice = plaintext.subarray(sliceStart, sliceEnd);
           controller.enqueue(new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength));
-          if (planIdx >= slicePlans.length) {
+          if (cursor >= matchingChunks.length) {
             controller.close();
           }
         } catch (err) {
@@ -470,13 +538,15 @@ export class StorageService {
   async copyFileContent(params: {
     sourceNode: NodeRecord;
     targetNodeId: string;
+    targetGeneration: number;
     targetOwnerId: string;
     targetNoncePrefix: Uint8Array;
     availableQuotaBytes: number;
   }): Promise<StreamUploadResult> {
-    const streamed = this.streamFileContent(params.sourceNode);
+    const streamed = this.streamFileContent(params.sourceNode, { forWebDav: true });
     return this.uploadStreamToNode({
       nodeId: params.targetNodeId,
+      generation: params.targetGeneration,
       ownerId: params.targetOwnerId,
       noncePrefix: params.targetNoncePrefix,
       stream: streamed.body,
@@ -484,16 +554,24 @@ export class StorageService {
     });
   }
 
-  async deleteChunksOnDiscord(chunks: ChunkRecord[]): Promise<{ deleted: number; failed: number }> {
+  /**
+   * Attempts to delete all queued Discord messages in pending_discord_deletes.
+   * Failed deletions remain queued for retry on subsequent passes / CleanupService runs.
+   */
+  async drainPendingDiscordDeletes(limit = 200): Promise<{ deleted: number; failed: number }> {
+    const pending = this.db.listPendingDiscordDeletes(limit);
     let deleted = 0;
     let failed = 0;
-    for (const chunk of chunks) {
+    for (const item of pending) {
       try {
-        const webhookUrl = this.db.decryptChunkWebhookUrl(chunk);
-        await this.discord.deleteMessage(webhookUrl, chunk.messageId);
+        const webhookUrl = this.db.decryptPendingDeleteWebhookUrl(item);
+        await this.discord.deleteMessage(webhookUrl, item.messageId);
+        this.db.removePendingDiscordDelete(item.id);
         deleted++;
-      } catch {
+      } catch (err) {
         failed++;
+        const msg = err instanceof Error ? err.message : "Delete failed";
+        this.db.markPendingDiscordDeleteAttemptFailed(item.id, msg);
       }
     }
     return { deleted, failed };

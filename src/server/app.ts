@@ -5,7 +5,7 @@ import { serveStatic } from "@hono/node-server/serve-static";
 import type { ServerConfig } from "./config.js";
 import type { VaultDb } from "./db.js";
 import { DiscordClient, redactWebhookSecrets } from "./discord.js";
-import { bootstrapInitialData } from "./middleware/auth.js";
+import { bootstrapInitialData, requireSameOriginForCookieMutations } from "./middleware/auth.js";
 import { createAdminRoutes } from "./routes/admin.js";
 import { createAuthRoutes } from "./routes/auth.js";
 import { createNodeRoutes } from "./routes/nodes.js";
@@ -36,7 +36,7 @@ export function createApp(options: CreateAppOptions): CreatedApp {
 
   const storage = new StorageService(db, discord, config);
   const fsService = new FsService(db, storage);
-  const cleanup = new CleanupService(db, fsService);
+  const cleanup = new CleanupService(db, fsService, storage);
 
   const app = new Hono();
 
@@ -46,6 +46,8 @@ export function createApp(options: CreateAppOptions): CreatedApp {
     );
     return c.json({ error: safeMessage }, 500);
   });
+
+  app.use("/api/*", requireSameOriginForCookieMutations());
 
   app.get("/api/health", (c) => {
     return c.json({

@@ -74,6 +74,37 @@ export function resolveSessionUser(
   return { user, session };
 }
 
+export function requireSameOriginForCookieMutations(): MiddlewareHandler {
+  const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+  return async (c, next) => {
+    if (SAFE_METHODS.has(c.req.method.toUpperCase())) {
+      await next();
+      return;
+    }
+    // Check cross-site requests when cookies are present (protects against untrusted sibling-origin CSRF)
+    const hasCookie = Boolean(c.req.header("cookie"));
+    if (hasCookie) {
+      const origin = c.req.header("origin");
+      const secFetchSite = c.req.header("sec-fetch-site")?.toLowerCase();
+      if (secFetchSite === "cross-site") {
+        return c.json({ error: "Cross-site state-changing request blocked" }, 403);
+      }
+      if (origin && origin !== "null") {
+        try {
+          const reqHost = (c.req.header("x-forwarded-host") || c.req.header("host") || new URL(c.req.url).host).toLowerCase();
+          const originHost = new URL(origin).host.toLowerCase();
+          if (reqHost && originHost !== reqHost) {
+            return c.json({ error: "Origin mismatch on state-changing request" }, 403);
+          }
+        } catch {
+          return c.json({ error: "Invalid Origin header" }, 403);
+        }
+      }
+    }
+    await next();
+  };
+}
+
 export function requireAuth(db: VaultDb): MiddlewareHandler<{ Variables: AuthVariables }> {
   return async (c, next) => {
     const resolved = resolveSessionUser(c, db);

@@ -520,13 +520,65 @@ describe("WebDAV Class 2 Locking (LOCK / UNLOCK / PROPPATCH)", () => {
     expect(refreshRes.status).toBe(200);
     expect(refreshRes.headers.get("lock-token")).toBe(lockTokenHeader);
 
-    // PROPPATCH returns 207 Multi-Status
+    // PROPPATCH without If token on locked resource -> 423 Locked
+    const ppBlocked = await h.dav("PROPPATCH", "/dav/doc.txt", {
+      auth: writeAuth,
+      body: `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:Z="http://example.com/ns/"><D:set><D:prop><Z:author>Alice</Z:author></D:prop></D:set></D:propertyupdate>`,
+    });
+    expect(ppBlocked.status).toBe(423);
+
+    // PROPPATCH with matching If token persists custom dead properties and returns 207
     const ppRes = await h.dav("PROPPATCH", "/dav/doc.txt", {
       auth: writeAuth,
-      body: `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:"><D:set><D:prop/></D:set></D:propertyupdate>`,
+      headers: { If: `(${lockTokenHeader})` },
+      body: `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:Z="http://example.com/ns/"><D:set><D:prop><Z:author>Alice</Z:author><Z:tag>draft</Z:tag></D:prop></D:set></D:propertyupdate>`,
     });
     expect(ppRes.status).toBe(207);
     expect(await ppRes.text()).toContain("<D:href>/dav/doc.txt</D:href>");
+
+    // Selective PROPFIND returns persisted dead properties + 404 propstat for missing properties
+    const pfSelect = await h.dav("PROPFIND", "/dav/doc.txt", {
+      auth: writeAuth,
+      headers: { Depth: "0" },
+      body: `<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:" xmlns:Z="http://example.com/ns/"><D:prop><D:displayname/><Z:author/><Z:missing/></D:prop></D:propfind>`,
+    });
+    expect(pfSelect.status).toBe(207);
+    const pfSelectXml = await pfSelect.text();
+    expect(pfSelectXml).toContain("<D:displayname>doc.txt</D:displayname>");
+    expect(pfSelectXml).toContain("Alice");
+    expect(pfSelectXml).toContain("404 Not Found");
+
+    // Atomic PROPPATCH failure: attempting to modify protected live prop <D:getetag> rejects entire update (403 + 424)
+    const ppAtomicFail = await h.dav("PROPPATCH", "/dav/doc.txt", {
+      auth: writeAuth,
+      headers: { If: `(${lockTokenHeader})` },
+      body: `<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:Z="http://example.com/ns/"><D:set><D:prop><Z:tag>should-not-commit</Z:tag><D:getetag>forged</D:getetag></D:prop></D:set></D:propertyupdate>`,
+    });
+    expect(ppAtomicFail.status).toBe(207);
+    const ppFailXml = await ppAtomicFail.text();
+    expect(ppFailXml).toContain("403 Forbidden");
+    expect(ppFailXml).toContain("424 Failed Dependency");
+    // Verify <Z:tag> remained "draft" (atomic rollback!)
+    const pfVerify = await h.dav("PROPFIND", "/dav/doc.txt", {
+      auth: writeAuth,
+      headers: { Depth: "0" },
+      body: `<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:" xmlns:Z="http://example.com/ns/"><D:prop><Z:tag/></D:prop></D:propfind>`,
+    });
+    const pfVerifyXml = await pfVerify.text();
+    expect(pfVerifyXml).toContain("draft");
+    expect(pfVerifyXml).not.toContain("should-not-commit");
+
+    // Refresh & UNLOCK against wrong path must fail (412 / 409)
+    const wrongRefresh = await h.dav("LOCK", "/dav/other.txt", {
+      auth: writeAuth,
+      headers: { If: `(${lockTokenHeader})` },
+    });
+    expect(wrongRefresh.status).toBe(412);
+    const wrongUnlock = await h.dav("UNLOCK", "/dav/other.txt", {
+      auth: writeAuth,
+      headers: { "Lock-Token": lockTokenHeader },
+    });
+    expect(wrongUnlock.status).toBe(409);
 
     // UNLOCK returns 204 and allows subsequent PUT without If header
     const unlockRes = await h.dav("UNLOCK", "/dav/doc.txt", {
@@ -687,5 +739,149 @@ describe("WebDAV /dav/_Shared/ Virtual Namespace", () => {
       204
     );
     expect((await h.dav("GET", "/dav/_Shared/Collab/final.txt", { auth: guestWriteAuth })).status).toBe(404);
+  });
+
+  it("handles direct-shared file PUT without overwriting guest's personal root file, and enforces cross-principal & ancestor locks", async () => {
+    const h = createDavHarness();
+    const { jar: ownerJar, writeAuth: ownerWriteAuth } = await setupUserWithAppPasswords(
+      h,
+      null,
+      "owner",
+      "OwnerPass123!"
+    );
+    const { jar: guestJar, writeAuth: guestWriteAuth } = await setupUserWithAppPasswords(
+      h,
+      ownerJar,
+      "guest",
+      "GuestPass123!"
+    );
+
+    // Owner has a root-level file "shared.txt" AND a nested file "nested.txt" inside an unshared folder "PrivateDir"
+    const upRoot = await h.api(ownerJar, "POST", "/api/nodes/upload?name=shared.txt", {
+      body: Buffer.from("owner-root-v1"),
+    });
+    const ownerSharedRoot = ((await upRoot.json()) as { node: { id: string } }).node;
+
+    const privFolderRes = await h.api(ownerJar, "POST", "/api/nodes/folder", {
+      json: { name: "PrivateDir" },
+    });
+    const privFolder = ((await privFolderRes.json()) as { node: { id: string } }).node;
+    const upNested = await h.api(
+      ownerJar,
+      "POST",
+      `/api/nodes/upload?parentId=${privFolder.id}&name=nested.txt`,
+      { body: Buffer.from("owner-nested-v1") }
+    );
+    const ownerNestedFile = ((await upNested.json()) as { node: { id: string } }).node;
+
+    // Guest ALSO has their own personal file named "shared.txt" at their own root!
+    const guestPersonalUp = await h.api(guestJar, "POST", "/api/nodes/upload?name=shared.txt", {
+      body: Buffer.from("guest-personal-untouched"),
+    });
+    const guestPersonal = ((await guestPersonalUp.json()) as { node: { id: string } }).node;
+
+    // Owner directly shares BOTH files with guest with write permission
+    expect(
+      (
+        await h.api(ownerJar, "POST", "/api/shares/internal", {
+          json: { nodeId: ownerSharedRoot.id, username: "guest", permission: "write" },
+        })
+      ).status
+    ).toBe(201);
+    expect(
+      (
+        await h.api(ownerJar, "POST", "/api/shares/internal", {
+          json: { nodeId: ownerNestedFile.id, username: "guest", permission: "write" },
+        })
+      ).status
+    ).toBe(201);
+
+    // Guest overwrites BOTH directly-shared files via WebDAV PUT
+    expect(
+      (
+        await h.dav("PUT", "/dav/_Shared/shared.txt", {
+          auth: guestWriteAuth,
+          body: Buffer.from("owner-root-v2-by-guest"),
+        })
+      ).status
+    ).toBe(204);
+    expect(
+      (
+        await h.dav("PUT", "/dav/_Shared/nested.txt", {
+          auth: guestWriteAuth,
+          body: Buffer.from("owner-nested-v2-by-guest"),
+        })
+      ).status
+    ).toBe(204);
+
+    // Owner's files were updated in place (same IDs!), and Guest's personal root file is completely UNTOUCHED!
+    expect(
+      await (await h.api(ownerJar, "GET", `/api/nodes/${ownerSharedRoot.id}/content`)).text()
+    ).toBe("owner-root-v2-by-guest");
+    expect(
+      await (await h.api(ownerJar, "GET", `/api/nodes/${ownerNestedFile.id}/content`)).text()
+    ).toBe("owner-nested-v2-by-guest");
+    expect(
+      await (await h.api(guestJar, "GET", `/api/nodes/${guestPersonal.id}/content`)).text()
+    ).toBe("guest-personal-untouched");
+
+    // Cross-principal & ancestor lock enforcement:
+    // Owner shares a folder "LockDir" (write) and locks it with Depth: infinity
+    const lockDirRes = await h.api(ownerJar, "POST", "/api/nodes/folder", {
+      json: { name: "LockDir" },
+    });
+    const lockDir = ((await lockDirRes.json()) as { node: { id: string } }).node;
+    await h.api(ownerJar, "POST", "/api/shares/internal", {
+      json: { nodeId: lockDir.id, username: "guest", permission: "write" },
+    });
+
+    const lockFolderRes = await h.dav("LOCK", "/dav/LockDir", {
+      auth: ownerWriteAuth,
+      headers: { Depth: "infinity" },
+      body: `<?xml version="1.0" encoding="utf-8"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>`,
+    });
+    expect(lockFolderRes.status).toBe(200);
+    const folderLockToken = lockFolderRes.headers.get("lock-token")!;
+
+    // Guest is blocked (423 Locked) from PUT or MKCOL inside locked ancestor folder!
+    expect(
+      (
+        await h.dav("PUT", "/dav/_Shared/LockDir/child.txt", {
+          auth: guestWriteAuth,
+          body: Buffer.from("blocked"),
+        })
+      ).status
+    ).toBe(423);
+    expect(
+      (await h.dav("MKCOL", "/dav/_Shared/LockDir/SubDir", { auth: guestWriteAuth })).status
+    ).toBe(423);
+
+    // Guest cannot UNLOCK owner's lock (403 Forbidden)
+    expect(
+      (
+        await h.dav("UNLOCK", "/dav/_Shared/LockDir", {
+          auth: guestWriteAuth,
+          headers: { "Lock-Token": folderLockToken },
+        })
+      ).status
+    ).toBe(403);
+
+    // Owner unlocks -> Guest can now write!
+    expect(
+      (
+        await h.dav("UNLOCK", "/dav/LockDir", {
+          auth: ownerWriteAuth,
+          headers: { "Lock-Token": folderLockToken },
+        })
+      ).status
+    ).toBe(204);
+    expect(
+      (
+        await h.dav("PUT", "/dav/_Shared/LockDir/child.txt", {
+          auth: guestWriteAuth,
+          body: Buffer.from("allowed-after-unlock"),
+        })
+      ).status
+    ).toBe(201);
   });
 });

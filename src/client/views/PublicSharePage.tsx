@@ -115,7 +115,9 @@ export function PublicSharePage({ token }: PublicSharePageProps) {
     if (info.size > MAX_INLINE_TEXT_BYTES) {
       headers["Range"] = `bytes=0-${MAX_INLINE_TEXT_BYTES - 1}`;
     }
-    fetch(publicLinkContentUrl(token), { credentials: "include", headers })
+    const pubUrl = publicLinkContentUrl(token);
+    const sep = pubUrl.includes("?") ? "&" : "?";
+    fetch(`${pubUrl}${sep}preview=text`, { credentials: "include", headers })
       .then(async (res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const buf = await res.arrayBuffer();
@@ -384,6 +386,8 @@ export function PublicSharePage({ token }: PublicSharePageProps) {
                       component="iframe"
                       src={publicLinkContentUrl(token)}
                       title={info.nodeName}
+                      sandbox=""
+                      referrerPolicy="no-referrer"
                       sx={{ width: "100%", height: "65vh", border: "none", borderRadius: 3 }}
                     />
                   ) : singleFileKind === "text" ? (

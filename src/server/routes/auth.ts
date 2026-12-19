@@ -59,9 +59,6 @@ export function createAuthRoutes(
   });
 
   router.post("/api/auth/setup", async (c) => {
-    if (db.countUsers() > 0) {
-      return c.json({ error: "Initial admin account has already been configured" }, 409);
-    }
     const body = (await c.req.json().catch(() => null)) as {
       username?: unknown;
       password?: unknown;
@@ -79,13 +76,28 @@ export function createAuthRoutes(
       return c.json({ error: "Password must be between 8 and 128 characters" }, 400);
     }
 
-    const settings = db.getSettings();
-    const admin = db.createUser({
-      username,
-      passwordHash: hashPassword(password),
-      role: "admin",
-      quotaBytes: settings.defaultQuotaBytes,
-    });
+    const passwordHash = hashPassword(password);
+    let admin;
+    try {
+      admin = db.transaction(() => {
+        if (db.countUsers() > 0) {
+          throw new Error("SETUP_ALREADY_COMPLETE");
+        }
+        const settings = db.getSettings();
+        return db.createUser({
+          username,
+          passwordHash,
+          role: "admin",
+          quotaBytes: settings.defaultQuotaBytes,
+        });
+      });
+    } catch (err) {
+      if (err instanceof Error && err.message === "SETUP_ALREADY_COMPLETE") {
+        return c.json({ error: "Initial admin account has already been configured" }, 409);
+      }
+      throw err;
+    }
+
     issueSession(c, admin.id);
     db.addAuditLog({
       userId: admin.id,

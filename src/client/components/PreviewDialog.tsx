@@ -61,7 +61,8 @@ export function PreviewDialog({ open, target, onClose }: PreviewDialogProps) {
       headers["Range"] = `bytes=0-${MAX_TEXT_PREVIEW_BYTES - 1}`;
     }
 
-    fetch(target.contentUrl, { credentials: "include", headers })
+    const sep = target.contentUrl.includes("?") ? "&" : "?";
+    fetch(`${target.contentUrl}${sep}preview=text`, { credentials: "include", headers })
       .then(async (res) => {
         if (!res.ok) {
           throw new Error(`Không thể tải nội dung tệp (${res.status})`);
@@ -200,6 +201,8 @@ export function PreviewDialog({ open, target, onClose }: PreviewDialogProps) {
             component="iframe"
             src={target.contentUrl}
             title={target.name}
+            sandbox=""
+            referrerPolicy="no-referrer"
             sx={{
               width: "100%",
               height: "68vh",

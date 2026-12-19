@@ -346,6 +346,7 @@ export function createShareRoutes(
     }
 
     const download = c.req.query("download") === "1" || c.req.query("download") === "true";
+    const rawTextPreview = c.req.query("preview") === "text";
     if (!headOnly && !c.req.header("range")) {
       db.incrementPublicLinkDownloads(link.id);
     }
@@ -355,6 +356,7 @@ export function createShareRoutes(
         rangeHeader: c.req.header("range"),
         headOnly,
         download,
+        rawTextPreview,
       });
       return new Response(streamed.body, {
         status: streamed.status,

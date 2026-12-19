@@ -65,7 +65,7 @@
    docker compose up -d --build
    ```
 
-3. Open `http://localhost:3000` (SQLite data persists in `./data/vault.sqlite`).
+3. Open `http://localhost:3000` (SQLite data persists in the Docker named volume `vault_data` mounted at `/app/data/vault-v2.sqlite`).
 
 ---
 
@@ -107,7 +107,7 @@
 | `DISCORD_WEBHOOK_URLS` | No* | `""` | Comma-separated Discord webhook URLs seeded into the pool on first run (*can also be added later in Admin UI). |
 | `PORT` | No | `3000` | HTTP listen port (`docker-compose.yml` maps `${PORT:-3000}:3000`). |
 | `HOST` | No | `127.0.0.1` | Bind address (`0.0.0.0` in Docker). |
-| `DB_PATH` | No | `./data/vault.sqlite` | Path to the SQLite database file (`/app/data/vault.sqlite` in Docker). |
+| `DB_PATH` | No | `./data/vault-v2.sqlite` | Path to the SQLite database file (`/app/data/vault-v2.sqlite` in Docker). |
 | `CHUNK_SIZE_BYTES` | No | `9961472` | Upper bound for randomized chunk sizing (`9.5 MiB` max ceiling). |
 | `MIN_CHUNK_SIZE_BYTES` | No | `2097152` | Lower bound for randomized chunk sizing (`2 MiB`, must be `<= CHUNK_SIZE_BYTES`). |
 | `DEFAULT_QUOTA_BYTES` | No | `10737418240` | Default per-user quota in bytes (`10 GiB`). |

@@ -2,7 +2,13 @@ import crypto from "node:crypto";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import type { InternalShareDto } from "../../shared/types.js";
-import type { NodeRecord, UserRecord, VaultDb, WebDavLockRecord } from "../db.js";
+import type {
+  NodeRecord,
+  UserRecord,
+  VaultDb,
+  WebDavLockRecord,
+  WebDavPropertyRecord,
+} from "../db.js";
 import { authenticateWebDavBasic, getClientIp } from "../middleware/auth.js";
 import { FsError, FsService, VIRTUAL_SHARED_DIR_NAME } from "../services/fs.js";
 import {
@@ -28,6 +34,19 @@ const DAV_METHODS = [
 ] as const;
 
 const ALLOW_HEADER = DAV_METHODS.join(", ");
+const DAV_NS = "DAV:";
+
+const PROTECTED_LIVE_DAV_PROPS = new Set([
+  "displayname",
+  "resourcetype",
+  "getcontentlength",
+  "getcontenttype",
+  "getlastmodified",
+  "getetag",
+  "creationdate",
+  "supportedlock",
+  "lockdiscovery",
+]);
 
 function escapeXml(input: string): string {
   return input
@@ -87,10 +106,6 @@ function parseDestinationSegments(destinationHeader: string | undefined): string
   return parseDavPathSegments(pathname);
 }
 
-function normalizeLockPath(segments: string[]): string {
-  return `/${segments.join("/")}`;
-}
-
 function parseTimeoutSeconds(header: string | undefined): number {
   if (!header) return 1800;
   const match = /Second-(\d+)/i.exec(header);
@@ -118,6 +133,218 @@ function extractIfTokens(ifHeader: string | undefined): string[] {
   return tokens;
 }
 
+// --- XML parsing helpers for PROPFIND & PROPPATCH ---
+
+function extractNamespaces(xml: string): Map<string, string> {
+  const ns = new Map<string, string>();
+  const attrRegex = /xmlns(?::([A-Za-z_][A-Za-z0-9._-]*))?\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  let m: RegExpExecArray | null;
+  while ((m = attrRegex.exec(xml)) !== null) {
+    const prefix = m[1] ?? "";
+    const uri = m[2] ?? m[3] ?? "";
+    ns.set(prefix, uri);
+  }
+  return ns;
+}
+
+interface XmlPropKey {
+  namespace: string;
+  name: string;
+}
+
+interface PropPatchOp {
+  action: "set" | "remove";
+  namespace: string;
+  name: string;
+  valueXml: string;
+}
+
+type PropfindQuery =
+  | { kind: "allprop" }
+  | { kind: "propname" }
+  | { kind: "prop"; props: XmlPropKey[] };
+
+function parsePropElementsFromInnerXml(
+  innerXml: string,
+  inheritedNs: Map<string, string>
+): Array<{ namespace: string; name: string; valueXml: string }> {
+  const results: Array<{ namespace: string; name: string; valueXml: string }> = [];
+  const trimmed = innerXml.trim();
+  let pos = 0;
+
+  while (pos < trimmed.length) {
+    const lt = trimmed.indexOf("<", pos);
+    if (lt === -1) break;
+    // Skip comments / processing instructions / closing tags
+    if (trimmed.startsWith("<!--", lt)) {
+      const endComment = trimmed.indexOf("-->", lt + 4);
+      pos = endComment === -1 ? trimmed.length : endComment + 3;
+      continue;
+    }
+    if (trimmed.startsWith("<?", lt) || trimmed.startsWith("</", lt)) {
+      const gt = trimmed.indexOf(">", lt + 2);
+      pos = gt === -1 ? trimmed.length : gt + 1;
+      continue;
+    }
+
+    const openMatch = /^<([A-Za-z_][A-Za-z0-9._:-]*)([^>]*?)(\/?)>/.exec(trimmed.slice(lt));
+    if (!openMatch) {
+      pos = lt + 1;
+      continue;
+    }
+
+    const fullTag = openMatch[1]!;
+    const attrs = openMatch[2] ?? "";
+    const selfClosing = openMatch[3] === "/";
+    const localNs = new Map(inheritedNs);
+    for (const [k, v] of extractNamespaces(attrs)) {
+      localNs.set(k, v);
+    }
+
+    const colonIdx = fullTag.indexOf(":");
+    const prefix = colonIdx === -1 ? "" : fullTag.slice(0, colonIdx);
+    const localName = colonIdx === -1 ? fullTag : fullTag.slice(colonIdx + 1);
+    const namespace = localNs.get(prefix) ?? (prefix === "" ? DAV_NS : "");
+
+    const afterOpen = lt + openMatch[0].length;
+    if (selfClosing) {
+      results.push({ namespace, name: localName, valueXml: "" });
+      pos = afterOpen;
+      continue;
+    }
+
+    // Find matching closing tag (handling nested elements of the same tag name)
+    let depth = 1;
+    let scan = afterOpen;
+    const tagRegex = new RegExp(`<(/?)${fullTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s[^>]*)?(/?)>`, "g");
+    tagRegex.lastIndex = afterOpen;
+    let closeStart = -1;
+    let closeEnd = -1;
+    let tm: RegExpExecArray | null;
+    while ((tm = tagRegex.exec(trimmed)) !== null) {
+      const isClose = tm[1] === "/";
+      const isSelf = tm[2] === "/";
+      if (isSelf) continue;
+      if (isClose) {
+        depth--;
+        if (depth === 0) {
+          closeStart = tm.index;
+          closeEnd = tm.index + tm[0].length;
+          break;
+        }
+      } else {
+        depth++;
+      }
+      scan = tm.index + tm[0].length;
+    }
+    void scan;
+
+    if (closeStart === -1) {
+      break;
+    }
+    const valueXml = trimmed.slice(afterOpen, closeStart);
+    results.push({ namespace, name: localName, valueXml });
+    pos = closeEnd;
+  }
+
+  return results;
+}
+
+function parsePropfindBody(xmlBody: string): PropfindQuery {
+  const trimmed = xmlBody.trim();
+  if (!trimmed) {
+    return { kind: "allprop" };
+  }
+  const rootNs = extractNamespaces(trimmed);
+  if (/<(?:[A-Za-z0-9._-]+:)?propname\b[^>]*\/?>/i.test(trimmed)) {
+    return { kind: "propname" };
+  }
+  if (/<(?:[A-Za-z0-9._-]+:)?allprop\b[^>]*\/?>/i.test(trimmed)) {
+    return { kind: "allprop" };
+  }
+  const propMatch = /<(?:[A-Za-z0-9._-]+:)?prop\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z0-9._-]+:)?prop>/i.exec(
+    trimmed
+  );
+  if (!propMatch) {
+    return { kind: "allprop" };
+  }
+  const propNs = new Map(rootNs);
+  for (const [k, v] of extractNamespaces(propMatch[1] ?? "")) {
+    propNs.set(k, v);
+  }
+  const elements = parsePropElementsFromInnerXml(propMatch[2] ?? "", propNs);
+  if (elements.length === 0) {
+    return { kind: "allprop" };
+  }
+  return {
+    kind: "prop",
+    props: elements.map((e) => ({ namespace: e.namespace, name: e.name })),
+  };
+}
+
+function parseProppatchBody(xmlBody: string): PropPatchOp[] | null {
+  const trimmed = xmlBody.trim();
+  if (!trimmed) return null;
+  if (!/<(?:[A-Za-z0-9._-]+:)?propertyupdate\b/i.test(trimmed)) {
+    return null;
+  }
+  const rootNs = extractNamespaces(trimmed);
+  const ops: PropPatchOp[] = [];
+  const blockRegex =
+    /<(?:[A-Za-z0-9._-]+:)?(set|remove)\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z0-9._-]+:)?\1>/gi;
+  let bm: RegExpExecArray | null;
+  while ((bm = blockRegex.exec(trimmed)) !== null) {
+    const action = bm[1]!.toLowerCase() as "set" | "remove";
+    const blockNs = new Map(rootNs);
+    for (const [k, v] of extractNamespaces(bm[2] ?? "")) {
+      blockNs.set(k, v);
+    }
+    const propMatch =
+      /<(?:[A-Za-z0-9._-]+:)?prop\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z0-9._-]+:)?prop>/i.exec(
+        bm[3] ?? ""
+      );
+    if (!propMatch) continue;
+    const propNs = new Map(blockNs);
+    for (const [k, v] of extractNamespaces(propMatch[1] ?? "")) {
+      propNs.set(k, v);
+    }
+    const items = parsePropElementsFromInnerXml(propMatch[2] ?? "", propNs);
+    for (const item of items) {
+      ops.push({
+        action,
+        namespace: item.namespace,
+        name: item.name,
+        valueXml: item.valueXml,
+      });
+    }
+  }
+  return ops.length > 0 ? ops : null;
+}
+
+function renderEmptyPropTag(namespace: string, name: string): string {
+  if (namespace === DAV_NS) {
+    return `<D:${name}/>`;
+  }
+  if (!namespace) {
+    return `<${name} xmlns=""/>`;
+  }
+  return `<P:${name} xmlns:P="${escapeXml(namespace)}"/>`;
+}
+
+function renderValuePropTag(namespace: string, name: string, valueXml: string): string {
+  if (namespace === DAV_NS) {
+    return valueXml ? `<D:${name}>${valueXml}</D:${name}>` : `<D:${name}/>`;
+  }
+  if (!namespace) {
+    return valueXml ? `<${name} xmlns="">${valueXml}</${name}>` : `<${name} xmlns=""/>`;
+  }
+  return valueXml
+    ? `<P:${name} xmlns:P="${escapeXml(namespace)}">${valueXml}</P:${name}>`
+    : `<P:${name} xmlns:P="${escapeXml(namespace)}"/>`;
+}
+
+// --- Canonical Resource Resolution & Shared Mount Disambiguation ---
+
 interface SharedMountEntry {
   displayName: string;
   share: InternalShareDto;
@@ -125,14 +352,26 @@ interface SharedMountEntry {
 }
 
 type ResolvedTarget =
-  | { kind: "root"; canWrite: boolean }
-  | { kind: "shared-root"; canWrite: false }
+  | {
+      kind: "root";
+      canWrite: boolean;
+      canonicalKey: string;
+      ancestorKeys: string[];
+    }
+  | {
+      kind: "shared-root";
+      canWrite: false;
+      canonicalKey: string;
+      ancestorKeys: string[];
+    }
   | {
       kind: "node";
       node: NodeRecord;
       canWrite: boolean;
       isSharedTopLevel: boolean;
       displayName: string;
+      canonicalKey: string;
+      ancestorKeys: string[];
     }
   | {
       kind: "missing";
@@ -141,22 +380,47 @@ type ResolvedTarget =
       parentCanWrite: boolean;
       leafName: string;
       inSharedRoot: boolean;
+      canonicalKey: string;
+      ancestorKeys: string[];
     };
+
+function buildNodeAncestorKeys(db: VaultDb, node: NodeRecord): string[] {
+  // Ancestors excluding self, plus owner root
+  const ancestors = db.getAncestors(node.id).filter((a) => a.id !== node.id);
+  return [`root:${node.ownerId}`, ...ancestors.map((a) => `node:${a.id}`)];
+}
+
+function buildParentChainKeys(db: VaultDb, ownerId: string, parentNode: NodeRecord | null): string[] {
+  if (!parentNode) {
+    return [`root:${ownerId}`];
+  }
+  const ancestors = db.getAncestors(parentNode.id);
+  return [`root:${ownerId}`, ...ancestors.map((a) => `node:${a.id}`)];
+}
 
 function buildSharedMountEntries(db: VaultDb, userId: string): SharedMountEntry[] {
   const shares = db.listSharesWithUser(userId);
   const nameCounts = new Map<string, number>();
+  const ownerNameCounts = new Map<string, number>();
   for (const s of shares) {
     nameCounts.set(s.nodeName, (nameCounts.get(s.nodeName) ?? 0) + 1);
+    const pairKey = `${s.ownerUsername}::${s.nodeName}`;
+    ownerNameCounts.set(pairKey, (ownerNameCounts.get(pairKey) ?? 0) + 1);
   }
   const entries: SharedMountEntry[] = [];
   for (const share of shares) {
     const node = db.getNode(share.nodeId);
     if (!node || node.trashedAt !== null || node.status !== "ready") continue;
-    const displayName =
-      (nameCounts.get(share.nodeName) ?? 0) > 1
-        ? `${share.nodeName} (${share.ownerUsername})`
-        : share.nodeName;
+    const pairKey = `${share.ownerUsername}::${share.nodeName}`;
+    let displayName: string;
+    if ((nameCounts.get(share.nodeName) ?? 0) <= 1) {
+      displayName = share.nodeName;
+    } else if ((ownerNameCounts.get(pairKey) ?? 0) <= 1) {
+      displayName = `${share.nodeName} (${share.ownerUsername})`;
+    } else {
+      // Deterministic unique mount name even when same owner shares multiple same-named items
+      displayName = `${share.nodeName} (${share.ownerUsername}-${node.id.slice(0, 6)})`;
+    }
     entries.push({ displayName, share, node });
   }
   return entries;
@@ -169,13 +433,23 @@ function resolveDavTarget(
   segments: string[]
 ): ResolvedTarget {
   if (segments.length === 0) {
-    return { kind: "root", canWrite: tokenCanWrite };
+    return {
+      kind: "root",
+      canWrite: tokenCanWrite,
+      canonicalKey: `root:${user.id}`,
+      ancestorKeys: [],
+    };
   }
 
   // Virtual _Shared namespace
   if (segments[0] === VIRTUAL_SHARED_DIR_NAME) {
     if (segments.length === 1) {
-      return { kind: "shared-root", canWrite: false };
+      return {
+        kind: "shared-root",
+        canWrite: false,
+        canonicalKey: `shared-root:${user.id}`,
+        ancestorKeys: [`root:${user.id}`],
+      };
     }
     const mounts = buildSharedMountEntries(db, user.id);
     const matched = mounts.find((m) => m.displayName === segments[1]);
@@ -187,6 +461,8 @@ function resolveDavTarget(
         parentCanWrite: false,
         leafName: segments[segments.length - 1]!,
         inSharedRoot: true,
+        canonicalKey: `pending:shared-root:${user.id}/${segments.slice(1).join("/")}`,
+        ancestorKeys: [`shared-root:${user.id}`],
       };
     }
 
@@ -198,6 +474,8 @@ function resolveDavTarget(
         canWrite: effectiveCanWrite,
         isSharedTopLevel: true,
         displayName: matched.displayName,
+        canonicalKey: `node:${matched.node.id}`,
+        ancestorKeys: buildNodeAncestorKeys(db, matched.node),
       };
     }
 
@@ -212,11 +490,14 @@ function resolveDavTarget(
           parentCanWrite: false,
           leafName: seg,
           inSharedRoot: false,
+          canonicalKey: `pending:invalid/${segments.join("/")}`,
+          ancestorKeys: [],
         };
       }
       const next = db.findActiveChildByName(current.ownerId, current.id, seg);
       if (!next) {
         if (i === segments.length - 1) {
+          const ancestorKeys = buildParentChainKeys(db, current.ownerId, current);
           return {
             kind: "missing",
             parentNode: current,
@@ -224,6 +505,8 @@ function resolveDavTarget(
             parentCanWrite: effectiveCanWrite,
             leafName: seg,
             inSharedRoot: false,
+            canonicalKey: `pending:node:${current.id}/${seg}`,
+            ancestorKeys,
           };
         }
         return {
@@ -233,6 +516,8 @@ function resolveDavTarget(
           parentCanWrite: false,
           leafName: segments[segments.length - 1]!,
           inSharedRoot: false,
+          canonicalKey: `pending:missing/${segments.join("/")}`,
+          ancestorKeys: [],
         };
       }
       current = next;
@@ -244,6 +529,8 @@ function resolveDavTarget(
       canWrite: effectiveCanWrite,
       isSharedTopLevel: false,
       displayName: current.name,
+      canonicalKey: `node:${current.id}`,
+      ancestorKeys: buildNodeAncestorKeys(db, current),
     };
   }
 
@@ -259,11 +546,14 @@ function resolveDavTarget(
         parentCanWrite: false,
         leafName: seg,
         inSharedRoot: false,
+        canonicalKey: `pending:invalid/${segments.join("/")}`,
+        ancestorKeys: [],
       };
     }
     const next = db.findActiveChildByName(user.id, parent ? parent.id : null, seg);
     if (!next) {
       if (i === segments.length - 1) {
+        const parentKey = parent ? `node:${parent.id}` : `root:${user.id}`;
         return {
           kind: "missing",
           parentNode: parent,
@@ -271,6 +561,8 @@ function resolveDavTarget(
           parentCanWrite: tokenCanWrite,
           leafName: seg,
           inSharedRoot: false,
+          canonicalKey: `pending:${parentKey}/${seg}`,
+          ancestorKeys: buildParentChainKeys(db, user.id, parent),
         };
       }
       return {
@@ -280,6 +572,8 @@ function resolveDavTarget(
         parentCanWrite: false,
         leafName: segments[segments.length - 1]!,
         inSharedRoot: false,
+        canonicalKey: `pending:missing/${segments.join("/")}`,
+        ancestorKeys: [],
       };
     }
     parent = next;
@@ -291,25 +585,28 @@ function resolveDavTarget(
     canWrite: tokenCanWrite,
     isSharedTopLevel: false,
     displayName: parent!.name,
+    canonicalKey: `node:${parent!.id}`,
+    ancestorKeys: buildNodeAncestorKeys(db, parent!),
   };
 }
 
-function renderLockDiscoveryXml(lock: WebDavLockRecord | null): string {
-  if (!lock) return "<D:lockdiscovery/>";
-  const remainingSec = Math.max(1, Math.ceil((lock.expiresAt - Date.now()) / 1000));
-  return `<D:lockdiscovery>
-        <D:activelock>
+function renderLockDiscoveryXml(locks: WebDavLockRecord[]): string {
+  if (locks.length === 0) return "<D:lockdiscovery/>";
+  const activeBlocks = locks.map((lock) => {
+    const remainingSec = Math.max(1, Math.ceil((lock.expiresAt - Date.now()) / 1000));
+    return `        <D:activelock>
           <D:locktype><D:write/></D:locktype>
           <D:lockscope><D:${lock.scope === "shared" ? "shared" : "exclusive"}/></D:lockscope>
           <D:depth>${escapeXml(lock.depth)}</D:depth>
           <D:owner>${escapeXml(lock.ownerInfo ?? "DiscordVault")}</D:owner>
           <D:timeout>Second-${remainingSec}</D:timeout>
           <D:locktoken><D:href>${escapeXml(lock.token)}</D:href></D:locktoken>
-        </D:activelock>
-      </D:lockdiscovery>`;
+        </D:activelock>`;
+  });
+  return `<D:lockdiscovery>\n${activeBlocks.join("\n")}\n      </D:lockdiscovery>`;
 }
 
-function renderPropfindResponseXml(entry: {
+interface ResourcePropEntry {
   href: string;
   displayName: string;
   isCollection: boolean;
@@ -318,36 +615,118 @@ function renderPropfindResponseXml(entry: {
   createdAt: string;
   updatedAt: string;
   etag: string;
-  lock: WebDavLockRecord | null;
-}): string {
-  const lastMod = new Date(entry.updatedAt).toUTCString();
-  const created = new Date(entry.createdAt).toISOString();
-  const resType = entry.isCollection ? "<D:resourcetype><D:collection/></D:resourcetype>" : "<D:resourcetype/>";
-  const fileProps = entry.isCollection
-    ? ""
-    : `<D:getcontentlength>${entry.size}</D:getcontentlength>
-        <D:getcontenttype>${escapeXml(entry.mimeType || "application/octet-stream")}</D:getcontenttype>`;
+  locks: WebDavLockRecord[];
+  deadProps: WebDavPropertyRecord[];
+}
 
-  return `  <D:response>
+function buildLivePropMap(entry: ResourcePropEntry): Map<string, string> {
+  const map = new Map<string, string>();
+  map.set("displayname", `<D:displayname>${escapeXml(entry.displayName)}</D:displayname>`);
+  map.set(
+    "resourcetype",
+    entry.isCollection ? "<D:resourcetype><D:collection/></D:resourcetype>" : "<D:resourcetype/>"
+  );
+  if (!entry.isCollection) {
+    map.set("getcontentlength", `<D:getcontentlength>${entry.size}</D:getcontentlength>`);
+    map.set(
+      "getcontenttype",
+      `<D:getcontenttype>${escapeXml(entry.mimeType || "application/octet-stream")}</D:getcontenttype>`
+    );
+  }
+  map.set("creationdate", `<D:creationdate>${escapeXml(new Date(entry.createdAt).toISOString())}</D:creationdate>`);
+  map.set("getlastmodified", `<D:getlastmodified>${escapeXml(new Date(entry.updatedAt).toUTCString())}</D:getlastmodified>`);
+  map.set("getetag", `<D:getetag>${escapeXml(entry.etag)}</D:getetag>`);
+  map.set(
+    "supportedlock",
+    `<D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock>`
+  );
+  map.set("lockdiscovery", renderLockDiscoveryXml(entry.locks));
+  return map;
+}
+
+function renderPropfindResponseXml(entry: ResourcePropEntry, query: PropfindQuery): string {
+  const liveProps = buildLivePropMap(entry);
+
+  if (query.kind === "propname") {
+    const names: string[] = [];
+    for (const k of liveProps.keys()) {
+      names.push(`        <D:${k}/>`);
+    }
+    for (const dp of entry.deadProps) {
+      names.push(`        ${renderEmptyPropTag(dp.namespace, dp.name)}`);
+    }
+    return `  <D:response>
     <D:href>${escapeXml(entry.href)}</D:href>
     <D:propstat>
       <D:prop>
-        <D:displayname>${escapeXml(entry.displayName)}</D:displayname>
-        ${resType}
-        ${fileProps}
-        <D:creationdate>${escapeXml(created)}</D:creationdate>
-        <D:getlastmodified>${escapeXml(lastMod)}</D:getlastmodified>
-        <D:getetag>${escapeXml(entry.etag)}</D:getetag>
-        <D:supportedlock>
-          <D:lockentry>
-            <D:lockscope><D:exclusive/></D:lockscope>
-            <D:locktype><D:write/></D:locktype>
-          </D:lockentry>
-        </D:supportedlock>
-        ${renderLockDiscoveryXml(entry.lock)}
+${names.join("\n")}
       </D:prop>
       <D:status>HTTP/1.1 200 OK</D:status>
     </D:propstat>
+  </D:response>`;
+  }
+
+  if (query.kind === "allprop") {
+    const propsXml: string[] = [];
+    for (const v of liveProps.values()) {
+      propsXml.push(`        ${v}`);
+    }
+    for (const dp of entry.deadProps) {
+      propsXml.push(`        ${renderValuePropTag(dp.namespace, dp.name, dp.valueXml)}`);
+    }
+    return `  <D:response>
+    <D:href>${escapeXml(entry.href)}</D:href>
+    <D:propstat>
+      <D:prop>
+${propsXml.join("\n")}
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>
+  </D:response>`;
+  }
+
+  // Selective <D:prop> query
+  const foundXml: string[] = [];
+  const missingXml: string[] = [];
+  const deadMap = new Map<string, WebDavPropertyRecord>();
+  for (const dp of entry.deadProps) {
+    deadMap.set(`${dp.namespace}\0${dp.name}`, dp);
+  }
+
+  for (const req of query.props) {
+    if (req.namespace === DAV_NS && liveProps.has(req.name)) {
+      foundXml.push(`        ${liveProps.get(req.name)!}`);
+      continue;
+    }
+    const dead = deadMap.get(`${req.namespace}\0${req.name}`);
+    if (dead) {
+      foundXml.push(`        ${renderValuePropTag(dead.namespace, dead.name, dead.valueXml)}`);
+      continue;
+    }
+    missingXml.push(`        ${renderEmptyPropTag(req.namespace, req.name)}`);
+  }
+
+  const propstats: string[] = [];
+  if (foundXml.length > 0) {
+    propstats.push(`    <D:propstat>
+      <D:prop>
+${foundXml.join("\n")}
+      </D:prop>
+      <D:status>HTTP/1.1 200 OK</D:status>
+    </D:propstat>`);
+  }
+  if (missingXml.length > 0) {
+    propstats.push(`    <D:propstat>
+      <D:prop>
+${missingXml.join("\n")}
+      </D:prop>
+      <D:status>HTTP/1.1 404 Not Found</D:status>
+    </D:propstat>`);
+  }
+
+  return `  <D:response>
+    <D:href>${escapeXml(entry.href)}</D:href>
+${propstats.join("\n")}
   </D:response>`;
 }
 
@@ -371,8 +750,6 @@ export function createWebDavRoutes(
   const handleDav = async (c: Context): Promise<Response> => {
     const method = c.req.method.toUpperCase();
 
-    // Unauthenticated OPTIONS preflight still needs auth for WebDAV clients to prompt credentials,
-    // except if client checks capabilities after auth; standard RFC 4918 allows requiring auth on /dav/*.
     const auth = authenticateWebDavBasic(c.req.header("authorization"), db);
     if (!auth) {
       return new Response("Unauthorized", {
@@ -406,18 +783,19 @@ export function createWebDavRoutes(
       return new Response("Bad WebDAV path", { status: 400 });
     }
 
-    const lockPath = normalizeLockPath(segments);
-    const checkLockConflict = (pathToCheck: string): Response | null => {
-      const activeLock = db.getActiveWebDavLock(user.id, pathToCheck);
-      if (!activeLock) return null;
-      const provided = extractIfTokens(c.req.header("if"));
-      if (provided.includes(activeLock.token)) {
-        return null;
-      }
-      return new Response("Locked", { status: 423 });
-    };
-
     const target = resolveDavTarget(db, user, tokenCanWrite, segments);
+
+    const checkLockConflict = (canonicalKey: string, ancestorKeys: string[]): Response | null => {
+      const affectingLocks = db.findAffectingWebDavLocks(canonicalKey, ancestorKeys);
+      if (affectingLocks.length === 0) return null;
+      const provided = new Set(extractIfTokens(c.req.header("if")));
+      for (const lock of affectingLocks) {
+        if (!provided.has(lock.token)) {
+          return new Response("Locked", { status: 423 });
+        }
+      }
+      return null;
+    };
 
     try {
       // --- PROPFIND ---
@@ -435,27 +813,76 @@ export function createWebDavRoutes(
           return new Response("Not Found", { status: 404 });
         }
 
+        const bodyText = await c.req.text().catch(() => "");
+        const query = parsePropfindBody(bodyText);
+
         const responses: string[] = [];
         const nowIso = new Date().toISOString();
 
+        const buildNodePropEntry = (
+          node: NodeRecord,
+          segs: string[],
+          displayName: string
+        ): ResourcePropEntry => ({
+          href: encodeHrefPath(segs, node.type === "folder"),
+          displayName,
+          isCollection: node.type === "folder",
+          size: node.size,
+          mimeType: node.mimeType,
+          createdAt: node.createdAt,
+          updatedAt: node.updatedAt,
+          etag: `"${node.id}-g${node.activeGeneration}-${node.size}-${Date.parse(node.updatedAt) || 0}"`,
+          locks: db.listActiveWebDavLocksForKey(`node:${node.id}`),
+          deadProps: db.listWebDavProperties(node.id),
+        });
+
         if (target.kind === "root") {
           responses.push(
-            renderPropfindResponseXml({
-              href: "/dav/",
-              displayName: user.username,
-              isCollection: true,
-              size: 0,
-              mimeType: "httpd/unix-directory",
-              createdAt: user.createdAt,
-              updatedAt: nowIso,
-              etag: `"root-${user.id}"`,
-              lock: db.getActiveWebDavLock(user.id, "/"),
-            })
+            renderPropfindResponseXml(
+              {
+                href: "/dav/",
+                displayName: user.username,
+                isCollection: true,
+                size: 0,
+                mimeType: "httpd/unix-directory",
+                createdAt: user.createdAt,
+                updatedAt: nowIso,
+                etag: `"root-${user.id}"`,
+                locks: db.listActiveWebDavLocksForKey(`root:${user.id}`),
+                deadProps: [],
+              },
+              query
+            )
           );
           if (depth === 1) {
-            // Virtual _Shared folder
             responses.push(
-              renderPropfindResponseXml({
+              renderPropfindResponseXml(
+                {
+                  href: encodeHrefPath([VIRTUAL_SHARED_DIR_NAME], true),
+                  displayName: VIRTUAL_SHARED_DIR_NAME,
+                  isCollection: true,
+                  size: 0,
+                  mimeType: "httpd/unix-directory",
+                  createdAt: user.createdAt,
+                  updatedAt: nowIso,
+                  etag: `"shared-root-${user.id}"`,
+                  locks: [],
+                  deadProps: [],
+                },
+                query
+              )
+            );
+            const children = db.listChildren(user.id, null);
+            for (const child of children) {
+              responses.push(
+                renderPropfindResponseXml(buildNodePropEntry(child, [child.name], child.name), query)
+              );
+            }
+          }
+        } else if (target.kind === "shared-root") {
+          responses.push(
+            renderPropfindResponseXml(
+              {
                 href: encodeHrefPath([VIRTUAL_SHARED_DIR_NAME], true),
                 displayName: VIRTUAL_SHARED_DIR_NAME,
                 isCollection: true,
@@ -464,92 +891,36 @@ export function createWebDavRoutes(
                 createdAt: user.createdAt,
                 updatedAt: nowIso,
                 etag: `"shared-root-${user.id}"`,
-                lock: null,
-              })
-            );
-            const children = db.listChildren(user.id, null);
-            for (const child of children) {
-              const childSegs = [child.name];
-              responses.push(
-                renderPropfindResponseXml({
-                  href: encodeHrefPath(childSegs, child.type === "folder"),
-                  displayName: child.name,
-                  isCollection: child.type === "folder",
-                  size: child.size,
-                  mimeType: child.mimeType,
-                  createdAt: child.createdAt,
-                  updatedAt: child.updatedAt,
-                  etag: `"${child.id}-${child.size}-${Date.parse(child.updatedAt) || 0}"`,
-                  lock: db.getActiveWebDavLock(user.id, normalizeLockPath(childSegs)),
-                })
-              );
-            }
-          }
-        } else if (target.kind === "shared-root") {
-          responses.push(
-            renderPropfindResponseXml({
-              href: encodeHrefPath([VIRTUAL_SHARED_DIR_NAME], true),
-              displayName: VIRTUAL_SHARED_DIR_NAME,
-              isCollection: true,
-              size: 0,
-              mimeType: "httpd/unix-directory",
-              createdAt: user.createdAt,
-              updatedAt: nowIso,
-              etag: `"shared-root-${user.id}"`,
-              lock: null,
-            })
+                locks: [],
+                deadProps: [],
+              },
+              query
+            )
           );
           if (depth === 1) {
             const mounts = buildSharedMountEntries(db, user.id);
             for (const m of mounts) {
-              const segs = [VIRTUAL_SHARED_DIR_NAME, m.displayName];
               responses.push(
-                renderPropfindResponseXml({
-                  href: encodeHrefPath(segs, m.node.type === "folder"),
-                  displayName: m.displayName,
-                  isCollection: m.node.type === "folder",
-                  size: m.node.size,
-                  mimeType: m.node.mimeType,
-                  createdAt: m.node.createdAt,
-                  updatedAt: m.node.updatedAt,
-                  etag: `"${m.node.id}-${m.node.size}-${Date.parse(m.node.updatedAt) || 0}"`,
-                  lock: db.getActiveWebDavLock(user.id, normalizeLockPath(segs)),
-                })
+                renderPropfindResponseXml(
+                  buildNodePropEntry(m.node, [VIRTUAL_SHARED_DIR_NAME, m.displayName], m.displayName),
+                  query
+                )
               );
             }
           }
         } else {
           const { node, displayName } = target;
-          const isCol = node.type === "folder";
           responses.push(
-            renderPropfindResponseXml({
-              href: encodeHrefPath(segments, isCol),
-              displayName,
-              isCollection: isCol,
-              size: node.size,
-              mimeType: node.mimeType,
-              createdAt: node.createdAt,
-              updatedAt: node.updatedAt,
-              etag: `"${node.id}-${node.size}-${Date.parse(node.updatedAt) || 0}"`,
-              lock: db.getActiveWebDavLock(user.id, lockPath),
-            })
+            renderPropfindResponseXml(buildNodePropEntry(node, segments, displayName), query)
           );
-          if (depth === 1 && isCol) {
+          if (depth === 1 && node.type === "folder") {
             const children = db.listChildren(node.ownerId, node.id);
             for (const child of children) {
-              const childSegs = [...segments, child.name];
               responses.push(
-                renderPropfindResponseXml({
-                  href: encodeHrefPath(childSegs, child.type === "folder"),
-                  displayName: child.name,
-                  isCollection: child.type === "folder",
-                  size: child.size,
-                  mimeType: child.mimeType,
-                  createdAt: child.createdAt,
-                  updatedAt: child.updatedAt,
-                  etag: `"${child.id}-${child.size}-${Date.parse(child.updatedAt) || 0}"`,
-                  lock: db.getActiveWebDavLock(user.id, normalizeLockPath(childSegs)),
-                })
+                renderPropfindResponseXml(
+                  buildNodePropEntry(child, [...segments, child.name], child.name),
+                  query
+                )
               );
             }
           }
@@ -580,6 +951,7 @@ export function createWebDavRoutes(
         const streamed = storage.streamFileContent(target.node, {
           rangeHeader: c.req.header("range"),
           headOnly: method === "HEAD",
+          forWebDav: true,
         });
         return new Response(streamed.body, {
           status: streamed.status,
@@ -589,24 +961,31 @@ export function createWebDavRoutes(
 
       // --- PUT ---
       if (method === "PUT") {
-        const locked = checkLockConflict(lockPath);
+        const locked = checkLockConflict(target.canonicalKey, target.ancestorKeys);
         if (locked) return locked;
 
         if (target.kind === "root" || target.kind === "shared-root") {
           return new Response("Method Not Allowed", { status: 405 });
         }
 
-        let parentId: string | null;
-        let leafName: string;
-        let canWrite: boolean;
+        const clHeader = c.req.header("content-length");
+        const contentLength = clHeader && /^\d+$/.test(clHeader) ? Number.parseInt(clHeader, 10) : null;
+        const contentType = c.req.header("content-type") || undefined;
 
+        let uploaded;
         if (target.kind === "node") {
           if (target.node.type === "folder") {
             return new Response("Cannot PUT over a collection", { status: 405 });
           }
-          parentId = target.node.parentId;
-          leafName = target.node.name;
-          canWrite = target.canWrite;
+          if (!target.canWrite) {
+            return new Response("Forbidden", { status: 403 });
+          }
+          // Overwrite by authorized node identity directly (works for both personal AND directly-shared files!)
+          uploaded = await fsService.overwriteExistingFileStream(user.id, target.node.id, {
+            mimeType: contentType,
+            contentLength,
+            stream: c.req.raw.body,
+          });
         } else {
           if (target.inSharedRoot) {
             return new Response("Cannot create files directly inside _Shared", { status: 403 });
@@ -614,27 +993,20 @@ export function createWebDavRoutes(
           if (target.parentOwnerId === null) {
             return new Response("Parent collection does not exist", { status: 409 });
           }
-          parentId = target.parentNode ? target.parentNode.id : null;
-          leafName = target.leafName;
-          canWrite = target.parentCanWrite;
+          if (!target.parentCanWrite) {
+            return new Response("Forbidden", { status: 403 });
+          }
+          uploaded = await fsService.uploadFileStream(user.id, {
+            parentId: target.parentNode ? target.parentNode.id : null,
+            name: target.leafName,
+            mimeType: contentType,
+            contentLength,
+            stream: c.req.raw.body,
+            overwrite: true,
+          });
+          // Migrate any pending null-resource lock to the newly created canonical node key
+          db.migratePendingWebDavLockToNode(target.canonicalKey, `node:${uploaded.node.id}`);
         }
-
-        if (!canWrite) {
-          return new Response("Forbidden", { status: 403 });
-        }
-
-        const clHeader = c.req.header("content-length");
-        const contentLength = clHeader && /^\d+$/.test(clHeader) ? Number.parseInt(clHeader, 10) : null;
-        const contentType = c.req.header("content-type") || undefined;
-
-        const uploaded = await fsService.uploadFileStream(user.id, {
-          parentId,
-          name: leafName,
-          mimeType: contentType,
-          contentLength,
-          stream: c.req.raw.body,
-          overwrite: true,
-        });
 
         db.addAuditLog({
           userId: user.id,
@@ -642,11 +1014,12 @@ export function createWebDavRoutes(
           action: "webdav.put",
           targetType: "file",
           targetId: uploaded.node.id,
-          detail: `${lockPath} (${uploaded.node.size} B)`,
+          detail: `/${segments.join("/")} (${uploaded.node.size} B)`,
           ip: getClientIp(c),
         });
 
-        const etag = `"${uploaded.node.id}-${uploaded.node.size}-${Date.parse(uploaded.node.updatedAt) || 0}"`;
+        const freshNode = db.getNode(uploaded.node.id)!;
+        const etag = `"${freshNode.id}-g${freshNode.activeGeneration}-${freshNode.size}-${Date.parse(freshNode.updatedAt) || 0}"`;
         return new Response(null, {
           status: uploaded.overwritten ? 204 : 201,
           headers: { ETag: etag },
@@ -655,6 +1028,9 @@ export function createWebDavRoutes(
 
       // --- MKCOL ---
       if (method === "MKCOL") {
+        const locked = checkLockConflict(target.canonicalKey, target.ancestorKeys);
+        if (locked) return locked;
+
         const clHeader = c.req.header("content-length");
         if (clHeader && Number.parseInt(clHeader, 10) > 0) {
           return new Response("Unsupported Media Type", { status: 415 });
@@ -677,13 +1053,14 @@ export function createWebDavRoutes(
           target.parentNode ? target.parentNode.id : null,
           target.leafName
         );
+        db.migratePendingWebDavLockToNode(target.canonicalKey, `node:${created.id}`);
         db.addAuditLog({
           userId: user.id,
           username: user.username,
           action: "webdav.mkcol",
           targetType: "folder",
           targetId: created.id,
-          detail: lockPath,
+          detail: `/${segments.join("/")}`,
           ip: getClientIp(c),
         });
         return new Response(null, { status: 201 });
@@ -691,7 +1068,7 @@ export function createWebDavRoutes(
 
       // --- DELETE ---
       if (method === "DELETE") {
-        const locked = checkLockConflict(lockPath);
+        const locked = checkLockConflict(target.canonicalKey, target.ancestorKeys);
         if (locked) return locked;
 
         if (target.kind === "missing") {
@@ -704,6 +1081,16 @@ export function createWebDavRoutes(
           return new Response("Forbidden", { status: 403 });
         }
 
+        // Also ensure no descendant inside a folder being deleted is locked without token
+        if (target.node.type === "folder") {
+          const descendants = db.getSubtreeNodes(target.node.id);
+          for (const d of descendants) {
+            if (d.id === target.node.id) continue;
+            const descLocked = checkLockConflict(`node:${d.id}`, []);
+            if (descLocked) return descLocked;
+          }
+        }
+
         fsService.trashNode(user.id, target.node.id);
         db.addAuditLog({
           userId: user.id,
@@ -711,7 +1098,7 @@ export function createWebDavRoutes(
           action: "webdav.delete",
           targetType: target.node.type,
           targetId: target.node.id,
-          detail: lockPath,
+          detail: `/${segments.join("/")}`,
           ip: getClientIp(c),
         });
         return new Response(null, { status: 204 });
@@ -733,20 +1120,25 @@ export function createWebDavRoutes(
         if (!destSegments || destSegments.length === 0) {
           return new Response("Invalid Destination header", { status: 400 });
         }
-        const destLockPath = normalizeLockPath(destSegments);
+
+        const dest = resolveDavTarget(db, user, tokenCanWrite, destSegments);
 
         if (method === "MOVE") {
-          const srcLocked = checkLockConflict(lockPath);
+          const srcLocked = checkLockConflict(target.canonicalKey, target.ancestorKeys);
           if (srcLocked) return srcLocked;
         }
-        const dstLocked = checkLockConflict(destLockPath);
+        const dstLocked = checkLockConflict(dest.canonicalKey, dest.ancestorKeys);
         if (dstLocked) return dstLocked;
 
         const overwrite = (c.req.header("overwrite") ?? "T").trim().toUpperCase() !== "F";
-        const dest = resolveDavTarget(db, user, tokenCanWrite, destSegments);
 
         if (dest.kind === "root" || dest.kind === "shared-root") {
           return new Response("Forbidden", { status: 403 });
+        }
+
+        // Reject identical source & destination cleanly (RFC 4918 §9.8.5 / §9.9.4 => 403 Forbidden)
+        if (dest.kind === "node" && dest.node.id === target.node.id) {
+          return new Response("Source and destination are identical", { status: 403 });
         }
 
         let targetParentId: string | null;
@@ -788,7 +1180,7 @@ export function createWebDavRoutes(
             action: "webdav.move",
             targetType: moved.node.type,
             targetId: moved.node.id,
-            detail: `${lockPath} -> ${destLockPath}`,
+            detail: `/${segments.join("/")} -> /${destSegments.join("/")}`,
             ip: getClientIp(c),
           });
           return new Response(null, { status: destExists || moved.overwritten ? 204 : 201 });
@@ -803,7 +1195,7 @@ export function createWebDavRoutes(
             action: "webdav.copy",
             targetType: copied.node.type,
             targetId: copied.node.id,
-            detail: `${lockPath} -> ${destLockPath}`,
+            detail: `/${segments.join("/")} -> /${destSegments.join("/")}`,
             ip: getClientIp(c),
           });
           return new Response(null, { status: destExists || copied.overwritten ? 204 : 201 });
@@ -815,33 +1207,53 @@ export function createWebDavRoutes(
         if (!tokenCanWrite) {
           return new Response("Forbidden", { status: 403 });
         }
-        if (target.kind === "shared-root" || (target.kind === "node" && !target.canWrite)) {
+        if (
+          target.kind === "shared-root" ||
+          (target.kind === "node" && !target.canWrite) ||
+          (target.kind === "missing" && (!target.parentCanWrite || target.parentOwnerId === null))
+        ) {
           return new Response("Forbidden", { status: 403 });
         }
 
         const timeoutSec = parseTimeoutSeconds(c.req.header("timeout"));
         const expiresAt = Date.now() + timeoutSec * 1000;
-        const depth = c.req.header("depth")?.trim() || "0";
+        const depthHeader = (c.req.header("depth") ?? "infinity").trim().toLowerCase();
+        const depth = depthHeader === "0" ? "0" : "infinity";
 
-        // Lock refresh via If header
+        // Lock refresh via If header: must match the target's canonicalKey!
         const ifTokens = extractIfTokens(c.req.header("if"));
-        if (ifTokens.length > 0) {
-          const refreshed = db.refreshWebDavLock(ifTokens[0]!, user.id, expiresAt);
-          if (refreshed) {
-            return xmlResponse(
-              `<D:prop xmlns:D="DAV:">${renderLockDiscoveryXml(refreshed)}</D:prop>`,
-              200,
-              { "Lock-Token": `<${refreshed.token}>` }
-            );
+        const bodyText = await c.req.text().catch(() => "");
+        if (ifTokens.length > 0 && bodyText.trim() === "") {
+          const refreshed = db.refreshWebDavLockForTarget(ifTokens[0]!, target.canonicalKey, expiresAt);
+          if (!refreshed) {
+            return new Response("Precondition Failed: lock token does not match target resource", {
+              status: 412,
+            });
           }
+          return xmlResponse(
+            `<D:prop xmlns:D="DAV:">${renderLockDiscoveryXml([refreshed])}</D:prop>`,
+            200,
+            { "Lock-Token": `<${refreshed.token}>` }
+          );
         }
 
-        const existing = db.getActiveWebDavLock(user.id, lockPath);
-        if (existing) {
+        // Check existing conflicting locks on target or ancestors
+        const existingLocks = db.findAffectingWebDavLocks(target.canonicalKey, target.ancestorKeys);
+        if (existingLocks.length > 0) {
           return new Response("Locked", { status: 423 });
         }
 
-        const bodyText = await c.req.text().catch(() => "");
+        // If locking a folder with depth=infinity, ensure no descendant has a conflicting lock
+        if (target.kind === "node" && target.node.type === "folder" && depth !== "0") {
+          const descendants = db.getSubtreeNodes(target.node.id);
+          for (const d of descendants) {
+            if (d.id === target.node.id) continue;
+            if (db.listActiveWebDavLocksForKey(`node:${d.id}`).length > 0) {
+              return new Response("Locked", { status: 423 });
+            }
+          }
+        }
+
         const ownerMatch = /<(?:[a-zA-Z0-9_-]+:)?owner[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?owner>/i.exec(
           bodyText
         );
@@ -855,8 +1267,8 @@ export function createWebDavRoutes(
         const token = `opaquelocktoken:${crypto.randomUUID()}`;
         const created = db.createWebDavLock({
           token,
-          nodePath: lockPath,
-          ownerId: user.id,
+          canonicalKey: target.canonicalKey,
+          principalId: user.id,
           scope: scopeVal,
           depth,
           ownerInfo,
@@ -864,7 +1276,7 @@ export function createWebDavRoutes(
         });
 
         return xmlResponse(
-          `<D:prop xmlns:D="DAV:">${renderLockDiscoveryXml(created)}</D:prop>`,
+          `<D:prop xmlns:D="DAV:">${renderLockDiscoveryXml([created])}</D:prop>`,
           200,
           { "Lock-Token": `<${created.token}>` }
         );
@@ -879,29 +1291,106 @@ export function createWebDavRoutes(
         if (!token) {
           return new Response("Missing Lock-Token header", { status: 400 });
         }
-        db.deleteWebDavLock(token, user.id);
+        const lock = db.getWebDavLockByToken(token);
+        if (!lock || lock.canonicalKey !== target.canonicalKey) {
+          return new Response("Lock token does not match target resource", { status: 409 });
+        }
+        if (lock.principalId !== user.id && user.role !== "admin") {
+          return new Response("Forbidden: lock owned by another principal", { status: 403 });
+        }
+        db.deleteWebDavLockForTarget(token, target.canonicalKey);
         return new Response(null, { status: 204 });
       }
 
-      // --- PROPPATCH ---
+      // --- PROPPATCH (RFC 4918 §9.2 Atomic Update & Persistence) ---
       if (method === "PROPPATCH") {
+        const locked = checkLockConflict(target.canonicalKey, target.ancestorKeys);
+        if (locked) return locked;
+
         if (!tokenCanWrite) {
           return new Response("Forbidden", { status: 403 });
         }
         if (target.kind === "missing") {
           return new Response("Not Found", { status: 404 });
         }
-        if (target.kind === "node" && !target.canWrite) {
+        if (target.kind !== "node" || !target.canWrite) {
           return new Response("Forbidden", { status: 403 });
         }
-        const isCol = target.kind !== "node" || target.node.type === "folder";
-        const href = encodeHrefPath(segments, isCol);
+
+        const bodyText = await c.req.text().catch(() => "");
+        const ops = parseProppatchBody(bodyText);
+        if (!ops) {
+          return new Response("Bad Request: malformed PROPPATCH XML", { status: 400 });
+        }
+
+        const href = encodeHrefPath(segments, target.node.type === "folder");
+
+        // Validate ALL operations upfront for atomicity (RFC 4918 §9.2)
+        const protectedOps = ops.filter(
+          (op) => op.namespace === DAV_NS && PROTECTED_LIVE_DAV_PROPS.has(op.name)
+        );
+        if (protectedOps.length > 0) {
+          const propstats: string[] = [];
+          const forbiddenTags = protectedOps
+            .map((op) => `        ${renderEmptyPropTag(op.namespace, op.name)}`)
+            .join("\n");
+          propstats.push(`    <D:propstat>
+      <D:prop>
+${forbiddenTags}
+      </D:prop>
+      <D:status>HTTP/1.1 403 Forbidden</D:status>
+      <D:error><D:cannot-modify-protected-property/></D:error>
+    </D:propstat>`);
+
+          const otherOps = ops.filter(
+            (op) => !(op.namespace === DAV_NS && PROTECTED_LIVE_DAV_PROPS.has(op.name))
+          );
+          if (otherOps.length > 0) {
+            const depTags = otherOps
+              .map((op) => `        ${renderEmptyPropTag(op.namespace, op.name)}`)
+              .join("\n");
+            propstats.push(`    <D:propstat>
+      <D:prop>
+${depTags}
+      </D:prop>
+      <D:status>HTTP/1.1 424 Failed Dependency</D:status>
+    </D:propstat>`);
+          }
+
+          return xmlResponse(
+            `<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>${escapeXml(href)}</D:href>
+${propstats.join("\n")}
+  </D:response>
+</D:multistatus>`,
+            207
+          );
+        }
+
+        // Apply all dead-property updates atomically in one SQLite transaction
+        db.transaction(() => {
+          for (const op of ops) {
+            if (op.action === "set") {
+              db.setWebDavProperty(target.node.id, op.namespace, op.name, op.valueXml);
+            } else {
+              db.removeWebDavProperty(target.node.id, op.namespace, op.name);
+            }
+          }
+        });
+
+        const okTags = ops
+          .map((op) => `        ${renderEmptyPropTag(op.namespace, op.name)}`)
+          .join("\n");
+
         return xmlResponse(
           `<D:multistatus xmlns:D="DAV:">
   <D:response>
     <D:href>${escapeXml(href)}</D:href>
     <D:propstat>
-      <D:prop/>
+      <D:prop>
+${okTags}
+      </D:prop>
       <D:status>HTTP/1.1 200 OK</D:status>
     </D:propstat>
   </D:response>

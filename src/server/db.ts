@@ -79,15 +79,19 @@ export interface NodeRecord {
   chunkSize: number;
   totalChunks: number;
   noncePrefix: string | null;
+  activeGeneration: number;
   status: NodeStatus;
   trashedAt: string | null;
+  trashBatchId: string | null;
   createdAt: string;
   updatedAt: string;
 }
 
 export interface ChunkRecord {
   nodeId: string;
+  generation: number;
   chunkIndex: number;
+  byteOffset: number;
   messageId: string;
   webhookId: string | null;
   webhookUrlEnc: string;
@@ -95,6 +99,15 @@ export interface ChunkRecord {
   ciphertextSize: number;
   cdnUrl: string | null;
   cdnExpiresAt: number | null;
+}
+
+export interface PendingDiscordDeleteRecord {
+  id: number;
+  messageId: string;
+  webhookUrlEnc: string;
+  attempts: number;
+  lastError: string | null;
+  createdAt: string;
 }
 
 export interface ShareRecord {
@@ -119,13 +132,20 @@ export interface PublicLinkRecord {
 
 export interface WebDavLockRecord {
   token: string;
-  nodePath: string;
-  ownerId: string;
+  canonicalKey: string;
+  principalId: string;
   scope: string;
   depth: string;
   ownerInfo: string | null;
   expiresAt: number;
   createdAt: string;
+}
+
+export interface WebDavPropertyRecord {
+  nodeId: string;
+  namespace: string;
+  name: string;
+  valueXml: string;
 }
 
 const WEBHOOK_SECRET_CTX = "webhook_url";
@@ -172,8 +192,10 @@ function toNodeRecord(row: Record<string, unknown>): NodeRecord {
     chunkSize: Number(row.chunk_size),
     totalChunks: Number(row.total_chunks),
     noncePrefix: row.nonce_prefix ? String(row.nonce_prefix) : null,
+    activeGeneration: Number(row.active_generation ?? 1),
     status: row.status as NodeStatus,
     trashedAt: row.trashed_at ? String(row.trashed_at) : null,
+    trashBatchId: row.trash_batch_id ? String(row.trash_batch_id) : null,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
@@ -200,7 +222,9 @@ export function toNodeDto(node: NodeRecord, extra?: Partial<NodeDto>): NodeDto {
 function toChunkRecord(row: Record<string, unknown>): ChunkRecord {
   return {
     nodeId: String(row.node_id),
+    generation: Number(row.generation ?? 1),
     chunkIndex: Number(row.chunk_index),
+    byteOffset: Number(row.byte_offset ?? 0),
     messageId: String(row.message_id),
     webhookId: row.webhook_id ? String(row.webhook_id) : null,
     webhookUrlEnc: String(row.webhook_url_enc),
@@ -211,6 +235,19 @@ function toChunkRecord(row: Record<string, unknown>): ChunkRecord {
       row.cdn_expires_at === null || row.cdn_expires_at === undefined
         ? null
         : Number(row.cdn_expires_at),
+  };
+}
+
+function toWebDavLockRecord(row: Record<string, unknown>): WebDavLockRecord {
+  return {
+    token: String(row.token),
+    canonicalKey: String(row.canonical_key),
+    principalId: String(row.principal_id),
+    scope: String(row.scope),
+    depth: String(row.depth),
+    ownerInfo: row.owner_info ? String(row.owner_info) : null,
+    expiresAt: Number(row.expires_at),
+    createdAt: String(row.created_at),
   };
 }
 
@@ -242,8 +279,10 @@ export interface VaultDbOptions {
 export class VaultDb {
   private readonly db: DatabaseSync;
   private readonly masterKey: Buffer;
+  private readonly dbPath: string;
 
   constructor(dbPath: string, masterKey: Buffer, options: VaultDbOptions = {}) {
+    this.dbPath = dbPath;
     if (dbPath !== ":memory:") {
       const parentDir = path.dirname(path.resolve(dbPath));
       fs.mkdirSync(parentDir, { recursive: true });
@@ -257,7 +296,6 @@ export class VaultDb {
   }
 
   private migrate(options: VaultDbOptions): void {
-    // Cleanly drop legacy POC tables if migrating an existing POC sqlite file
     const existingTables = new Set(
       (
         this.db
@@ -265,8 +303,14 @@ export class VaultDb {
           .all() as unknown as Array<{ name: string }>
       ).map((r) => r.name)
     );
+
+    // NEVER auto-drop legacy POC tables; refuse safely to prevent destroying user metadata/Discord references
     if (existingTables.has("files") && !existingTables.has("users")) {
-      this.db.exec(`DROP TABLE IF EXISTS chunks; DROP TABLE IF EXISTS files;`);
+      this.db.close();
+      throw new Error(
+        `Incompatible legacy DiscordVault POC database detected at "${this.dbPath}". ` +
+          `Back up the existing database and configure a separate DB_PATH (e.g. ./data/vault-v2.sqlite) before starting DiscordVault.`
+      );
     }
 
     this.db.exec(`
@@ -337,8 +381,10 @@ export class VaultDb {
         chunk_size INTEGER NOT NULL DEFAULT 0,
         total_chunks INTEGER NOT NULL DEFAULT 0,
         nonce_prefix TEXT,
+        active_generation INTEGER NOT NULL DEFAULT 1,
         status TEXT NOT NULL DEFAULT 'ready' CHECK(status IN ('uploading', 'ready')),
         trashed_at TEXT,
+        trash_batch_id TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -351,7 +397,9 @@ export class VaultDb {
 
       CREATE TABLE IF NOT EXISTS chunks (
         node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+        generation INTEGER NOT NULL DEFAULT 1,
         chunk_index INTEGER NOT NULL,
+        byte_offset INTEGER NOT NULL DEFAULT 0,
         message_id TEXT NOT NULL,
         webhook_id TEXT REFERENCES webhooks(id) ON DELETE SET NULL,
         webhook_url_enc TEXT NOT NULL,
@@ -359,7 +407,18 @@ export class VaultDb {
         ciphertext_size INTEGER NOT NULL,
         cdn_url TEXT,
         cdn_expires_at INTEGER,
-        PRIMARY KEY (node_id, chunk_index)
+        PRIMARY KEY (node_id, generation, chunk_index)
+      );
+      CREATE INDEX IF NOT EXISTS idx_chunks_node_gen_offset
+        ON chunks(node_id, generation, byte_offset);
+
+      CREATE TABLE IF NOT EXISTS pending_discord_deletes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        message_id TEXT NOT NULL,
+        webhook_url_enc TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        created_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS shares (
@@ -388,15 +447,23 @@ export class VaultDb {
 
       CREATE TABLE IF NOT EXISTS webdav_locks (
         token TEXT PRIMARY KEY,
-        node_path TEXT NOT NULL,
-        owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        canonical_key TEXT NOT NULL,
+        principal_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         scope TEXT NOT NULL DEFAULT 'exclusive',
         depth TEXT NOT NULL DEFAULT '0',
         owner_info TEXT,
         expires_at INTEGER NOT NULL,
         created_at TEXT NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS idx_webdav_locks_path ON webdav_locks(owner_id, node_path);
+      CREATE INDEX IF NOT EXISTS idx_webdav_locks_key ON webdav_locks(canonical_key);
+
+      CREATE TABLE IF NOT EXISTS webdav_properties (
+        node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+        namespace TEXT NOT NULL,
+        name TEXT NOT NULL,
+        value_xml TEXT NOT NULL,
+        PRIMARY KEY (node_id, namespace, name)
+      );
 
       CREATE TABLE IF NOT EXISTS audit_logs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -413,7 +480,7 @@ export class VaultDb {
     `);
 
     this.db
-      .prepare(`INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', '2')`)
+      .prepare(`INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', '3')`)
       .run();
 
     const defaultSettings: Record<string, string> = {
@@ -583,12 +650,6 @@ export class VaultDb {
     const total = Number(row.total);
     this.db.prepare(`UPDATE users SET used_bytes = ? WHERE id = ?`).run(total, userId);
     return total;
-  }
-
-  adjustUserUsage(userId: string, deltaBytes: number): void {
-    this.db
-      .prepare(`UPDATE users SET used_bytes = MAX(0, used_bytes + ?) WHERE id = ?`)
-      .run(deltaBytes, userId);
   }
 
   // --- Sessions ---
@@ -859,6 +920,7 @@ export class VaultDb {
     chunkSize?: number;
     totalChunks?: number;
     noncePrefix?: string | null;
+    activeGeneration?: number;
     status?: NodeStatus;
   }): NodeRecord {
     const id = input.id ?? crypto.randomUUID();
@@ -867,8 +929,8 @@ export class VaultDb {
       .prepare(
         `INSERT INTO nodes (
           id, owner_id, parent_id, name, type, mime_type, size,
-          chunk_size, total_chunks, nonce_prefix, status, trashed_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`
+          chunk_size, total_chunks, nonce_prefix, active_generation, status, trashed_at, trash_batch_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`
       )
       .run(
         id,
@@ -881,6 +943,7 @@ export class VaultDb {
         input.chunkSize ?? 0,
         input.totalChunks ?? 0,
         input.noncePrefix ?? null,
+        input.activeGeneration ?? 1,
         input.status ?? "ready",
         now,
         now
@@ -980,12 +1043,17 @@ export class VaultDb {
   }
 
   listTrashedRoots(ownerId: string): NodeRecord[] {
-    // Only return nodes whose parent is NOT also trashed (top-level trashed items)
+    // Return top-level trashed items AND any independently trashed children (different trash_batch_id from parent)
     const rows = this.db
       .prepare(
         `SELECT n.* FROM nodes n
          LEFT JOIN nodes p ON n.parent_id = p.id
-         WHERE n.owner_id = ? AND n.trashed_at IS NOT NULL AND (n.parent_id IS NULL OR p.trashed_at IS NULL)
+         WHERE n.owner_id = ? AND n.trashed_at IS NOT NULL
+           AND (
+             n.parent_id IS NULL
+             OR p.trashed_at IS NULL
+             OR COALESCE(n.trash_batch_id, '') != COALESCE(p.trash_batch_id, '')
+           )
          ORDER BY n.trashed_at DESC`
       )
       .all(ownerId) as unknown as Array<Record<string, unknown>>;
@@ -1022,35 +1090,78 @@ export class VaultDb {
 
   finalizeFileNode(
     nodeId: string,
-    update: { size: number; chunkSize: number; totalChunks: number; mimeType?: string }
-  ): NodeRecord | null {
-    const now = new Date().toISOString();
-    if (update.mimeType) {
-      this.db
-        .prepare(
-          `UPDATE nodes SET size = ?, chunk_size = ?, total_chunks = ?, mime_type = ?, status = 'ready', updated_at = ? WHERE id = ?`
-        )
-        .run(update.size, update.chunkSize, update.totalChunks, update.mimeType, now, nodeId);
-    } else {
-      this.db
-        .prepare(
-          `UPDATE nodes SET size = ?, chunk_size = ?, total_chunks = ?, status = 'ready', updated_at = ? WHERE id = ?`
-        )
-        .run(update.size, update.chunkSize, update.totalChunks, now, nodeId);
+    update: {
+      size: number;
+      chunkSize: number;
+      totalChunks: number;
+      mimeType?: string;
+      noncePrefix?: string;
+      activeGeneration?: number;
     }
-    return this.getNode(nodeId);
-  }
-
-  updateNodeMetadata(
-    nodeId: string,
-    patch: { name?: string; parentId?: string | null; mimeType?: string }
   ): NodeRecord | null {
     const existing = this.getNode(nodeId);
     if (!existing) return null;
     const now = new Date().toISOString();
     this.db
-      .prepare(`UPDATE nodes SET name = ?, parent_id = ?, mime_type = ?, updated_at = ? WHERE id = ?`)
+      .prepare(
+        `UPDATE nodes
+         SET size = ?, chunk_size = ?, total_chunks = ?, mime_type = ?,
+             nonce_prefix = ?, active_generation = ?, status = 'ready', updated_at = ?
+         WHERE id = ?`
+      )
       .run(
+        update.size,
+        update.chunkSize,
+        update.totalChunks,
+        update.mimeType ?? existing.mimeType,
+        update.noncePrefix ?? existing.noncePrefix,
+        update.activeGeneration ?? existing.activeGeneration,
+        now,
+        nodeId
+      );
+    return this.getNode(nodeId);
+  }
+
+  updateStagingFileMetadata(
+    nodeId: string,
+    update: { size: number; chunkSize: number; totalChunks: number }
+  ): void {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE nodes SET size = ?, chunk_size = ?, total_chunks = ?, updated_at = ? WHERE id = ?`
+      )
+      .run(update.size, update.chunkSize, update.totalChunks, now, nodeId);
+  }
+
+  markSubtreeReady(rootId: string): number {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `WITH RECURSIVE tree(id) AS (
+           SELECT id FROM nodes WHERE id = ?
+           UNION ALL
+           SELECT n.id FROM nodes n INNER JOIN tree t ON n.parent_id = t.id
+         )
+         UPDATE nodes SET status = 'ready', updated_at = ? WHERE id IN (SELECT id FROM tree)`
+      )
+      .run(rootId, now);
+    return Number(res.changes);
+  }
+
+  updateNodeMetadata(
+    nodeId: string,
+    patch: { name?: string; parentId?: string | null; mimeType?: string; ownerId?: string }
+  ): NodeRecord | null {
+    const existing = this.getNode(nodeId);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `UPDATE nodes SET owner_id = ?, name = ?, parent_id = ?, mime_type = ?, updated_at = ? WHERE id = ?`
+      )
+      .run(
+        patch.ownerId ?? existing.ownerId,
         patch.name ?? existing.name,
         patch.parentId !== undefined ? patch.parentId : existing.parentId,
         patch.mimeType ?? existing.mimeType,
@@ -1060,8 +1171,9 @@ export class VaultDb {
     return this.getNode(nodeId);
   }
 
-  markSubtreeTrashed(rootId: string, trashedAt: string | null): number {
+  markSubtreeTrashed(rootId: string, trashedAt: string, trashBatchId: string): number {
     const now = new Date().toISOString();
+    // Preserve already-trashed descendants' own trashed_at and trash_batch_id!
     const res = this.db
       .prepare(
         `WITH RECURSIVE tree(id) AS (
@@ -1069,9 +1181,34 @@ export class VaultDb {
            UNION ALL
            SELECT n.id FROM nodes n INNER JOIN tree t ON n.parent_id = t.id
          )
-         UPDATE nodes SET trashed_at = ?, updated_at = ? WHERE id IN (SELECT id FROM tree)`
+         UPDATE nodes
+         SET trashed_at = ?, trash_batch_id = ?, updated_at = ?
+         WHERE id IN (SELECT id FROM tree) AND trashed_at IS NULL`
       )
-      .run(rootId, trashedAt, now);
+      .run(rootId, trashedAt, trashBatchId, now);
+    return Number(res.changes);
+  }
+
+  restoreSubtreeByBatch(rootId: string, trashBatchId: string | null): number {
+    const now = new Date().toISOString();
+    if (!trashBatchId) {
+      const res = this.db
+        .prepare(`UPDATE nodes SET trashed_at = NULL, trash_batch_id = NULL, updated_at = ? WHERE id = ?`)
+        .run(now, rootId);
+      return Number(res.changes);
+    }
+    const res = this.db
+      .prepare(
+        `WITH RECURSIVE tree(id) AS (
+           SELECT id FROM nodes WHERE id = ?
+           UNION ALL
+           SELECT n.id FROM nodes n INNER JOIN tree t ON n.parent_id = t.id
+         )
+         UPDATE nodes
+         SET trashed_at = NULL, trash_batch_id = NULL, updated_at = ?
+         WHERE id IN (SELECT id FROM tree) AND trash_batch_id = ?`
+      )
+      .run(rootId, now, trashBatchId);
     return Number(res.changes);
   }
 
@@ -1081,8 +1218,14 @@ export class VaultDb {
   }
 
   listOrphanUploadingNodes(olderThanIso: string): NodeRecord[] {
+    // Only top-level uploading roots so deleting cascades cleanly
     const rows = this.db
-      .prepare(`SELECT * FROM nodes WHERE status = 'uploading' AND updated_at <= ?`)
+      .prepare(
+        `SELECT n.* FROM nodes n
+         LEFT JOIN nodes p ON n.parent_id = p.id
+         WHERE n.status = 'uploading' AND n.updated_at <= ?
+           AND (n.parent_id IS NULL OR p.status != 'uploading')`
+      )
       .all(olderThanIso) as unknown as Array<Record<string, unknown>>;
     return rows.map(toNodeRecord);
   }
@@ -1093,7 +1236,11 @@ export class VaultDb {
         `SELECT n.* FROM nodes n
          LEFT JOIN nodes p ON n.parent_id = p.id
          WHERE n.trashed_at IS NOT NULL AND n.trashed_at <= ?
-           AND (n.parent_id IS NULL OR p.trashed_at IS NULL)`
+           AND (
+             n.parent_id IS NULL
+             OR p.trashed_at IS NULL
+             OR COALESCE(n.trash_batch_id, '') != COALESCE(p.trash_batch_id, '')
+           )`
       )
       .all(olderThanIso) as unknown as Array<Record<string, unknown>>;
     return rows.map(toNodeRecord);
@@ -1102,7 +1249,9 @@ export class VaultDb {
   // --- Chunks ---
   upsertChunk(input: {
     nodeId: string;
+    generation: number;
     chunkIndex: number;
+    byteOffset: number;
     messageId: string;
     webhookId: string | null;
     webhookUrl: string;
@@ -1115,10 +1264,11 @@ export class VaultDb {
     this.db
       .prepare(
         `INSERT INTO chunks (
-          node_id, chunk_index, message_id, webhook_id, webhook_url_enc,
+          node_id, generation, chunk_index, byte_offset, message_id, webhook_id, webhook_url_enc,
           plaintext_size, ciphertext_size, cdn_url, cdn_expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(node_id, chunk_index) DO UPDATE SET
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(node_id, generation, chunk_index) DO UPDATE SET
+          byte_offset = excluded.byte_offset,
           message_id = excluded.message_id,
           webhook_id = excluded.webhook_id,
           webhook_url_enc = excluded.webhook_url_enc,
@@ -1129,7 +1279,9 @@ export class VaultDb {
       )
       .run(
         input.nodeId,
+        input.generation,
         input.chunkIndex,
+        input.byteOffset,
         input.messageId,
         input.webhookId,
         urlEnc,
@@ -1144,17 +1296,63 @@ export class VaultDb {
     return decryptSecret(this.masterKey, chunk.webhookUrlEnc, CHUNK_WEBHOOK_SECRET_CTX);
   }
 
-  getChunk(nodeId: string, chunkIndex: number): ChunkRecord | null {
+  decryptPendingDeleteWebhookUrl(rec: PendingDiscordDeleteRecord): string {
+    return decryptSecret(this.masterKey, rec.webhookUrlEnc, CHUNK_WEBHOOK_SECRET_CTX);
+  }
+
+  getChunk(nodeId: string, generation: number, chunkIndex: number): ChunkRecord | null {
     const row = this.db
-      .prepare(`SELECT * FROM chunks WHERE node_id = ? AND chunk_index = ?`)
-      .get(nodeId, chunkIndex) as Record<string, unknown> | undefined;
+      .prepare(`SELECT * FROM chunks WHERE node_id = ? AND generation = ? AND chunk_index = ?`)
+      .get(nodeId, generation, chunkIndex) as Record<string, unknown> | undefined;
     return row ? toChunkRecord(row) : null;
   }
 
-  listChunks(nodeId: string): ChunkRecord[] {
+  listChunks(nodeId: string, generation?: number): ChunkRecord[] {
+    const rows = (
+      generation !== undefined
+        ? this.db
+            .prepare(`SELECT * FROM chunks WHERE node_id = ? AND generation = ? ORDER BY chunk_index ASC`)
+            .all(nodeId, generation)
+        : this.db
+            .prepare(`SELECT * FROM chunks WHERE node_id = ? ORDER BY generation ASC, chunk_index ASC`)
+            .all(nodeId)
+    ) as unknown as Array<Record<string, unknown>>;
+    return rows.map(toChunkRecord);
+  }
+
+  /**
+   * Indexed byte-range chunk lookup using (node_id, generation, byte_offset).
+   * Returns only chunks overlapping [rangeStart, rangeEndInclusive] without loading the full chunk list.
+   */
+  listChunksInByteRange(
+    nodeId: string,
+    generation: number,
+    rangeStart: number,
+    rangeEndInclusive: number
+  ): ChunkRecord[] {
+    // First find the starting byte_offset <= rangeStart (O(log N) via index DESC LIMIT 1)
+    const firstRow = this.db
+      .prepare(
+        `SELECT byte_offset FROM chunks
+         WHERE node_id = ? AND generation = ? AND byte_offset <= ?
+         ORDER BY byte_offset DESC LIMIT 1`
+      )
+      .get(nodeId, generation, rangeStart) as { byte_offset: number } | undefined;
+
+    if (!firstRow) {
+      return [];
+    }
+
     const rows = this.db
-      .prepare(`SELECT * FROM chunks WHERE node_id = ? ORDER BY chunk_index ASC`)
-      .all(nodeId) as unknown as Array<Record<string, unknown>>;
+      .prepare(
+        `SELECT * FROM chunks
+         WHERE node_id = ? AND generation = ?
+           AND byte_offset >= ? AND byte_offset <= ?
+         ORDER BY byte_offset ASC`
+      )
+      .all(nodeId, generation, Number(firstRow.byte_offset), rangeEndInclusive) as unknown as Array<
+      Record<string, unknown>
+    >;
     return rows.map(toChunkRecord);
   }
 
@@ -1162,19 +1360,84 @@ export class VaultDb {
     if (nodeIds.length === 0) return [];
     const placeholders = nodeIds.map(() => "?").join(",");
     const rows = this.db
-      .prepare(`SELECT * FROM chunks WHERE node_id IN (${placeholders}) ORDER BY node_id, chunk_index ASC`)
+      .prepare(
+        `SELECT * FROM chunks WHERE node_id IN (${placeholders}) ORDER BY node_id, generation, chunk_index ASC`
+      )
       .all(...nodeIds) as unknown as Array<Record<string, unknown>>;
     return rows.map(toChunkRecord);
   }
 
-  updateChunkCdnUrl(nodeId: string, chunkIndex: number, cdnUrl: string, cdnExpiresAt: number | null): void {
+  updateChunkCdnUrl(
+    nodeId: string,
+    generation: number,
+    chunkIndex: number,
+    cdnUrl: string,
+    cdnExpiresAt: number | null
+  ): void {
     this.db
-      .prepare(`UPDATE chunks SET cdn_url = ?, cdn_expires_at = ? WHERE node_id = ? AND chunk_index = ?`)
-      .run(cdnUrl, cdnExpiresAt, nodeId, chunkIndex);
+      .prepare(
+        `UPDATE chunks SET cdn_url = ?, cdn_expires_at = ? WHERE node_id = ? AND generation = ? AND chunk_index = ?`
+      )
+      .run(cdnUrl, cdnExpiresAt, nodeId, generation, chunkIndex);
   }
 
-  deleteChunksForNode(nodeId: string): void {
-    this.db.prepare(`DELETE FROM chunks WHERE node_id = ?`).run(nodeId);
+  deleteChunksForGeneration(nodeId: string, generation: number): void {
+    this.db
+      .prepare(`DELETE FROM chunks WHERE node_id = ? AND generation = ?`)
+      .run(nodeId, generation);
+  }
+
+  deleteChunksExceptGeneration(nodeId: string, keepGeneration: number): ChunkRecord[] {
+    const oldRows = this.db
+      .prepare(`SELECT * FROM chunks WHERE node_id = ? AND generation != ?`)
+      .all(nodeId, keepGeneration) as unknown as Array<Record<string, unknown>>;
+    const oldChunks = oldRows.map(toChunkRecord);
+    if (oldChunks.length > 0) {
+      this.db
+        .prepare(`DELETE FROM chunks WHERE node_id = ? AND generation != ?`)
+        .run(nodeId, keepGeneration);
+    }
+    return oldChunks;
+  }
+
+  // --- Pending Discord Deletes (Durable Retry Queue) ---
+  enqueuePendingDiscordDeletes(chunks: Array<{ messageId: string; webhookUrlEnc: string }>): number {
+    if (chunks.length === 0) return 0;
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `INSERT INTO pending_discord_deletes (message_id, webhook_url_enc, attempts, created_at)
+       VALUES (?, ?, 0, ?)`
+    );
+    for (const c of chunks) {
+      stmt.run(c.messageId, c.webhookUrlEnc, now);
+    }
+    return chunks.length;
+  }
+
+  listPendingDiscordDeletes(limit = 200): PendingDiscordDeleteRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM pending_discord_deletes ORDER BY id ASC LIMIT ?`)
+      .all(limit) as unknown as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      messageId: String(r.message_id),
+      webhookUrlEnc: String(r.webhook_url_enc),
+      attempts: Number(r.attempts),
+      lastError: r.last_error ? String(r.last_error) : null,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  removePendingDiscordDelete(id: number): void {
+    this.db.prepare(`DELETE FROM pending_discord_deletes WHERE id = ?`).run(id);
+  }
+
+  markPendingDiscordDeleteAttemptFailed(id: number, errorMsg: string): void {
+    this.db
+      .prepare(
+        `UPDATE pending_discord_deletes SET attempts = attempts + 1, last_error = ? WHERE id = ?`
+      )
+      .run(redactWebhookSecrets(errorMsg).slice(0, 500), id);
   }
 
   // --- Internal Shares ---
@@ -1183,38 +1446,52 @@ export class VaultDb {
     ownerId: string;
     targetUserId: string;
     permission: SharePermission;
-  }): ShareRecord {
+  }): InternalShareDto {
     const existing = this.db
       .prepare(`SELECT * FROM shares WHERE node_id = ? AND target_user_id = ?`)
       .get(input.nodeId, input.targetUserId) as Record<string, unknown> | undefined;
+    let shareId: string;
     if (existing) {
+      shareId = String(existing.id);
       this.db
         .prepare(`UPDATE shares SET permission = ? WHERE id = ?`)
-        .run(input.permission, String(existing.id));
-      return {
-        id: String(existing.id),
-        nodeId: input.nodeId,
-        ownerId: input.ownerId,
-        targetUserId: input.targetUserId,
-        permission: input.permission,
-        createdAt: String(existing.created_at),
-      };
+        .run(input.permission, shareId);
+    } else {
+      shareId = crypto.randomUUID();
+      const now = new Date().toISOString();
+      this.db
+        .prepare(
+          `INSERT INTO shares (id, node_id, owner_id, target_user_id, permission, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        )
+        .run(shareId, input.nodeId, input.ownerId, input.targetUserId, input.permission, now);
     }
-    const id = crypto.randomUUID();
-    const now = new Date().toISOString();
-    this.db
+    const row = this.db
       .prepare(
-        `INSERT INTO shares (id, node_id, owner_id, target_user_id, permission, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
+        `SELECT s.id, s.node_id, n.name AS node_name, n.type AS node_type, n.size AS node_size, n.mime_type AS node_mime_type,
+                s.owner_id, ou.username AS owner_username,
+                s.target_user_id, tu.username AS target_username,
+                s.permission, s.created_at
+         FROM shares s
+         JOIN nodes n ON n.id = s.node_id
+         JOIN users ou ON ou.id = s.owner_id
+         JOIN users tu ON tu.id = s.target_user_id
+         WHERE s.id = ?`
       )
-      .run(id, input.nodeId, input.ownerId, input.targetUserId, input.permission, now);
+      .get(shareId) as Record<string, unknown>;
     return {
-      id,
-      nodeId: input.nodeId,
-      ownerId: input.ownerId,
-      targetUserId: input.targetUserId,
-      permission: input.permission,
-      createdAt: now,
+      id: String(row.id),
+      nodeId: String(row.node_id),
+      nodeName: String(row.node_name),
+      nodeType: row.node_type as NodeType,
+      nodeSize: Number(row.node_size),
+      nodeMimeType: String(row.node_mime_type),
+      ownerId: String(row.owner_id),
+      ownerUsername: String(row.owner_username),
+      targetUserId: String(row.target_user_id),
+      targetUsername: String(row.target_username),
+      permission: row.permission as SharePermission,
+      createdAt: String(row.created_at),
     };
   }
 
@@ -1236,7 +1513,6 @@ export class VaultDb {
   findShareForUserOnNodes(targetUserId: string, nodeIds: string[]): ShareRecord | null {
     if (nodeIds.length === 0) return null;
     const placeholders = nodeIds.map(() => "?").join(",");
-    // Prefer 'write' if multiple ancestor shares exist
     const row = this.db
       .prepare(
         `SELECT * FROM shares WHERE target_user_id = ? AND node_id IN (${placeholders})
@@ -1418,11 +1694,15 @@ export class VaultDb {
     return Number(res.changes) > 0;
   }
 
-  // --- WebDAV Locks ---
+  // --- WebDAV Locks (Canonical Resource-Scoped Across Principals) ---
+  purgeExpiredWebDavLocks(now = Date.now()): void {
+    this.db.prepare(`DELETE FROM webdav_locks WHERE expires_at <= ?`).run(now);
+  }
+
   createWebDavLock(input: {
     token: string;
-    nodePath: string;
-    ownerId: string;
+    canonicalKey: string;
+    principalId: string;
     scope: string;
     depth: string;
     ownerInfo: string | null;
@@ -1431,13 +1711,13 @@ export class VaultDb {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT OR REPLACE INTO webdav_locks (token, node_path, owner_id, scope, depth, owner_info, expires_at, created_at)
+        `INSERT OR REPLACE INTO webdav_locks (token, canonical_key, principal_id, scope, depth, owner_info, expires_at, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         input.token,
-        input.nodePath,
-        input.ownerId,
+        input.canonicalKey,
+        input.principalId,
         input.scope,
         input.depth,
         input.ownerInfo,
@@ -1447,53 +1727,107 @@ export class VaultDb {
     return { ...input, createdAt: now };
   }
 
-  getActiveWebDavLock(ownerId: string, nodePath: string): WebDavLockRecord | null {
+  listActiveWebDavLocksForKey(canonicalKey: string): WebDavLockRecord[] {
     const now = Date.now();
-    this.db.prepare(`DELETE FROM webdav_locks WHERE expires_at <= ?`).run(now);
+    this.purgeExpiredWebDavLocks(now);
+    const rows = this.db
+      .prepare(`SELECT * FROM webdav_locks WHERE canonical_key = ? AND expires_at > ?`)
+      .all(canonicalKey, now) as unknown as Array<Record<string, unknown>>;
+    return rows.map(toWebDavLockRecord);
+  }
+
+  /**
+   * Returns all active locks affecting a target resource:
+   * - Any lock directly on `targetKey`
+   * - Any lock with `depth != '0'` (i.e. `infinity`) on any key in `ancestorKeys`
+   */
+  findAffectingWebDavLocks(targetKey: string, ancestorKeys: string[]): WebDavLockRecord[] {
+    const now = Date.now();
+    this.purgeExpiredWebDavLocks(now);
+
+    const directRows = this.db
+      .prepare(`SELECT * FROM webdav_locks WHERE canonical_key = ? AND expires_at > ?`)
+      .all(targetKey, now) as unknown as Array<Record<string, unknown>>;
+    const results = directRows.map(toWebDavLockRecord);
+
+    if (ancestorKeys.length > 0) {
+      const placeholders = ancestorKeys.map(() => "?").join(",");
+      const ancRows = this.db
+        .prepare(
+          `SELECT * FROM webdav_locks
+           WHERE canonical_key IN (${placeholders}) AND LOWER(depth) != '0' AND expires_at > ?`
+        )
+        .all(...ancestorKeys, now) as unknown as Array<Record<string, unknown>>;
+      for (const r of ancRows) {
+        results.push(toWebDavLockRecord(r));
+      }
+    }
+    return results;
+  }
+
+  getWebDavLockByToken(token: string): WebDavLockRecord | null {
+    const now = Date.now();
+    this.purgeExpiredWebDavLocks(now);
     const row = this.db
-      .prepare(
-        `SELECT * FROM webdav_locks WHERE owner_id = ? AND node_path = ? AND expires_at > ? LIMIT 1`
-      )
-      .get(ownerId, nodePath, now) as Record<string, unknown> | undefined;
-    if (!row) return null;
-    return {
-      token: String(row.token),
-      nodePath: String(row.node_path),
-      ownerId: String(row.owner_id),
-      scope: String(row.scope),
-      depth: String(row.depth),
-      ownerInfo: row.owner_info ? String(row.owner_info) : null,
-      expiresAt: Number(row.expires_at),
-      createdAt: String(row.created_at),
-    };
+      .prepare(`SELECT * FROM webdav_locks WHERE token = ? AND expires_at > ?`)
+      .get(token, now) as Record<string, unknown> | undefined;
+    return row ? toWebDavLockRecord(row) : null;
   }
 
-  refreshWebDavLock(token: string, ownerId: string, expiresAt: number): WebDavLockRecord | null {
+  refreshWebDavLockForTarget(
+    token: string,
+    canonicalKey: string,
+    expiresAt: number
+  ): WebDavLockRecord | null {
+    const now = Date.now();
+    this.purgeExpiredWebDavLocks(now);
     const res = this.db
-      .prepare(`UPDATE webdav_locks SET expires_at = ? WHERE token = ? AND owner_id = ?`)
-      .run(expiresAt, token, ownerId);
+      .prepare(`UPDATE webdav_locks SET expires_at = ? WHERE token = ? AND canonical_key = ? AND expires_at > ?`)
+      .run(expiresAt, token, canonicalKey, now);
     if (Number(res.changes) === 0) return null;
-    const row = this.db.prepare(`SELECT * FROM webdav_locks WHERE token = ?`).get(token) as
-      | Record<string, unknown>
-      | undefined;
-    if (!row) return null;
-    return {
-      token: String(row.token),
-      nodePath: String(row.node_path),
-      ownerId: String(row.owner_id),
-      scope: String(row.scope),
-      depth: String(row.depth),
-      ownerInfo: row.owner_info ? String(row.owner_info) : null,
-      expiresAt: Number(row.expires_at),
-      createdAt: String(row.created_at),
-    };
+    return this.getWebDavLockByToken(token);
   }
 
-  deleteWebDavLock(token: string, ownerId: string): boolean {
+  deleteWebDavLockForTarget(token: string, canonicalKey: string): boolean {
     const res = this.db
-      .prepare(`DELETE FROM webdav_locks WHERE token = ? AND owner_id = ?`)
-      .run(token, ownerId);
+      .prepare(`DELETE FROM webdav_locks WHERE token = ? AND canonical_key = ?`)
+      .run(token, canonicalKey);
     return Number(res.changes) > 0;
+  }
+
+  migratePendingWebDavLockToNode(pendingKey: string, nodeKey: string): void {
+    this.db
+      .prepare(`UPDATE webdav_locks SET canonical_key = ? WHERE canonical_key = ?`)
+      .run(nodeKey, pendingKey);
+  }
+
+  // --- WebDAV Dead Properties ---
+  listWebDavProperties(nodeId: string): WebDavPropertyRecord[] {
+    const rows = this.db
+      .prepare(`SELECT node_id, namespace, name, value_xml FROM webdav_properties WHERE node_id = ? ORDER BY namespace, name`)
+      .all(nodeId) as unknown as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      nodeId: String(r.node_id),
+      namespace: String(r.namespace),
+      name: String(r.name),
+      valueXml: String(r.value_xml),
+    }));
+  }
+
+  setWebDavProperty(nodeId: string, namespace: string, name: string, valueXml: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO webdav_properties (node_id, namespace, name, value_xml)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(node_id, namespace, name) DO UPDATE SET value_xml = excluded.value_xml`
+      )
+      .run(nodeId, namespace, name, valueXml);
+  }
+
+  removeWebDavProperty(nodeId: string, namespace: string, name: string): void {
+    this.db
+      .prepare(`DELETE FROM webdav_properties WHERE node_id = ? AND namespace = ? AND name = ?`)
+      .run(nodeId, namespace, name);
   }
 
   // --- Audit Logs ---

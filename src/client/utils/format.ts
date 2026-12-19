@@ -61,15 +61,23 @@ export function isTextMime(mimeType: string, filename = ""): boolean {
   );
 }
 
+const SAFE_RASTER_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+]);
+
 export function getPreviewKind(
   mimeType: string,
   filename = ""
 ): "video" | "audio" | "image" | "pdf" | "text" | "unsupported" {
-  const lower = (mimeType || "").toLowerCase();
+  const lower = (mimeType || "").trim().toLowerCase();
   if (lower.startsWith("video/")) return "video";
   if (lower.startsWith("audio/")) return "audio";
-  if (lower.startsWith("image/")) return "image";
-  if (lower === "application/pdf" || filename.toLowerCase().endsWith(".pdf")) return "pdf";
+  if (SAFE_RASTER_IMAGE_MIMES.has(lower)) return "image";
+  if (lower === "application/pdf") return "pdf";
   if (isTextMime(lower, filename)) return "text";
   return "unsupported";
 }

@@ -9,6 +9,7 @@ import {
   RangeNotSatisfiableError,
   StorageService,
 } from "../services/storage.js";
+import { parseStreamingMultipartFile } from "../utils/multipart.js";
 
 function handleFsError(c: { json: (body: unknown, status?: number) => Response }, err: unknown): Response {
   if (err instanceof FsError) {
@@ -124,21 +125,30 @@ export function createNodeRoutes(
 
     try {
       if (contentType.toLowerCase().startsWith("multipart/form-data")) {
-        const form = await c.req.formData();
-        const fileEntry = form.get("file");
-        const formParent = form.get("parentId");
-        const effectiveParent =
-          typeof formParent === "string" && formParent.trim() !== "" ? formParent.trim() : parentId;
-        if (!(fileEntry instanceof File)) {
-          return c.json({ error: "Missing 'file' field in multipart upload" }, 400);
+        let parsed;
+        try {
+          parsed = await parseStreamingMultipartFile(c.req.raw.body, contentType);
+        } catch (err) {
+          return c.json({ error: err instanceof Error ? err.message : "Invalid multipart upload" }, 400);
         }
+        const initialParent =
+          parsed.fields.parentId && parsed.fields.parentId.trim() !== ""
+            ? parsed.fields.parentId.trim()
+            : parentId;
         const uploaded = await fsService.uploadFileStream(user.id, {
-          parentId: effectiveParent,
-          name: fileEntry.name,
-          mimeType: fileEntry.type || undefined,
-          contentLength: fileEntry.size,
-          stream: fileEntry.stream() as ReadableStream<Uint8Array>,
+          parentId: initialParent,
+          name: parsed.filename,
+          mimeType: parsed.contentType || undefined,
+          contentLength: null,
+          stream: parsed.stream,
           overwrite,
+          resolveTrailingParentId: async () => {
+            const allFields = await parsed.trailingFieldsReady;
+            if (allFields.parentId && allFields.parentId.trim() !== "") {
+              return allFields.parentId.trim();
+            }
+            return initialParent;
+          },
         });
         db.addAuditLog({
           userId: user.id,
@@ -208,10 +218,12 @@ export function createNodeRoutes(
         return c.json({ error: "Node is not an active file" }, 400);
       }
       const download = c.req.query("download") === "1" || c.req.query("download") === "true";
+      const rawTextPreview = c.req.query("preview") === "text";
       const streamed = storage.streamFileContent(node, {
         rangeHeader: c.req.header("range"),
         headOnly,
         download,
+        rawTextPreview,
       });
       return new Response(streamed.body, {
         status: streamed.status,

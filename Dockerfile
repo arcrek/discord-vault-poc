@@ -16,7 +16,7 @@ WORKDIR /app
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=3000 \
-    DB_PATH=/app/data/vault.sqlite
+    DB_PATH=/app/data/vault-v2.sqlite
 
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
