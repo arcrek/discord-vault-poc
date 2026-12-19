@@ -189,6 +189,7 @@ export class StorageService {
    */
   async uploadStreamToNode(params: {
     nodeId: string;
+    cryptoFileId?: string;
     generation: number;
     ownerId: string;
     noncePrefix: Uint8Array;
@@ -196,7 +197,8 @@ export class StorageService {
     availableQuotaBytes: number;
   }): Promise<StreamUploadResult> {
     const { nodeId, generation, ownerId, noncePrefix, stream, availableQuotaBytes } = params;
-    const fileKey = deriveFileKey(this.config.masterKey, nodeId);
+    const effectiveCryptoId = params.cryptoFileId ?? nodeId;
+    const fileKey = deriveFileKey(this.config.masterKey, effectiveCryptoId);
 
     let chunkIndex = 0;
     let totalBytesWritten = 0;
@@ -229,7 +231,7 @@ export class StorageService {
       const chunkByteOffset = totalBytesWritten;
       const plaintextSize = plaintext.byteLength;
       const ciphertext = encryptChunkBuffer(fileKey, plaintext, {
-        fileId: nodeId,
+        fileId: effectiveCryptoId,
         noncePrefix,
         chunkIndex,
         isFinal,
@@ -238,22 +240,29 @@ export class StorageService {
       });
 
       const webhook = this.pickWebhookForUser(ownerId);
-      const attachmentName = `${nodeId}.g${generation}.chunk.${chunkIndex}.enc`;
+      const attachmentName = `${effectiveCryptoId}.g${generation}.chunk.${chunkIndex}.enc`;
       const uploaded = await this.discord.uploadChunk(webhook.url, ciphertext, attachmentName);
 
-      this.db.upsertChunk({
-        nodeId,
-        generation,
-        chunkIndex,
-        byteOffset: chunkByteOffset,
-        messageId: uploaded.messageId,
-        webhookId: webhook.id,
-        webhookUrl: webhook.url,
-        plaintextSize,
-        ciphertextSize: ciphertext.byteLength,
-        cdnUrl: uploaded.cdnUrl,
-        cdnExpiresAt: uploaded.expiresAt,
-      });
+      try {
+        this.db.upsertChunk({
+          nodeId,
+          generation,
+          chunkIndex,
+          byteOffset: chunkByteOffset,
+          messageId: uploaded.messageId,
+          webhookId: webhook.id,
+          webhookUrl: webhook.url,
+          plaintextSize,
+          ciphertextSize: ciphertext.byteLength,
+          cdnUrl: uploaded.cdnUrl,
+          cdnExpiresAt: uploaded.expiresAt,
+        });
+      } catch (dbErr) {
+        // Persist remote message reference into durable retry queue (no FK to nodes) so it is never leaked!
+        this.db.enqueuePendingDiscordDeleteRaw(uploaded.messageId, webhook.url);
+        await this.drainPendingDiscordDeletes();
+        throw dbErr;
+      }
 
       totalBytesWritten += plaintextSize;
       chunkIndex += 1;
@@ -261,12 +270,10 @@ export class StorageService {
     };
 
     const rollbackGeneration = async (): Promise<void> => {
-      const stagedChunks = this.db.listChunks(nodeId, generation);
-      if (stagedChunks.length > 0) {
-        this.db.transaction(() => {
-          this.db.enqueuePendingDiscordDeletes(stagedChunks);
-          this.db.deleteChunksForGeneration(nodeId, generation);
-        });
+      const queued = this.db.transaction(() =>
+        this.db.enqueueAndDeleteChunksForGeneration(nodeId, generation)
+      );
+      if (queued > 0) {
         await this.drainPendingDiscordDeletes();
       }
     };
@@ -397,11 +404,12 @@ export class StorageService {
     if (!node.noncePrefix) {
       throw new Error(`Node ${node.id} missing noncePrefix`);
     }
-    const fileKey = deriveFileKey(this.config.masterKey, node.id);
+    const effectiveCryptoId = node.cryptoFileId ?? node.id;
+    const fileKey = deriveFileKey(this.config.masterKey, effectiveCryptoId);
     const noncePrefix = decodeBase64Url(node.noncePrefix);
     const ciphertext = await this.fetchEncryptedChunkBytes(chunk);
     return decryptChunkBuffer(fileKey, ciphertext, {
-      fileId: node.id,
+      fileId: effectiveCryptoId,
       noncePrefix,
       chunkIndex: chunk.chunkIndex,
       isFinal,

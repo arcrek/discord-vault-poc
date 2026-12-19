@@ -884,4 +884,145 @@ describe("WebDAV /dav/_Shared/ Virtual Namespace", () => {
       ).status
     ).toBe(201);
   });
+
+  it("blocks guest from using/refreshing owner's lock token, enforces descendant locks on COPY, migrates pending COPY locks, preserves nested XML namespaces, and disambiguates literal vs generated _Shared names", async () => {
+    const h = createDavHarness();
+    const { jar: aliceJar, writeAuth: aliceAuth } = await setupUserWithAppPasswords(
+      h,
+      null,
+      "alice",
+      "AlicePass123!"
+    );
+    const { jar: bobJar } = await setupUserWithAppPasswords(h, aliceJar, "bob", "BobPass123!");
+    const { writeAuth: guestAuth } = await setupUserWithAppPasswords(
+      h,
+      aliceJar,
+      "guest",
+      "GuestPass123!"
+    );
+
+    // 1. Guest learns owner's lock token from PROPFIND, tries to refresh & PUT with it -> BLOCKED!
+    const lockedFileUp = await h.api(aliceJar, "POST", "/api/nodes/upload?name=locked.txt", {
+      body: Buffer.from("owner-locked-v1"),
+    });
+    const lockedFile = ((await lockedFileUp.json()) as { node: { id: string } }).node;
+    await h.api(aliceJar, "POST", "/api/shares/internal", {
+      json: { nodeId: lockedFile.id, username: "guest", permission: "write" },
+    });
+
+    const ownerLockRes = await h.dav("LOCK", "/dav/locked.txt", {
+      auth: aliceAuth,
+      body: `<?xml version="1.0" encoding="utf-8"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>`,
+    });
+    expect(ownerLockRes.status).toBe(200);
+    const ownerToken = ownerLockRes.headers.get("lock-token")!;
+
+    // Guest tries to refresh owner's lock -> 403 Forbidden
+    expect(
+      (
+        await h.dav("LOCK", "/dav/_Shared/locked.txt", {
+          auth: guestAuth,
+          headers: { If: `(${ownerToken})` },
+        })
+      ).status
+    ).toBe(403);
+    // Guest tries to PUT using owner's lock token -> 423 Locked
+    expect(
+      (
+        await h.dav("PUT", "/dav/_Shared/locked.txt", {
+          auth: guestAuth,
+          headers: { If: `(${ownerToken})` },
+          body: Buffer.from("guest-hijack"),
+        })
+      ).status
+    ).toBe(423);
+
+    // 2. COPY overwriting a folder containing a locked child without token -> 423 Locked
+    expect((await h.dav("MKCOL", "/dav/SrcCol", { auth: aliceAuth })).status).toBe(201);
+    expect((await h.dav("MKCOL", "/dav/DstCol", { auth: aliceAuth })).status).toBe(201);
+    expect(
+      (await h.dav("PUT", "/dav/DstCol/protected.txt", { auth: aliceAuth, body: Buffer.from("safe") })).status
+    ).toBe(201);
+    const childLock = await h.dav("LOCK", "/dav/DstCol/protected.txt", {
+      auth: aliceAuth,
+      body: `<?xml version="1.0" encoding="utf-8"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>`,
+    });
+    expect(childLock.status).toBe(200);
+
+    const copyOverLockedChild = await h.dav("COPY", "/dav/SrcCol", {
+      auth: aliceAuth,
+      headers: { Destination: "/dav/DstCol", Overwrite: "T" },
+    });
+    expect(copyOverLockedChild.status).toBe(423);
+    expect(
+      await (await h.dav("GET", "/dav/DstCol/protected.txt", { auth: aliceAuth })).text()
+    ).toBe("safe");
+
+    // 3. Pending null-resource lock migrated when COPY creates the destination
+    expect(
+      (await h.dav("PUT", "/dav/orig.txt", { auth: aliceAuth, body: Buffer.from("orig-body") })).status
+    ).toBe(201);
+    const pendingLockRes = await h.dav("LOCK", "/dav/copied-locked.txt", {
+      auth: aliceAuth,
+      body: `<?xml version="1.0" encoding="utf-8"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>`,
+    });
+    expect(pendingLockRes.status).toBe(200);
+    const pendingToken = pendingLockRes.headers.get("lock-token")!;
+
+    expect(
+      (
+        await h.dav("COPY", "/dav/orig.txt", {
+          auth: aliceAuth,
+          headers: { Destination: "/dav/copied-locked.txt", If: `(${pendingToken})` },
+        })
+      ).status
+    ).toBe(201);
+    // Subsequent DELETE without token must be blocked (423) because pending lock migrated to node:<id>!
+    expect((await h.dav("DELETE", "/dav/copied-locked.txt", { auth: aliceAuth })).status).toBe(423);
+
+    // 4. Nested namespaced dead property preserves xmlns:Z in PROPFIND XML
+    const nsPatch = await h.dav("PROPPATCH", "/dav/orig.txt", {
+      auth: aliceAuth,
+      body: `<?xml version="1.0" encoding="utf-8"?>
+        <D:propertyupdate xmlns:D="DAV:" xmlns:A="http://a.example/" xmlns:Z="http://z.example/">
+          <D:set><D:prop><A:meta><Z:inner>nested-val</Z:inner></A:meta></D:prop></D:set>
+        </D:propertyupdate>`,
+    });
+    expect(nsPatch.status).toBe(207);
+    const nsPropfind = await h.dav("PROPFIND", "/dav/orig.txt", {
+      auth: aliceAuth,
+      headers: { Depth: "0" },
+      body: `<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:" xmlns:A="http://a.example/"><D:prop><A:meta/></D:prop></D:propfind>`,
+    });
+    expect(nsPropfind.status).toBe(207);
+    const nsXml = await nsPropfind.text();
+    expect(nsXml).toContain('xmlns:Z="http://z.example/"');
+    expect(nsXml).toContain("<Z:inner>nested-val</Z:inner>");
+
+    // 5. _Shared collision-free disambiguation across alice/x, bob/x, and literal alice/"x (alice)"
+    const ax = ((await (await h.api(aliceJar, "POST", "/api/nodes/upload?name=x", { body: Buffer.from("ALICE_X") })).json()) as { node: { id: string } }).node;
+    const axLit = ((await (await h.api(aliceJar, "POST", `/api/nodes/upload?name=${encodeURIComponent("x (alice)")}`, { body: Buffer.from("ALICE_LITERAL") })).json()) as { node: { id: string } }).node;
+    const bx = ((await (await h.api(bobJar, "POST", "/api/nodes/upload?name=x", { body: Buffer.from("BOB_X") })).json()) as { node: { id: string } }).node;
+
+    await h.api(aliceJar, "POST", "/api/shares/internal", { json: { nodeId: ax.id, username: "guest", permission: "read" } });
+    await h.api(aliceJar, "POST", "/api/shares/internal", { json: { nodeId: axLit.id, username: "guest", permission: "read" } });
+    await h.api(bobJar, "POST", "/api/shares/internal", { json: { nodeId: bx.id, username: "guest", permission: "read" } });
+
+    const sharedPf = await h.dav("PROPFIND", "/dav/_Shared/", { auth: guestAuth, headers: { Depth: "1" } });
+    expect(sharedPf.status).toBe(207);
+    const sharedXml = await sharedPf.text();
+    const hrefs = Array.from(sharedXml.matchAll(/<D:href>([^<]+)<\/D:href>/g))
+      .map((m) => m[1]!)
+      .filter((href) => href.startsWith("/dav/_Shared/") && href !== "/dav/_Shared/" && href !== "/dav/_Shared/locked.txt");
+
+    // All 3 hrefs must be strictly unique and resolve to all 3 distinct payloads!
+    expect(new Set(hrefs).size).toBe(3);
+    const contents = new Set<string>();
+    for (const href of hrefs) {
+      const r = await h.dav("GET", href, { auth: guestAuth });
+      expect(r.status).toBe(200);
+      contents.add(await r.text());
+    }
+    expect(contents).toEqual(new Set(["ALICE_X", "ALICE_LITERAL", "BOB_X"]));
+  });
 });

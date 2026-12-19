@@ -8,8 +8,9 @@ export interface ParsedMultipartFile {
 }
 
 const MAX_HEADER_BYTES = 16 * 1024;
-const MAX_FIELD_BYTES = 64 * 1024;
-const MAX_TRAILING_PARTS = 16;
+const MAX_FIELD_BYTES = 16 * 1024;
+const MAX_TOTAL_FIELDS = 16;
+const MAX_TOTAL_FIELDS_BYTES = 64 * 1024;
 
 export function extractMultipartBoundary(contentType: string): string | null {
   const match = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType);
@@ -53,10 +54,10 @@ function parsePartHeaders(headerText: string): {
 }
 
 /**
- * Streaming multipart/form-data parser with O(1) memory:
- * - Reads leading text fields before `file`
+ * Streaming multipart/form-data parser with strictly bounded O(1) memory:
+ * - Enforces aggregate caps on field count (MAX_TOTAL_FIELDS) and total bytes (MAX_TOTAL_FIELDS_BYTES)
  * - Streams `file` payload directly as ReadableStream<Uint8Array> without buffering
- * - Reads small trailing text fields (e.g. `parentId` appended after `file`) once the file part ends
+ * - Reads bounded trailing text fields (e.g. `parentId` appended after `file`) once the file part ends
  */
 export async function parseStreamingMultipartFile(
   body: ReadableStream<Uint8Array> | null,
@@ -104,11 +105,21 @@ export async function parseStreamingMultipartFile(
     buf = buf.subarray(idx + firstBoundary.byteLength);
 
     const fields: Record<string, string> = {};
+    let totalFieldCount = 0;
+    let totalFieldBytes = 0;
+
+    const recordField = (name: string, value: string): void => {
+      totalFieldCount += 1;
+      totalFieldBytes += Buffer.byteLength(name, "utf8") + Buffer.byteLength(value, "utf8");
+      if (totalFieldCount > MAX_TOTAL_FIELDS || totalFieldBytes > MAX_TOTAL_FIELDS_BYTES) {
+        throw new Error("Multipart form fields exceed maximum allowed count or size");
+      }
+      fields[name] = value;
+    };
 
     const consumeTrailingFields = async (): Promise<Record<string, string>> => {
-      let partCount = 0;
       try {
-        while (partCount < MAX_TRAILING_PARTS) {
+        while (totalFieldCount < MAX_TOTAL_FIELDS) {
           while (buf.byteLength < 2 && (await readMore())) {
             // wait for CRLF or "--"
           }
@@ -135,10 +146,9 @@ export async function parseStreamingMultipartFile(
           }
           const endPos = buf.indexOf(nextBoundary);
           if (meta.name && meta.filename === null) {
-            fields[meta.name] = buf.subarray(0, endPos).toString("utf8");
+            recordField(meta.name, buf.subarray(0, endPos).toString("utf8"));
           }
           buf = buf.subarray(endPos + nextBoundary.byteLength);
-          partCount++;
         }
       } finally {
         await reader.cancel().catch(() => {});
@@ -185,9 +195,13 @@ export async function parseStreamingMultipartFile(
         const guardLen = nextBoundary.byteLength + 4;
 
         let resolveTrailing!: (f: Record<string, string>) => void;
-        const trailingFieldsReady = new Promise<Record<string, string>>((resolve) => {
+        let rejectTrailing!: (err: unknown) => void;
+        const trailingFieldsReady = new Promise<Record<string, string>>((resolve, reject) => {
           resolveTrailing = resolve;
+          rejectTrailing = reject;
         });
+        // Prevent unhandled rejection if caller fails before awaiting trailingFieldsReady
+        trailingFieldsReady.catch(() => {});
 
         let finished = false;
         const fileStream = new ReadableStream<Uint8Array>({
@@ -206,8 +220,12 @@ export async function parseStreamingMultipartFile(
                   }
                   buf = buf.subarray(boundaryPos + nextBoundary.byteLength);
                   finished = true;
-                  const allFields = await consumeTrailingFields();
-                  resolveTrailing(allFields);
+                  try {
+                    const allFields = await consumeTrailingFields();
+                    resolveTrailing(allFields);
+                  } catch (trailErr) {
+                    rejectTrailing(trailErr);
+                  }
                   controller.close();
                   return;
                 }
@@ -278,7 +296,7 @@ export async function parseStreamingMultipartFile(
       }
       const endPos = buf.indexOf(nextBoundary);
       if (meta.name) {
-        fields[meta.name] = buf.subarray(0, endPos).toString("utf8");
+        recordField(meta.name, buf.subarray(0, endPos).toString("utf8"));
       }
       buf = buf.subarray(endPos + nextBoundary.byteLength);
     }

@@ -209,6 +209,8 @@ interface TestHarness {
   discord: DiscordClient;
   app: ReturnType<typeof createApp>["app"];
   cleanup: ReturnType<typeof createApp>["cleanup"];
+  fsService: ReturnType<typeof createApp>["fsService"];
+  storage: ReturnType<typeof createApp>["storage"];
   tempDir: string;
   dbPath: string;
   req: (
@@ -259,7 +261,7 @@ function createTestHarness(overrides: Partial<ServerConfig> & { useDiskDb?: bool
     sleepImpl: async () => {},
   });
 
-  const { app, cleanup } = createApp({ config, db, discord });
+  const { app, cleanup, fsService, storage } = createApp({ config, db, discord });
 
   const req: TestHarness["req"] = async (jar, method, urlPath, opts = {}) => {
     const headers = new Headers(opts.headers);
@@ -291,6 +293,8 @@ function createTestHarness(overrides: Partial<ServerConfig> & { useDiskDb?: bool
     discord,
     app,
     cleanup,
+    fsService,
+    storage,
     tempDir,
     dbPath,
     req,
@@ -1361,5 +1365,255 @@ describe("Security, Upgrade Safety, Concurrency, and Data-Integrity Regressions"
       json: { name: "CsrfDir2" },
     });
     expect(badFetchSite.status).toBe(403);
+  });
+
+  it("isolates concurrent overwrites so a failed delayed upload never deletes a committed generation", async () => {
+    const h = createTestHarness();
+    const jar = new CookieJar();
+    await h.req(jar, "POST", "/api/auth/setup", {
+      json: { username: "admin", password: "AdminPassword123!" },
+    });
+    const admin = h.db.getUserByUsername("admin")!;
+
+    const up = await h.req(jar, "POST", "/api/nodes/upload?name=race.txt", {
+      body: Buffer.from("v1"),
+    });
+    const node = ((await up.json()) as { node: { id: string } }).node;
+
+    // Start a delayed overwrite stream that will fail AFTER a second writer commits
+    let abortDelayed!: () => void;
+    let chunk1Sent!: () => void;
+    const chunk1Ready = new Promise<void>((r) => {
+      chunk1Sent = r;
+    });
+    const delayedStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(Buffer.from("partial")));
+        chunk1Sent();
+        abortDelayed = () => controller.error(new Error("client aborted delayed upload"));
+      },
+    });
+
+    const delayedPromise = h.fsService.overwriteExistingFileStream(admin.id, node.id, {
+      stream: delayedStream,
+    });
+    await chunk1Ready;
+
+    // Fast writer overwrites and commits cleanly
+    const fastRes = await h.req(jar, "POST", "/api/nodes/upload?name=race.txt&overwrite=true", {
+      body: Buffer.from("goodv2"),
+    });
+    expect(fastRes.status).toBe(201);
+
+    // Now abort the delayed writer and verify its rollback did NOT destroy goodv2
+    abortDelayed();
+    await expect(delayedPromise).rejects.toThrow(/aborted/i);
+
+    const readAfter = await h.req(jar, "GET", `/api/nodes/${node.id}/content`);
+    expect(readAfter.status).toBe(200);
+    expect(await readAfter.text()).toBe("goodv2");
+  });
+
+  it("preserves logical node ID and public links on trailing-parentId multipart overwrite and bounds leading fields", async () => {
+    const h = createTestHarness();
+    const jar = new CookieJar();
+    await h.req(jar, "POST", "/api/auth/setup", {
+      json: { username: "admin", password: "AdminPassword123!" },
+    });
+
+    const fRes = await h.req(jar, "POST", "/api/nodes/folder", { json: { name: "Docs" } });
+    const folder = ((await fRes.json()) as { node: { id: string } }).node;
+
+    const v1Res = await h.req(jar, "POST", `/api/nodes/upload?parentId=${folder.id}&name=report.txt`, {
+      body: Buffer.from("v1-content"),
+    });
+    const v1Node = ((await v1Res.json()) as { node: { id: string } }).node;
+
+    const pubRes = await h.req(jar, "POST", "/api/shares/public", { json: { nodeId: v1Node.id } });
+    const token = ((await pubRes.json()) as { link: { token: string } }).link.token;
+
+    // Multipart overwrite with parentId appended AFTER file (trailing field!)
+    const form = new FormData();
+    form.append("file", new File(["v2-multipart-content"], "report.txt", { type: "text/plain" }));
+    form.append("parentId", folder.id);
+    const mpOv = await h.req(jar, "POST", "/api/nodes/upload?overwrite=true", { body: form });
+    expect(mpOv.status).toBe(201);
+    const mpBody = (await mpOv.json()) as { node: { id: string }; overwritten: boolean };
+    expect(mpBody.overwritten).toBe(true);
+    expect(mpBody.node.id).toBe(v1Node.id);
+
+    // Existing public link still works and serves v2 content!
+    const pubGet = await h.req(new CookieJar(), "GET", `/api/public/${token}/content`);
+    expect(pubGet.status).toBe(200);
+    expect(await pubGet.text()).toBe("v2-multipart-content");
+
+    // Excessive leading multipart fields are rejected (bounded O(1) memory)
+    const spamForm = new FormData();
+    for (let i = 0; i < 25; i++) {
+      spamForm.append(`field_${i}`, "x".repeat(512));
+    }
+    spamForm.append("file", new File(["tiny"], "tiny.txt", { type: "text/plain" }));
+    const spamRes = await h.req(jar, "POST", "/api/nodes/upload", { body: spamForm });
+    expect(spamRes.status).toBe(400);
+  });
+
+  it("revalidates source access on file-overwrite COPY and prevents mid-COPY overlap & fair-schedules pending deletes", async () => {
+    const h = createTestHarness();
+    const adminJar = new CookieJar();
+    await h.req(adminJar, "POST", "/api/auth/setup", {
+      json: { username: "admin", password: "AdminPassword123!" },
+    });
+    await h.req(adminJar, "POST", "/api/admin/users", {
+      json: { username: "bob", password: "BobPassword123!", role: "member" },
+    });
+    const bobJar = new CookieJar();
+    await h.req(bobJar, "POST", "/api/auth/login", {
+      json: { username: "bob", password: "BobPassword123!" },
+    });
+    const admin = h.db.getUserByUsername("admin")!;
+    const bob = h.db.getUserByUsername("bob")!;
+
+    // 1. Fair pending_discord_deletes scheduling: 205 failing entries (attempts=1) do not starve fresh entry #206 (attempts=0)
+    for (let i = 0; i < 205; i++) {
+      h.db.enqueuePendingDiscordDeleteRaw(`failing-${i}`, POOL_WEBHOOK_1);
+    }
+    for (const item of h.db.listPendingDiscordDeletes(250)) {
+      h.db.markPendingDiscordDeleteAttemptFailed(item.id, "perm 500");
+    }
+    h.db.enqueuePendingDiscordDeleteRaw("fresh-206", POOL_WEBHOOK_1);
+    const batch = h.db.listPendingDiscordDeletes(200);
+    expect(batch[0]!.messageId).toBe("fresh-206");
+
+    // 2. Source share revoked mid-COPY during file-overwrite fast path must fail at commit!
+    const srcUp = await h.req(adminJar, "POST", "/api/nodes/upload?name=secret.txt", {
+      body: Buffer.from("secret-data"),
+    });
+    const srcNode = ((await srcUp.json()) as { node: { id: string } }).node;
+    const shareRes = await h.req(adminJar, "POST", "/api/shares/internal", {
+      json: { nodeId: srcNode.id, username: "bob", permission: "read" },
+    });
+    const shareId = ((await shareRes.json()) as { share: { id: string } }).share.id;
+
+    const dstUp = await h.req(bobJar, "POST", "/api/nodes/upload?name=target.txt", {
+      body: Buffer.from("bob-original"),
+    });
+    const dstNode = ((await dstUp.json()) as { node: { id: string } }).node;
+
+    // Intercept uploadStreamToNode once to revoke share mid-flight before commit transaction
+    const origUpload = h.storage.uploadStreamToNode.bind(h.storage);
+    let intercepted = false;
+    h.storage.uploadStreamToNode = async (params) => {
+      const result = await origUpload(params);
+      if (!intercepted) {
+        intercepted = true;
+        h.db.deleteShare(shareId);
+      }
+      return result;
+    };
+
+    await expect(
+      h.fsService.copyNode(bob.id, srcNode.id, null, { newName: "target.txt", overwrite: true })
+    ).rejects.toThrow(/Access denied/i);
+
+    h.storage.uploadStreamToNode = origUpload;
+    // Bob's original destination content remains untouched!
+    expect(await (await h.req(bobJar, "GET", `/api/nodes/${dstNode.id}/content`)).text()).toBe(
+      "bob-original"
+    );
+
+    // 3. Mid-COPY folder move creating ancestor overlap must fail inside commit transaction!
+    const dirA = ((await (await h.req(adminJar, "POST", "/api/nodes/folder", { json: { name: "DirA" } })).json()) as { node: { id: string } }).node;
+    const dirB = ((await (await h.req(adminJar, "POST", "/api/nodes/folder", { json: { name: "DirB" } })).json()) as { node: { id: string } }).node;
+    const dirOut = ((await (await h.req(adminJar, "POST", "/api/nodes/folder", { json: { parentId: dirB.id, name: "out" } })).json()) as { node: { id: string } }).node;
+    const valuable = ((await (await h.req(adminJar, "POST", `/api/nodes/upload?parentId=${dirOut.id}&name=valuable.txt`, { body: Buffer.from("keep-me") })).json()) as { node: { id: string } }).node;
+    await h.req(adminJar, "POST", `/api/nodes/upload?parentId=${dirA.id}&name=a.txt`, { body: Buffer.from("from-a") });
+
+    let movedMidCopy = false;
+    h.storage.uploadStreamToNode = async (params) => {
+      const result = await origUpload(params);
+      if (!movedMidCopy) {
+        movedMidCopy = true;
+        h.db.updateNodeMetadata(dirB.id, { parentId: dirA.id });
+      }
+      return result;
+    };
+
+    await expect(
+      h.fsService.copyNode(admin.id, dirA.id, dirB.id, { newName: "out", overwrite: true })
+    ).rejects.toThrow(/subfolder/i);
+
+    h.storage.uploadStreamToNode = origUpload;
+    expect(h.db.getNode(valuable.id)).not.toBeNull();
+  });
+
+  it("upgrades an existing v2 (18e98bb) application database transactionally with computed byte_offsets", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dv-v2-upgrade-"));
+    const dbPath = path.join(tmpDir, "vault-v2-old.sqlite");
+    try {
+      const { encryptChunkBuffer, encryptSecret, generateNoncePrefix, deriveFileKey } = await import(
+        "../src/server/crypto.js"
+      );
+      const { encodeBase64Url } = await import("../src/shared/crypto.js");
+
+      // Create a genuine v2 schema database (without generation, byte_offset, next_generation, trash_batch_id, canonical_key)
+      const oldDb = new DatabaseSync(dbPath);
+      oldDb.exec(`
+        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO schema_meta VALUES ('version', '2');
+        CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE users (
+          id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, password_hash TEXT NOT NULL,
+          role TEXT NOT NULL, quota_bytes INTEGER NOT NULL, used_bytes INTEGER NOT NULL DEFAULT 0,
+          byo_webhook_enc TEXT, disabled INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, expires_at TEXT NOT NULL, created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, user_agent TEXT);
+        CREATE TABLE app_passwords (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, label TEXT NOT NULL, prefix TEXT NOT NULL, secret_hash TEXT NOT NULL UNIQUE, scope TEXT NOT NULL, last_used_at TEXT, created_at TEXT NOT NULL);
+        CREATE TABLE webhooks (id TEXT PRIMARY KEY, label TEXT NOT NULL, url_enc TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, last_status INTEGER, last_checked_at TEXT, created_at TEXT NOT NULL);
+        CREATE TABLE nodes (
+          id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, parent_id TEXT, name TEXT NOT NULL, type TEXT NOT NULL,
+          mime_type TEXT NOT NULL DEFAULT 'application/octet-stream', size INTEGER NOT NULL DEFAULT 0,
+          chunk_size INTEGER NOT NULL DEFAULT 0, total_chunks INTEGER NOT NULL DEFAULT 0,
+          nonce_prefix TEXT, status TEXT NOT NULL DEFAULT 'ready', trashed_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE chunks (
+          node_id TEXT NOT NULL, chunk_index INTEGER NOT NULL, message_id TEXT NOT NULL, webhook_id TEXT,
+          webhook_url_enc TEXT NOT NULL, plaintext_size INTEGER NOT NULL, ciphertext_size INTEGER NOT NULL,
+          cdn_url TEXT, cdn_expires_at INTEGER, PRIMARY KEY (node_id, chunk_index)
+        );
+        CREATE TABLE shares (id TEXT PRIMARY KEY, node_id TEXT NOT NULL, owner_id TEXT NOT NULL, target_user_id TEXT NOT NULL, permission TEXT NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE public_links (id TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, node_id TEXT NOT NULL, owner_id TEXT NOT NULL, password_hash TEXT, expires_at TEXT, download_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
+        CREATE TABLE webdav_locks (token TEXT PRIMARY KEY, node_path TEXT NOT NULL, owner_id TEXT NOT NULL, scope TEXT NOT NULL, depth TEXT NOT NULL, owner_info TEXT, expires_at INTEGER NOT NULL, created_at TEXT NOT NULL);
+        CREATE TABLE audit_logs (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, username TEXT, action TEXT NOT NULL, target_type TEXT, target_id TEXT, detail TEXT, ip TEXT, created_at TEXT NOT NULL);
+      `);
+
+      const now = new Date().toISOString();
+      const noncePrefix = generateNoncePrefix();
+      const fileId = "legacy-v2-node";
+      const fileKey = deriveFileKey(MASTER_KEY_BUF, fileId);
+      const p0 = Buffer.from("CHUNK_ZERO_12345");
+      const p1 = Buffer.from("CHUNK_ONE_67890!");
+      const c0 = encryptChunkBuffer(fileKey, p0, { fileId, noncePrefix, chunkIndex: 0, isFinal: false, chunkByteOffset: 0, plaintextSize: p0.byteLength });
+      const c1 = encryptChunkBuffer(fileKey, p1, { fileId, noncePrefix, chunkIndex: 1, isFinal: true, chunkByteOffset: p0.byteLength, plaintextSize: p1.byteLength });
+      const whEnc = encryptSecret(MASTER_KEY_BUF, POOL_WEBHOOK_1, "chunk_webhook_url");
+
+      oldDb.prepare(`INSERT INTO users VALUES (?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)`).run("u1", "alice", "hash", "admin", 100000, p0.byteLength + p1.byteLength, now, now);
+      oldDb.prepare(`INSERT INTO nodes VALUES (?, ?, NULL, ?, 'file', 'text/plain', ?, 16, 2, ?, 'ready', NULL, ?, ?)`).run(fileId, "u1", "old.txt", p0.byteLength + p1.byteLength, encodeBase64Url(noncePrefix), now, now);
+      oldDb.prepare(`INSERT INTO chunks VALUES (?, 0, 'm0', NULL, ?, ?, ?, NULL, NULL)`).run(fileId, whEnc, p0.byteLength, c0.byteLength);
+      oldDb.prepare(`INSERT INTO chunks VALUES (?, 1, 'm1', NULL, ?, ?, ?, NULL, NULL)`).run(fileId, whEnc, p1.byteLength, c1.byteLength);
+      oldDb.close();
+
+      // Open with v3 VaultDb -> must upgrade cleanly & compute byte_offset = 0 and 16!
+      const upgraded = new VaultDb(dbPath, MASTER_KEY_BUF);
+      const chunks = upgraded.listChunks(fileId, 1);
+      expect(chunks).toHaveLength(2);
+      expect(chunks[0]!.byteOffset).toBe(0);
+      expect(chunks[1]!.byteOffset).toBe(p0.byteLength);
+      const rangeChunks = upgraded.listChunksInByteRange(fileId, 1, p0.byteLength + 2, p0.byteLength + 6);
+      expect(rangeChunks).toHaveLength(1);
+      expect(rangeChunks[0]!.chunkIndex).toBe(1);
+      upgraded.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

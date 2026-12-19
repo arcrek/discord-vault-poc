@@ -80,6 +80,8 @@ export interface NodeRecord {
   totalChunks: number;
   noncePrefix: string | null;
   activeGeneration: number;
+  nextGeneration: number;
+  cryptoFileId: string | null;
   status: NodeStatus;
   trashedAt: string | null;
   trashBatchId: string | null;
@@ -146,6 +148,7 @@ export interface WebDavPropertyRecord {
   namespace: string;
   name: string;
   valueXml: string;
+  nsMapJson: string | null;
 }
 
 const WEBHOOK_SECRET_CTX = "webhook_url";
@@ -193,6 +196,8 @@ function toNodeRecord(row: Record<string, unknown>): NodeRecord {
     totalChunks: Number(row.total_chunks),
     noncePrefix: row.nonce_prefix ? String(row.nonce_prefix) : null,
     activeGeneration: Number(row.active_generation ?? 1),
+    nextGeneration: Number(row.next_generation ?? row.active_generation ?? 1),
+    cryptoFileId: row.crypto_file_id ? String(row.crypto_file_id) : null,
     status: row.status as NodeStatus,
     trashedAt: row.trashed_at ? String(row.trashed_at) : null,
     trashBatchId: row.trash_batch_id ? String(row.trash_batch_id) : null,
@@ -382,6 +387,8 @@ export class VaultDb {
         total_chunks INTEGER NOT NULL DEFAULT 0,
         nonce_prefix TEXT,
         active_generation INTEGER NOT NULL DEFAULT 1,
+        next_generation INTEGER NOT NULL DEFAULT 1,
+        crypto_file_id TEXT,
         status TEXT NOT NULL DEFAULT 'ready' CHECK(status IN ('uploading', 'ready')),
         trashed_at TEXT,
         trash_batch_id TEXT,
@@ -409,8 +416,6 @@ export class VaultDb {
         cdn_expires_at INTEGER,
         PRIMARY KEY (node_id, generation, chunk_index)
       );
-      CREATE INDEX IF NOT EXISTS idx_chunks_node_gen_offset
-        ON chunks(node_id, generation, byte_offset);
 
       CREATE TABLE IF NOT EXISTS pending_discord_deletes (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -455,13 +460,13 @@ export class VaultDb {
         expires_at INTEGER NOT NULL,
         created_at TEXT NOT NULL
       );
-      CREATE INDEX IF NOT EXISTS idx_webdav_locks_key ON webdav_locks(canonical_key);
 
       CREATE TABLE IF NOT EXISTS webdav_properties (
         node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
         namespace TEXT NOT NULL,
         name TEXT NOT NULL,
         value_xml TEXT NOT NULL,
+        ns_map_json TEXT,
         PRIMARY KEY (node_id, namespace, name)
       );
 
@@ -477,6 +482,17 @@ export class VaultDb {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
+    `);
+
+    // Transactional schema upgrade for existing v2/early-v3 application databases
+    this.upgradeExistingSchema();
+
+    // Ensure v3 indexes exist after upgrade
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_chunks_node_gen_offset
+        ON chunks(node_id, generation, byte_offset);
+      CREATE INDEX IF NOT EXISTS idx_webdav_locks_key
+        ON webdav_locks(canonical_key);
     `);
 
     this.db
@@ -496,6 +512,115 @@ export class VaultDb {
     for (const [k, v] of Object.entries(defaultSettings)) {
       insertSetting.run(k, v);
     }
+  }
+
+  private getTableColumns(table: string): Set<string> {
+    const rows = this.db
+      .prepare(`PRAGMA table_info(${table})`)
+      .all() as unknown as Array<{ name: string }>;
+    return new Set(rows.map((r) => r.name));
+  }
+
+  private upgradeExistingSchema(): void {
+    const nodeCols = this.getTableColumns("nodes");
+    const chunkCols = this.getTableColumns("chunks");
+    const lockCols = this.getTableColumns("webdav_locks");
+    const propCols = this.getTableColumns("webdav_properties");
+
+    const needsUpgrade =
+      !nodeCols.has("active_generation") ||
+      !nodeCols.has("next_generation") ||
+      !nodeCols.has("crypto_file_id") ||
+      !nodeCols.has("trash_batch_id") ||
+      !chunkCols.has("generation") ||
+      !chunkCols.has("byte_offset") ||
+      !lockCols.has("canonical_key") ||
+      !propCols.has("ns_map_json");
+
+    if (!needsUpgrade) {
+      return;
+    }
+
+    this.transaction(() => {
+      if (!nodeCols.has("active_generation")) {
+        this.db.exec(`ALTER TABLE nodes ADD COLUMN active_generation INTEGER NOT NULL DEFAULT 1;`);
+      }
+      if (!nodeCols.has("next_generation")) {
+        this.db.exec(`ALTER TABLE nodes ADD COLUMN next_generation INTEGER NOT NULL DEFAULT 1;`);
+        this.db.exec(`UPDATE nodes SET next_generation = active_generation;`);
+      }
+      if (!nodeCols.has("crypto_file_id")) {
+        this.db.exec(`ALTER TABLE nodes ADD COLUMN crypto_file_id TEXT;`);
+      }
+      if (!nodeCols.has("trash_batch_id")) {
+        this.db.exec(`ALTER TABLE nodes ADD COLUMN trash_batch_id TEXT;`);
+      }
+
+      if (!chunkCols.has("generation") || !chunkCols.has("byte_offset")) {
+        this.db.exec(`
+          CREATE TABLE chunks_v3 (
+            node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+            generation INTEGER NOT NULL DEFAULT 1,
+            chunk_index INTEGER NOT NULL,
+            byte_offset INTEGER NOT NULL DEFAULT 0,
+            message_id TEXT NOT NULL,
+            webhook_id TEXT REFERENCES webhooks(id) ON DELETE SET NULL,
+            webhook_url_enc TEXT NOT NULL,
+            plaintext_size INTEGER NOT NULL,
+            ciphertext_size INTEGER NOT NULL,
+            cdn_url TEXT,
+            cdn_expires_at INTEGER,
+            PRIMARY KEY (node_id, generation, chunk_index)
+          );
+          INSERT INTO chunks_v3 (
+            node_id, generation, chunk_index, byte_offset, message_id, webhook_id,
+            webhook_url_enc, plaintext_size, ciphertext_size, cdn_url, cdn_expires_at
+          )
+          SELECT
+            node_id,
+            1,
+            chunk_index,
+            COALESCE(
+              SUM(plaintext_size) OVER (
+                PARTITION BY node_id
+                ORDER BY chunk_index ASC
+                ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+              ),
+              0
+            ),
+            message_id,
+            webhook_id,
+            webhook_url_enc,
+            plaintext_size,
+            ciphertext_size,
+            cdn_url,
+            cdn_expires_at
+          FROM chunks;
+          DROP TABLE chunks;
+          ALTER TABLE chunks_v3 RENAME TO chunks;
+        `);
+      }
+
+      if (!lockCols.has("canonical_key")) {
+        this.db.exec(`
+          DROP TABLE webdav_locks;
+          CREATE TABLE webdav_locks (
+            token TEXT PRIMARY KEY,
+            canonical_key TEXT NOT NULL,
+            principal_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            scope TEXT NOT NULL DEFAULT 'exclusive',
+            depth TEXT NOT NULL DEFAULT '0',
+            owner_info TEXT,
+            expires_at INTEGER NOT NULL,
+            created_at TEXT NOT NULL
+          );
+        `);
+      }
+
+      if (!propCols.has("ns_map_json")) {
+        this.db.exec(`ALTER TABLE webdav_properties ADD COLUMN ns_map_json TEXT;`);
+      }
+    });
   }
 
   // --- Transactions ---
@@ -1097,16 +1222,19 @@ export class VaultDb {
       mimeType?: string;
       noncePrefix?: string;
       activeGeneration?: number;
+      cryptoFileId?: string | null;
     }
   ): NodeRecord | null {
     const existing = this.getNode(nodeId);
     if (!existing) return null;
     const now = new Date().toISOString();
+    const nextCryptoFileId =
+      update.cryptoFileId !== undefined ? update.cryptoFileId : existing.cryptoFileId;
     this.db
       .prepare(
         `UPDATE nodes
          SET size = ?, chunk_size = ?, total_chunks = ?, mime_type = ?,
-             nonce_prefix = ?, active_generation = ?, status = 'ready', updated_at = ?
+             nonce_prefix = ?, active_generation = ?, crypto_file_id = ?, status = 'ready', updated_at = ?
          WHERE id = ?`
       )
       .run(
@@ -1116,10 +1244,45 @@ export class VaultDb {
         update.mimeType ?? existing.mimeType,
         update.noncePrefix ?? existing.noncePrefix,
         update.activeGeneration ?? existing.activeGeneration,
+        nextCryptoFileId,
         now,
         nodeId
       );
     return this.getNode(nodeId);
+  }
+
+  /**
+   * Atomically reserves a strictly unique generation number for a node in SQLite so
+   * concurrent writers can never share or roll back each other's generation.
+   */
+  reserveNextGenerationInTx(nodeId: string): number {
+    const row = this.db
+      .prepare(
+        `UPDATE nodes SET next_generation = next_generation + 1 WHERE id = ? RETURNING next_generation`
+      )
+      .get(nodeId) as { next_generation: number } | undefined;
+    if (!row) {
+      throw new Error(`Node not found while allocating generation: ${nodeId}`);
+    }
+    return Number(row.next_generation);
+  }
+
+  allocateNodeGeneration(nodeId: string): number {
+    return this.transaction(() => this.reserveNextGenerationInTx(nodeId));
+  }
+
+  /**
+   * Moves staged chunks from a temporary staging node onto an existing logical node's reserved generation
+   * directly inside SQLite (used when a trailing-field multipart upload overwrites an existing file).
+   */
+  reassignStagingChunksToNode(
+    stagingNodeId: string,
+    targetNodeId: string,
+    targetGeneration: number
+  ): void {
+    this.db
+      .prepare(`UPDATE chunks SET node_id = ?, generation = ? WHERE node_id = ?`)
+      .run(targetNodeId, targetGeneration, stagingNodeId);
   }
 
   updateStagingFileMetadata(
@@ -1387,20 +1550,58 @@ export class VaultDb {
       .run(nodeId, generation);
   }
 
-  deleteChunksExceptGeneration(nodeId: string, keepGeneration: number): ChunkRecord[] {
-    const oldRows = this.db
-      .prepare(`SELECT * FROM chunks WHERE node_id = ? AND generation != ?`)
-      .all(nodeId, keepGeneration) as unknown as Array<Record<string, unknown>>;
-    const oldChunks = oldRows.map(toChunkRecord);
-    if (oldChunks.length > 0) {
-      this.db
-        .prepare(`DELETE FROM chunks WHERE node_id = ? AND generation != ?`)
-        .run(nodeId, keepGeneration);
-    }
-    return oldChunks;
+  /**
+   * SQLite-direct O(1) JS memory transfer of a specific generation's chunks to pending_discord_deletes,
+   * followed by deleting only that generation's chunk rows.
+   */
+  enqueueAndDeleteChunksForGeneration(nodeId: string, generation: number): number {
+    const now = new Date().toISOString();
+    const inserted = this.db
+      .prepare(
+        `INSERT INTO pending_discord_deletes (message_id, webhook_url_enc, attempts, created_at)
+         SELECT message_id, webhook_url_enc, 0, ?
+         FROM chunks
+         WHERE node_id = ? AND generation = ?`
+      )
+      .run(now, nodeId, generation);
+    this.db
+      .prepare(`DELETE FROM chunks WHERE node_id = ? AND generation = ?`)
+      .run(nodeId, generation);
+    return Number(inserted.changes);
   }
 
-  // --- Pending Discord Deletes (Durable Retry Queue) ---
+  /**
+   * SQLite-direct O(1) JS memory transfer of an entire node subtree's chunks into pending_discord_deletes.
+   */
+  enqueueSubtreeChunksForDelete(rootId: string): number {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `WITH RECURSIVE tree(id) AS (
+           SELECT id FROM nodes WHERE id = ?
+           UNION ALL
+           SELECT n.id FROM nodes n INNER JOIN tree t ON n.parent_id = t.id
+         )
+         INSERT INTO pending_discord_deletes (message_id, webhook_url_enc, attempts, created_at)
+         SELECT c.message_id, c.webhook_url_enc, 0, ?
+         FROM chunks c
+         WHERE c.node_id IN (SELECT id FROM tree)`
+      )
+      .run(rootId, now);
+    return Number(res.changes);
+  }
+
+  // --- Pending Discord Deletes (Durable Fair-Scheduled Retry Queue) ---
+  enqueuePendingDiscordDeleteRaw(messageId: string, webhookUrl: string): void {
+    const urlEnc = encryptSecret(this.masterKey, webhookUrl, CHUNK_WEBHOOK_SECRET_CTX);
+    this.db
+      .prepare(
+        `INSERT INTO pending_discord_deletes (message_id, webhook_url_enc, attempts, created_at)
+         VALUES (?, ?, 0, ?)`
+      )
+      .run(messageId, urlEnc, new Date().toISOString());
+  }
+
   enqueuePendingDiscordDeletes(chunks: Array<{ messageId: string; webhookUrlEnc: string }>): number {
     if (chunks.length === 0) return 0;
     const now = new Date().toISOString();
@@ -1415,8 +1616,9 @@ export class VaultDb {
   }
 
   listPendingDiscordDeletes(limit = 200): PendingDiscordDeleteRecord[] {
+    // Fair scheduling: lowest attempts first so permanently failing entries never starve fresh entries
     const rows = this.db
-      .prepare(`SELECT * FROM pending_discord_deletes ORDER BY id ASC LIMIT ?`)
+      .prepare(`SELECT * FROM pending_discord_deletes ORDER BY attempts ASC, id ASC LIMIT ?`)
       .all(limit) as unknown as Array<Record<string, unknown>>;
     return rows.map((r) => ({
       id: Number(r.id),
@@ -1777,10 +1979,19 @@ export class VaultDb {
   refreshWebDavLockForTarget(
     token: string,
     canonicalKey: string,
+    principalId: string,
+    isAdmin: boolean,
     expiresAt: number
   ): WebDavLockRecord | null {
     const now = Date.now();
     this.purgeExpiredWebDavLocks(now);
+    const lock = this.getWebDavLockByToken(token);
+    if (!lock || lock.canonicalKey !== canonicalKey) {
+      return null;
+    }
+    if (lock.principalId !== principalId && !isAdmin) {
+      return null;
+    }
     const res = this.db
       .prepare(`UPDATE webdav_locks SET expires_at = ? WHERE token = ? AND canonical_key = ? AND expires_at > ?`)
       .run(expiresAt, token, canonicalKey, now);
@@ -1801,27 +2012,38 @@ export class VaultDb {
       .run(nodeKey, pendingKey);
   }
 
-  // --- WebDAV Dead Properties ---
+  // --- WebDAV Dead Properties (Namespace-Aware) ---
   listWebDavProperties(nodeId: string): WebDavPropertyRecord[] {
     const rows = this.db
-      .prepare(`SELECT node_id, namespace, name, value_xml FROM webdav_properties WHERE node_id = ? ORDER BY namespace, name`)
+      .prepare(
+        `SELECT node_id, namespace, name, value_xml, ns_map_json FROM webdav_properties WHERE node_id = ? ORDER BY namespace, name`
+      )
       .all(nodeId) as unknown as Array<Record<string, unknown>>;
     return rows.map((r) => ({
       nodeId: String(r.node_id),
       namespace: String(r.namespace),
       name: String(r.name),
       valueXml: String(r.value_xml),
+      nsMapJson: r.ns_map_json ? String(r.ns_map_json) : null,
     }));
   }
 
-  setWebDavProperty(nodeId: string, namespace: string, name: string, valueXml: string): void {
+  setWebDavProperty(
+    nodeId: string,
+    namespace: string,
+    name: string,
+    valueXml: string,
+    nsMapJson: string | null = null
+  ): void {
     this.db
       .prepare(
-        `INSERT INTO webdav_properties (node_id, namespace, name, value_xml)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(node_id, namespace, name) DO UPDATE SET value_xml = excluded.value_xml`
+        `INSERT INTO webdav_properties (node_id, namespace, name, value_xml, ns_map_json)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(node_id, namespace, name) DO UPDATE SET
+           value_xml = excluded.value_xml,
+           ns_map_json = excluded.ns_map_json`
       )
-      .run(nodeId, namespace, name, valueXml);
+      .run(nodeId, namespace, name, valueXml, nsMapJson);
   }
 
   removeWebDavProperty(nodeId: string, namespace: string, name: string): void {

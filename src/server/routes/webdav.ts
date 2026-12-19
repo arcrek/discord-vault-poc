@@ -157,6 +157,7 @@ interface PropPatchOp {
   namespace: string;
   name: string;
   valueXml: string;
+  nsMapJson: string | null;
 }
 
 type PropfindQuery =
@@ -164,18 +165,41 @@ type PropfindQuery =
   | { kind: "propname" }
   | { kind: "prop"; props: XmlPropKey[] };
 
+function collectReferencedNamespaces(
+  valueXml: string,
+  localNs: Map<string, string>
+): Record<string, string> {
+  const used: Record<string, string> = {};
+  if (!valueXml) return used;
+  // Find all element/attribute prefixes used inside valueXml (e.g. <Z:inner or Z:attr=)
+  const prefixRegex = /(?:<\/?|[\s])([A-Za-z_][A-Za-z0-9._-]*):[A-Za-z_][A-Za-z0-9._-]*/g;
+  let m: RegExpExecArray | null;
+  while ((m = prefixRegex.exec(valueXml)) !== null) {
+    const pfx = m[1]!;
+    if (pfx === "xml" || pfx === "xmlns") continue;
+    const uri = localNs.get(pfx);
+    if (uri !== undefined) {
+      used[pfx] = uri;
+    }
+  }
+  // Also preserve default xmlns if unprefixed child elements appear inside valueXml
+  if (/<[A-Za-z_][A-Za-z0-9._-]*(?=[\s/>])/.test(valueXml) && localNs.has("")) {
+    used[""] = localNs.get("")!;
+  }
+  return used;
+}
+
 function parsePropElementsFromInnerXml(
   innerXml: string,
   inheritedNs: Map<string, string>
-): Array<{ namespace: string; name: string; valueXml: string }> {
-  const results: Array<{ namespace: string; name: string; valueXml: string }> = [];
+): Array<{ namespace: string; name: string; valueXml: string; nsMapJson: string | null }> {
+  const results: Array<{ namespace: string; name: string; valueXml: string; nsMapJson: string | null }> = [];
   const trimmed = innerXml.trim();
   let pos = 0;
 
   while (pos < trimmed.length) {
     const lt = trimmed.indexOf("<", pos);
     if (lt === -1) break;
-    // Skip comments / processing instructions / closing tags
     if (trimmed.startsWith("<!--", lt)) {
       const endComment = trimmed.indexOf("-->", lt + 4);
       pos = endComment === -1 ? trimmed.length : endComment + 3;
@@ -208,14 +232,12 @@ function parsePropElementsFromInnerXml(
 
     const afterOpen = lt + openMatch[0].length;
     if (selfClosing) {
-      results.push({ namespace, name: localName, valueXml: "" });
+      results.push({ namespace, name: localName, valueXml: "", nsMapJson: null });
       pos = afterOpen;
       continue;
     }
 
-    // Find matching closing tag (handling nested elements of the same tag name)
     let depth = 1;
-    let scan = afterOpen;
     const tagRegex = new RegExp(`<(/?)${fullTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s[^>]*)?(/?)>`, "g");
     tagRegex.lastIndex = afterOpen;
     let closeStart = -1;
@@ -235,15 +257,15 @@ function parsePropElementsFromInnerXml(
       } else {
         depth++;
       }
-      scan = tm.index + tm[0].length;
     }
-    void scan;
 
     if (closeStart === -1) {
       break;
     }
     const valueXml = trimmed.slice(afterOpen, closeStart);
-    results.push({ namespace, name: localName, valueXml });
+    const usedNs = collectReferencedNamespaces(valueXml, localNs);
+    const nsMapJson = Object.keys(usedNs).length > 0 ? JSON.stringify(usedNs) : null;
+    results.push({ namespace, name: localName, valueXml, nsMapJson });
     pos = closeEnd;
   }
 
@@ -315,6 +337,7 @@ function parseProppatchBody(xmlBody: string): PropPatchOp[] | null {
         namespace: item.namespace,
         name: item.name,
         valueXml: item.valueXml,
+        nsMapJson: item.nsMapJson,
       });
     }
   }
@@ -331,16 +354,59 @@ function renderEmptyPropTag(namespace: string, name: string): string {
   return `<P:${name} xmlns:P="${escapeXml(namespace)}"/>`;
 }
 
-function renderValuePropTag(namespace: string, name: string, valueXml: string): string {
+function renderValuePropTag(
+  namespace: string,
+  name: string,
+  valueXml: string,
+  nsMapJson?: string | null
+): string {
+  let extraNs: Record<string, string> = {};
+  if (nsMapJson) {
+    try {
+      const parsed = JSON.parse(nsMapJson) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        extraNs = parsed as Record<string, string>;
+      }
+    } catch {
+      extraNs = {};
+    }
+  }
+
+  // Choose an outer prefix that does not collide with any nested prefix binding
+  let outerPrefix = "P";
+  let suffix = 0;
+  while (outerPrefix in extraNs && extraNs[outerPrefix] !== namespace) {
+    suffix += 1;
+    outerPrefix = `P${suffix}`;
+  }
+
+  const extraAttrs: string[] = [];
+  for (const [pfx, uri] of Object.entries(extraNs)) {
+    if (pfx === "") {
+      if (namespace !== "") {
+        extraAttrs.push(`xmlns="${escapeXml(uri)}"`);
+      }
+    } else if (pfx === "D" && uri === DAV_NS) {
+      continue;
+    } else if (pfx === outerPrefix && uri === namespace) {
+      continue;
+    } else {
+      extraAttrs.push(`xmlns:${pfx}="${escapeXml(uri)}"`);
+    }
+  }
+  const attrSuffix = extraAttrs.length > 0 ? ` ${extraAttrs.join(" ")}` : "";
+
   if (namespace === DAV_NS) {
-    return valueXml ? `<D:${name}>${valueXml}</D:${name}>` : `<D:${name}/>`;
+    return valueXml ? `<D:${name}${attrSuffix}>${valueXml}</D:${name}>` : `<D:${name}${attrSuffix}/>`;
   }
   if (!namespace) {
-    return valueXml ? `<${name} xmlns="">${valueXml}</${name}>` : `<${name} xmlns=""/>`;
+    return valueXml
+      ? `<${name} xmlns=""${attrSuffix}>${valueXml}</${name}>`
+      : `<${name} xmlns=""${attrSuffix}/>`;
   }
   return valueXml
-    ? `<P:${name} xmlns:P="${escapeXml(namespace)}">${valueXml}</P:${name}>`
-    : `<P:${name} xmlns:P="${escapeXml(namespace)}"/>`;
+    ? `<${outerPrefix}:${name} xmlns:${outerPrefix}="${escapeXml(namespace)}"${attrSuffix}>${valueXml}</${outerPrefix}:${name}>`
+    : `<${outerPrefix}:${name} xmlns:${outerPrefix}="${escapeXml(namespace)}"${attrSuffix}/>`;
 }
 
 // --- Canonical Resource Resolution & Shared Mount Disambiguation ---
@@ -399,28 +465,51 @@ function buildParentChainKeys(db: VaultDb, ownerId: string, parentNode: NodeReco
 }
 
 function buildSharedMountEntries(db: VaultDb, userId: string): SharedMountEntry[] {
-  const shares = db.listSharesWithUser(userId);
-  const nameCounts = new Map<string, number>();
+  // Sort deterministically so mount names remain stable regardless of insertion order
+  const shares = db
+    .listSharesWithUser(userId)
+    .slice()
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.nodeId.localeCompare(b.nodeId));
+
+  const activeItems: Array<{ share: InternalShareDto; node: NodeRecord }> = [];
+  const literalNameCounts = new Map<string, number>();
   const ownerNameCounts = new Map<string, number>();
-  for (const s of shares) {
-    nameCounts.set(s.nodeName, (nameCounts.get(s.nodeName) ?? 0) + 1);
-    const pairKey = `${s.ownerUsername}::${s.nodeName}`;
-    ownerNameCounts.set(pairKey, (ownerNameCounts.get(pairKey) ?? 0) + 1);
-  }
-  const entries: SharedMountEntry[] = [];
+
   for (const share of shares) {
     const node = db.getNode(share.nodeId);
     if (!node || node.trashedAt !== null || node.status !== "ready") continue;
+    activeItems.push({ share, node });
+    literalNameCounts.set(share.nodeName, (literalNameCounts.get(share.nodeName) ?? 0) + 1);
     const pairKey = `${share.ownerUsername}::${share.nodeName}`;
+    ownerNameCounts.set(pairKey, (ownerNameCounts.get(pairKey) ?? 0) + 1);
+  }
+
+  // Allocate strictly unique mount names across the complete set of literal AND generated names
+  const usedNames = new Set<string>();
+  const entries: SharedMountEntry[] = [];
+
+  for (const { share, node } of activeItems) {
+    const pairKey = `${share.ownerUsername}::${share.nodeName}`;
+    const ownerCandidate = `${share.nodeName} (${share.ownerUsername})`;
     let displayName: string;
-    if ((nameCounts.get(share.nodeName) ?? 0) <= 1) {
+
+    if ((literalNameCounts.get(share.nodeName) ?? 0) === 1 && !usedNames.has(share.nodeName)) {
       displayName = share.nodeName;
-    } else if ((ownerNameCounts.get(pairKey) ?? 0) <= 1) {
-      displayName = `${share.nodeName} (${share.ownerUsername})`;
+    } else if (
+      (ownerNameCounts.get(pairKey) ?? 0) === 1 &&
+      !literalNameCounts.has(ownerCandidate) &&
+      !usedNames.has(ownerCandidate)
+    ) {
+      displayName = ownerCandidate;
     } else {
-      // Deterministic unique mount name even when same owner shares multiple same-named items
-      displayName = `${share.nodeName} (${share.ownerUsername}-${node.id.slice(0, 6)})`;
+      let candidate = `${share.nodeName} (${share.ownerUsername}-${node.id.slice(0, 8)})`;
+      if (usedNames.has(candidate) || literalNameCounts.has(candidate)) {
+        candidate = `${share.nodeName} (${share.ownerUsername}-${node.id})`;
+      }
+      displayName = candidate;
     }
+
+    usedNames.add(displayName);
     entries.push({ displayName, share, node });
   }
   return entries;
@@ -672,7 +761,7 @@ ${names.join("\n")}
       propsXml.push(`        ${v}`);
     }
     for (const dp of entry.deadProps) {
-      propsXml.push(`        ${renderValuePropTag(dp.namespace, dp.name, dp.valueXml)}`);
+      propsXml.push(`        ${renderValuePropTag(dp.namespace, dp.name, dp.valueXml, dp.nsMapJson)}`);
     }
     return `  <D:response>
     <D:href>${escapeXml(entry.href)}</D:href>
@@ -700,7 +789,7 @@ ${propsXml.join("\n")}
     }
     const dead = deadMap.get(`${req.namespace}\0${req.name}`);
     if (dead) {
-      foundXml.push(`        ${renderValuePropTag(dead.namespace, dead.name, dead.valueXml)}`);
+      foundXml.push(`        ${renderValuePropTag(dead.namespace, dead.name, dead.valueXml, dead.nsMapJson)}`);
       continue;
     }
     missingXml.push(`        ${renderEmptyPropTag(req.namespace, req.name)}`);
@@ -790,9 +879,21 @@ export function createWebDavRoutes(
       if (affectingLocks.length === 0) return null;
       const provided = new Set(extractIfTokens(c.req.header("if")));
       for (const lock of affectingLocks) {
-        if (!provided.has(lock.token)) {
+        const isOwnerPrincipal = lock.principalId === user.id || user.role === "admin";
+        if (!provided.has(lock.token) || !isOwnerPrincipal) {
           return new Response("Locked", { status: 423 });
         }
+      }
+      return null;
+    };
+
+    const checkSubtreeLockConflict = (node: NodeRecord): Response | null => {
+      if (node.type !== "folder") return null;
+      const descendants = db.getSubtreeNodes(node.id);
+      for (const d of descendants) {
+        if (d.id === node.id) continue;
+        const descLocked = checkLockConflict(`node:${d.id}`, []);
+        if (descLocked) return descLocked;
       }
       return null;
     };
@@ -1082,14 +1183,8 @@ export function createWebDavRoutes(
         }
 
         // Also ensure no descendant inside a folder being deleted is locked without token
-        if (target.node.type === "folder") {
-          const descendants = db.getSubtreeNodes(target.node.id);
-          for (const d of descendants) {
-            if (d.id === target.node.id) continue;
-            const descLocked = checkLockConflict(`node:${d.id}`, []);
-            if (descLocked) return descLocked;
-          }
-        }
+        const descLocked = checkSubtreeLockConflict(target.node);
+        if (descLocked) return descLocked;
 
         fsService.trashNode(user.id, target.node.id);
         db.addAuditLog({
@@ -1126,9 +1221,15 @@ export function createWebDavRoutes(
         if (method === "MOVE") {
           const srcLocked = checkLockConflict(target.canonicalKey, target.ancestorKeys);
           if (srcLocked) return srcLocked;
+          const srcDescLocked = checkSubtreeLockConflict(target.node);
+          if (srcDescLocked) return srcDescLocked;
         }
         const dstLocked = checkLockConflict(dest.canonicalKey, dest.ancestorKeys);
         if (dstLocked) return dstLocked;
+        if (dest.kind === "node") {
+          const dstDescLocked = checkSubtreeLockConflict(dest.node);
+          if (dstDescLocked) return dstDescLocked;
+        }
 
         const overwrite = (c.req.header("overwrite") ?? "T").trim().toUpperCase() !== "F";
 
@@ -1174,6 +1275,9 @@ export function createWebDavRoutes(
             newName: targetName,
             overwrite,
           });
+          if (dest.kind === "missing") {
+            db.migratePendingWebDavLockToNode(dest.canonicalKey, `node:${moved.node.id}`);
+          }
           db.addAuditLog({
             userId: user.id,
             username: user.username,
@@ -1189,6 +1293,9 @@ export function createWebDavRoutes(
             newName: targetName,
             overwrite,
           });
+          if (dest.kind === "missing") {
+            db.migratePendingWebDavLockToNode(dest.canonicalKey, `node:${copied.node.id}`);
+          }
           db.addAuditLog({
             userId: user.id,
             username: user.username,
@@ -1220,15 +1327,28 @@ export function createWebDavRoutes(
         const depthHeader = (c.req.header("depth") ?? "infinity").trim().toLowerCase();
         const depth = depthHeader === "0" ? "0" : "infinity";
 
-        // Lock refresh via If header: must match the target's canonicalKey!
+        // Lock refresh via If header: must match BOTH target canonicalKey AND lock owner principal!
         const ifTokens = extractIfTokens(c.req.header("if"));
         const bodyText = await c.req.text().catch(() => "");
         if (ifTokens.length > 0 && bodyText.trim() === "") {
-          const refreshed = db.refreshWebDavLockForTarget(ifTokens[0]!, target.canonicalKey, expiresAt);
-          if (!refreshed) {
+          const lock = db.getWebDavLockByToken(ifTokens[0]!);
+          if (!lock || lock.canonicalKey !== target.canonicalKey) {
             return new Response("Precondition Failed: lock token does not match target resource", {
               status: 412,
             });
+          }
+          if (lock.principalId !== user.id && user.role !== "admin") {
+            return new Response("Forbidden: lock owned by another principal", { status: 403 });
+          }
+          const refreshed = db.refreshWebDavLockForTarget(
+            ifTokens[0]!,
+            target.canonicalKey,
+            user.id,
+            user.role === "admin",
+            expiresAt
+          );
+          if (!refreshed) {
+            return new Response("Precondition Failed", { status: 412 });
           }
           return xmlResponse(
             `<D:prop xmlns:D="DAV:">${renderLockDiscoveryXml([refreshed])}</D:prop>`,
@@ -1368,11 +1488,11 @@ ${propstats.join("\n")}
           );
         }
 
-        // Apply all dead-property updates atomically in one SQLite transaction
+        // Apply all dead-property updates atomically in one SQLite transaction (preserving XML namespaces)
         db.transaction(() => {
           for (const op of ops) {
             if (op.action === "set") {
-              db.setWebDavProperty(target.node.id, op.namespace, op.name, op.valueXml);
+              db.setWebDavProperty(target.node.id, op.namespace, op.name, op.valueXml, op.nsMapJson);
             } else {
               db.removeWebDavProperty(target.node.id, op.namespace, op.name);
             }

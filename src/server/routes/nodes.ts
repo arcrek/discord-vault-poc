@@ -142,13 +142,16 @@ export function createNodeRoutes(
           contentLength: null,
           stream: parsed.stream,
           overwrite,
-          resolveTrailingParentId: async () => {
-            const allFields = await parsed.trailingFieldsReady;
-            if (allFields.parentId && allFields.parentId.trim() !== "") {
-              return allFields.parentId.trim();
-            }
-            return initialParent;
-          },
+          resolveTrailingParentId:
+            initialParent !== null
+              ? undefined
+              : async () => {
+                  const allFields = await parsed.trailingFieldsReady;
+                  if (allFields.parentId && allFields.parentId.trim() !== "") {
+                    return allFields.parentId.trim();
+                  }
+                  return null;
+                },
         });
         db.addAuditLog({
           userId: user.id,
