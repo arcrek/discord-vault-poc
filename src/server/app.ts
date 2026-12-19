@@ -9,11 +9,13 @@ import { Hono } from "hono";
 import { serveStatic } from "@hono/node-server/serve-static";
 import {
   GCM_TAG_BYTES,
+  MAX_CHUNKS,
   NONCE_PREFIX_BYTES,
   computeTotalChunks,
   decodeBase64Url,
 } from "../shared/crypto.js";
 import type {
+  ChunkMode,
   ChunkUploadResponse,
   DeleteFileResponse,
   FileDetailResponse,
@@ -135,7 +137,9 @@ export function createApp(options: CreateAppOptions): Hono {
     const payload: PublicConfigResponse = {
       poolSize: pool.size,
       defaultChunkSizeBytes: config.chunkSizeBytes,
+      defaultMinChunkSizeBytes: config.minChunkSizeBytes,
       maxChunkSizeBytes: config.maxChunkSizeBytes,
+      defaultRandomizeChunks: true,
     };
     return c.json(payload);
   });
@@ -193,13 +197,39 @@ export function createApp(options: CreateAppOptions): Hono {
       return c.json({ error: `Invalid chunkSize (must be 1..${config.maxChunkSizeBytes})` }, 400);
     }
 
-    const expectedTotalChunks = computeTotalChunks(body.size, body.chunkSize);
+    const chunkMode: ChunkMode = body.chunkMode === undefined ? "fixed" : body.chunkMode;
+    if (chunkMode !== "fixed" && chunkMode !== "random") {
+      return c.json({ error: "Invalid chunkMode (expected 'random' or 'fixed')" }, 400);
+    }
+
+    const minExpectedTotalChunks = computeTotalChunks(body.size, body.chunkSize);
+    if (minExpectedTotalChunks > MAX_CHUNKS) {
+      return c.json({ error: `File requires too many chunks (max ${MAX_CHUNKS})` }, 400);
+    }
+
     if (
       typeof body.totalChunks !== "number" ||
       !Number.isInteger(body.totalChunks) ||
-      body.totalChunks !== expectedTotalChunks
+      body.totalChunks < 1 ||
+      body.totalChunks > MAX_CHUNKS
     ) {
-      return c.json({ error: `Invalid totalChunks (expected ${expectedTotalChunks})` }, 400);
+      return c.json({ error: "Invalid totalChunks" }, 400);
+    }
+
+    if (chunkMode === "fixed") {
+      if (body.totalChunks !== minExpectedTotalChunks) {
+        return c.json({ error: `Invalid totalChunks (expected ${minExpectedTotalChunks})` }, 400);
+      }
+    } else {
+      const maxAllowedChunks = body.size === 0 ? 1 : Math.min(MAX_CHUNKS, body.size);
+      if (body.totalChunks < minExpectedTotalChunks || body.totalChunks > maxAllowedChunks) {
+        return c.json(
+          {
+            error: `Invalid totalChunks for random chunk mode (expected ${minExpectedTotalChunks}..${maxAllowedChunks})`,
+          },
+          400
+        );
+      }
     }
 
     if (!isValidNoncePrefix(body.noncePrefix)) {
@@ -350,8 +380,10 @@ export function createApp(options: CreateAppOptions): Hono {
       );
     }
 
+    let summedPlaintextSize = 0;
     for (let i = 0; i < file.totalChunks; i++) {
-      if (chunks[i]?.chunkIndex !== i) {
+      const chunk = chunks[i];
+      if (!chunk || chunk.chunkIndex !== i) {
         return c.json(
           {
             error: `Missing chunk index ${i}`,
@@ -361,6 +393,16 @@ export function createApp(options: CreateAppOptions): Hono {
           400
         );
       }
+      summedPlaintextSize += chunk.plaintextSize;
+    }
+
+    if (summedPlaintextSize !== file.size) {
+      return c.json(
+        {
+          error: `Uploaded plaintext size mismatch (expected ${file.size} bytes, got ${summedPlaintextSize} bytes)`,
+        },
+        400
+      );
     }
 
     const updated = db.markFileReady(fileId);

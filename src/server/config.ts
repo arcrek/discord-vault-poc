@@ -1,17 +1,23 @@
 import fs from "node:fs";
 import path from "node:path";
+import {
+  DEFAULT_RANDOM_MIN_CHUNK_BYTES,
+  DISCORD_STANDARD_MAX_CHUNK_BYTES,
+} from "../shared/crypto.js";
 import { redactWebhookSecrets, validateWebhookUrl } from "./discord.js";
 
 export const DEFAULT_PORT = 3000;
 export const DEFAULT_HOST = "127.0.0.1";
-export const DEFAULT_CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MiB
-export const MAX_CHUNK_SIZE_BYTES = 8 * 1024 * 1024; // 8 MiB
+export const DEFAULT_CHUNK_SIZE_BYTES = DISCORD_STANDARD_MAX_CHUNK_BYTES; // 9.5 MiB (standard Discord max safe ceiling)
+export const DEFAULT_MIN_CHUNK_SIZE_BYTES = DEFAULT_RANDOM_MIN_CHUNK_BYTES; // 2 MiB
+export const MAX_CHUNK_SIZE_BYTES = DISCORD_STANDARD_MAX_CHUNK_BYTES; // 9.5 MiB
 export const DEFAULT_DB_PATH = "./data/vault.sqlite";
 
 export interface ServerConfig {
   port: number;
   host: string;
   chunkSizeBytes: number;
+  minChunkSizeBytes: number;
   maxChunkSizeBytes: number;
   dbPath: string;
   webhookUrls: string[];
@@ -106,6 +112,16 @@ export function loadConfig(options: LoadConfigOptions = {}): ServerConfig {
     throw new Error(`CHUNK_SIZE_BYTES must be between 1 and ${MAX_CHUNK_SIZE_BYTES}`);
   }
 
+  const defaultMin = Math.min(DEFAULT_MIN_CHUNK_SIZE_BYTES, chunkSizeBytes);
+  const minChunkSizeBytes =
+    merged.MIN_CHUNK_SIZE_BYTES && merged.MIN_CHUNK_SIZE_BYTES.trim() !== ""
+      ? parseStrictInt(merged.MIN_CHUNK_SIZE_BYTES, "MIN_CHUNK_SIZE_BYTES")
+      : defaultMin;
+
+  if (minChunkSizeBytes <= 0 || minChunkSizeBytes > chunkSizeBytes) {
+    throw new Error(`MIN_CHUNK_SIZE_BYTES must be between 1 and ${chunkSizeBytes}`);
+  }
+
   const dbPath = merged.DB_PATH && merged.DB_PATH.trim() !== "" ? merged.DB_PATH.trim() : DEFAULT_DB_PATH;
 
   const rawWebhookList =
@@ -128,6 +144,7 @@ export function loadConfig(options: LoadConfigOptions = {}): ServerConfig {
     port,
     host,
     chunkSizeBytes,
+    minChunkSizeBytes,
     maxChunkSizeBytes: MAX_CHUNK_SIZE_BYTES,
     dbPath,
     webhookUrls,

@@ -1,8 +1,9 @@
 import {
+  buildChunkOffsets,
   decodeBase64Url,
   decryptChunk,
   deriveFileKey,
-  planChunksForByteRange,
+  planChunksForVariableByteRange,
 } from "../shared/crypto";
 import type {
   FileMetadata,
@@ -16,6 +17,8 @@ interface RegisteredFileEntry {
   file: FileMetadata;
   fileKey: CryptoKey;
   noncePrefix: Uint8Array;
+  chunkSizes: number[];
+  chunkOffsets: number[];
 }
 
 interface UnregisterFilePayload {
@@ -39,10 +42,13 @@ async function registerEntry(payload: StreamRegistrationPayload): Promise<Regist
   const masterKey = decodeBase64Url(payload.keyBase64Url);
   const fileKey = await deriveFileKey(masterKey, payload.fileId);
   const noncePrefix = decodeBase64Url(payload.file.noncePrefix);
+  const { offsets } = buildChunkOffsets(payload.chunkSizes);
   const entry: RegisteredFileEntry = {
     file: payload.file,
     fileKey,
     noncePrefix,
+    chunkSizes: payload.chunkSizes,
+    chunkOffsets: offsets,
   };
   registry.set(payload.fileId, entry);
   return entry;
@@ -101,15 +107,16 @@ async function requestKeyFromClients(fileId: string): Promise<RegisteredFileEntr
       channel.port1.onmessage = async (msgEvent: MessageEvent) => {
         clearTimeout(timeout);
         const resp = msgEvent.data as
-          | { ok?: boolean; file?: FileMetadata; keyBase64Url?: string }
+          | { ok?: boolean; file?: FileMetadata; chunkSizes?: number[]; keyBase64Url?: string }
           | null
           | undefined;
-        if (resp?.ok && resp.file && resp.keyBase64Url) {
+        if (resp?.ok && resp.file && resp.chunkSizes && resp.keyBase64Url) {
           try {
             const registered = await registerEntry({
               type: "REGISTER_FILE",
               fileId,
               file: resp.file,
+              chunkSizes: resp.chunkSizes,
               keyBase64Url: resp.keyBase64Url,
             });
             resolve(registered);
@@ -141,7 +148,7 @@ interface ParsedRange {
 function parseSingleByteRange(
   rangeHeader: string,
   totalSize: number,
-  chunkSize: number
+  chunkSizes: number[]
 ): ParsedRange | null {
   const trimmed = rangeHeader.trim();
   if (!trimmed.toLowerCase().startsWith("bytes=")) {
@@ -187,12 +194,12 @@ function parseSingleByteRange(
   }
 
   // Open-ended range: bytes=<start>-
-  // Cap the 206 window to the end of the chunk containing `start` so video/audio
+  // Cap the 206 window to the end of the variable-size chunk containing `start` so video/audio
   // initial loads and seeks fetch ONLY the single chunk needed instead of eagerly
-  // streaming all remaining chunks. RFC 9110 explicitly allows returning a smaller
-  // Content-Range slice for 206 Partial Content.
+  // streaming all remaining chunks.
   if (endPart === "") {
-    const chunkEnd = (Math.floor(start / chunkSize) + 1) * chunkSize - 1;
+    const startPlan = planChunksForVariableByteRange(chunkSizes, start, start)[0]!;
+    const chunkEnd = startPlan.chunkStartOffset + startPlan.chunkPlaintextSize - 1;
     const end = Math.min(totalSize - 1, chunkEnd);
     return { start, end };
   }
@@ -262,6 +269,8 @@ async function fetchAndDecryptChunk(
       chunkIndex,
       totalChunks: entry.file.totalChunks,
       isFinal: chunkIndex === entry.file.totalChunks - 1,
+      chunkByteOffset: entry.chunkOffsets[chunkIndex]!,
+      plaintextSize: entry.chunkSizes[chunkIndex]!,
     });
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
@@ -349,7 +358,7 @@ async function handleStreamRequest(request: Request, fileId: string, isDownload:
 
   // HTTP 206 Partial Content flow
   if (rangeHeader !== null) {
-    const parsed = parseSingleByteRange(rangeHeader, file.size, file.chunkSize);
+    const parsed = parseSingleByteRange(rangeHeader, file.size, entry.chunkSizes);
     if (!parsed) {
       return new Response(null, {
         status: 416,
@@ -361,7 +370,7 @@ async function handleStreamRequest(request: Request, fileId: string, isDownload:
       });
     }
 
-    const plans = planChunksForByteRange(file.size, file.chunkSize, parsed.start, parsed.end);
+    const plans = planChunksForVariableByteRange(entry.chunkSizes, parsed.start, parsed.end);
     const contentLength = parsed.end - parsed.start + 1;
     const abortController = new AbortController();
 

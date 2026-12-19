@@ -4,8 +4,13 @@ export const NONCE_BYTES = 12;
 export const GCM_TAG_BYTES = 16;
 export const MAX_CHUNKS = 0xffffffff;
 
+// Safe ceiling for standard (unboosted) Discord servers (10 MiB attachment cap minus ~512 KiB
+// headroom for 16-byte AES-GCM tag + multipart/form-data headers & payload_json).
+export const DISCORD_STANDARD_MAX_CHUNK_BYTES = 9_961_472; // 9.5 MiB
+export const DEFAULT_RANDOM_MIN_CHUNK_BYTES = 2_097_152; // 2 MiB
+
 const HKDF_INFO = new TextEncoder().encode("discord-vault-poc-aes256gcm-v1");
-const AAD_MAGIC = new Uint8Array([0x44, 0x56, 0x31]); // "DV1"
+const AAD_MAGIC = new Uint8Array([0x44, 0x56, 0x32]); // "DV2"
 
 export interface ChunkCryptoParams {
   fileId: string;
@@ -13,6 +18,14 @@ export interface ChunkCryptoParams {
   chunkIndex: number;
   totalChunks: number;
   isFinal: boolean;
+  chunkByteOffset: number;
+  plaintextSize: number;
+}
+
+export interface PlannedChunk {
+  chunkIndex: number;
+  offset: number;
+  plaintextSize: number;
 }
 
 export function encodeBase64Url(bytes: Uint8Array): string {
@@ -93,7 +106,9 @@ export function buildChunkAad(
   fileId: string,
   chunkIndex: number,
   totalChunks: number,
-  isFinal: boolean
+  isFinal: boolean,
+  chunkByteOffset: number,
+  plaintextSize: number
 ): Uint8Array {
   if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex > MAX_CHUNKS) {
     throw new Error(`Invalid chunkIndex: ${chunkIndex}`);
@@ -101,8 +116,15 @@ export function buildChunkAad(
   if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > MAX_CHUNKS) {
     throw new Error(`Invalid totalChunks: ${totalChunks}`);
   }
+  if (!Number.isSafeInteger(chunkByteOffset) || chunkByteOffset < 0) {
+    throw new Error(`Invalid chunkByteOffset: ${chunkByteOffset}`);
+  }
+  if (!Number.isInteger(plaintextSize) || plaintextSize < 0 || plaintextSize > MAX_CHUNKS) {
+    throw new Error(`Invalid plaintextSize: ${plaintextSize}`);
+  }
   const fileIdBytes = new TextEncoder().encode(fileId);
-  const aad = new Uint8Array(AAD_MAGIC.length + fileIdBytes.length + 1 + 4 + 4 + 1);
+  // "DV2"(3) + fileId + 0x00(1) + chunkIndex(4) + totalChunks(4) + isFinal(1) + chunkByteOffset(8) + plaintextSize(4)
+  const aad = new Uint8Array(AAD_MAGIC.length + fileIdBytes.length + 1 + 4 + 4 + 1 + 8 + 4);
   let offset = 0;
   aad.set(AAD_MAGIC, offset);
   offset += AAD_MAGIC.length;
@@ -114,7 +136,10 @@ export function buildChunkAad(
   offset += 4;
   view.setUint32(offset, totalChunks, false);
   offset += 4;
-  aad[offset] = isFinal ? 1 : 0;
+  aad[offset++] = isFinal ? 1 : 0;
+  view.setBigUint64(offset, BigInt(chunkByteOffset), false);
+  offset += 8;
+  view.setUint32(offset, plaintextSize, false);
   return aad;
 }
 
@@ -123,8 +148,20 @@ export async function encryptChunk(
   plaintext: Uint8Array,
   params: ChunkCryptoParams
 ): Promise<Uint8Array> {
+  if (plaintext.byteLength !== params.plaintextSize) {
+    throw new Error(
+      `Plaintext length mismatch: buffer has ${plaintext.byteLength} bytes, params.plaintextSize is ${params.plaintextSize}`
+    );
+  }
   const nonce = buildChunkNonce(params.noncePrefix, params.chunkIndex);
-  const aad = buildChunkAad(params.fileId, params.chunkIndex, params.totalChunks, params.isFinal);
+  const aad = buildChunkAad(
+    params.fileId,
+    params.chunkIndex,
+    params.totalChunks,
+    params.isFinal,
+    params.chunkByteOffset,
+    params.plaintextSize
+  );
   const plainBuf = plaintext.buffer.slice(plaintext.byteOffset, plaintext.byteOffset + plaintext.byteLength) as ArrayBuffer;
   const encrypted = await globalThis.crypto.subtle.encrypt(
     {
@@ -148,7 +185,14 @@ export async function decryptChunk(
     throw new Error("Ciphertext shorter than AES-GCM authentication tag");
   }
   const nonce = buildChunkNonce(params.noncePrefix, params.chunkIndex);
-  const aad = buildChunkAad(params.fileId, params.chunkIndex, params.totalChunks, params.isFinal);
+  const aad = buildChunkAad(
+    params.fileId,
+    params.chunkIndex,
+    params.totalChunks,
+    params.isFinal,
+    params.chunkByteOffset,
+    params.plaintextSize
+  );
   const cipherBuf = ciphertext.buffer.slice(ciphertext.byteOffset, ciphertext.byteOffset + ciphertext.byteLength) as ArrayBuffer;
   const decrypted = await globalThis.crypto.subtle.decrypt(
     {
@@ -160,7 +204,13 @@ export async function decryptChunk(
     fileKey,
     cipherBuf
   );
-  return new Uint8Array(decrypted);
+  const plain = new Uint8Array(decrypted);
+  if (plain.byteLength !== params.plaintextSize) {
+    throw new Error(
+      `Decrypted length mismatch: expected ${params.plaintextSize} bytes, got ${plain.byteLength}`
+    );
+  }
+  return plain;
 }
 
 export interface ChunkSlicePlan {
@@ -181,24 +231,128 @@ export function computeTotalChunks(totalSize: number, chunkSize: number): number
   return totalSize === 0 ? 1 : Math.ceil(totalSize / chunkSize);
 }
 
-export function planChunksForByteRange(
+export function planFixedChunks(totalSize: number, chunkSize: number): PlannedChunk[] {
+  const totalChunks = computeTotalChunks(totalSize, chunkSize);
+  if (totalSize === 0) {
+    return [{ chunkIndex: 0, offset: 0, plaintextSize: 0 }];
+  }
+  const chunks: PlannedChunk[] = [];
+  for (let i = 0; i < totalChunks; i++) {
+    const offset = i * chunkSize;
+    const plaintextSize = Math.min(chunkSize, totalSize - offset);
+    chunks.push({ chunkIndex: i, offset, plaintextSize });
+  }
+  return chunks;
+}
+
+function defaultCryptoRandomFloat(): number {
+  const arr = new Uint32Array(1);
+  globalThis.crypto.getRandomValues(arr);
+  return arr[0]! / 0x100000000;
+}
+
+function randomIntInclusive(min: number, max: number, randomFloat: () => number): number {
+  if (min >= max) return min;
+  const r = Math.min(0.999999999999, Math.max(0, randomFloat()));
+  return min + Math.floor(r * (max - min + 1));
+}
+
+export function planRandomChunks(
   totalSize: number,
-  chunkSize: number,
+  minChunkSize: number,
+  maxChunkSize: number,
+  randomFloat: () => number = defaultCryptoRandomFloat
+): PlannedChunk[] {
+  if (!Number.isSafeInteger(totalSize) || totalSize < 0) {
+    throw new Error(`Invalid totalSize: ${totalSize}`);
+  }
+  if (!Number.isInteger(minChunkSize) || minChunkSize <= 0) {
+    throw new Error(`Invalid minChunkSize: ${minChunkSize}`);
+  }
+  if (!Number.isInteger(maxChunkSize) || maxChunkSize < minChunkSize) {
+    throw new Error(`Invalid maxChunkSize: ${maxChunkSize} (must be >= ${minChunkSize})`);
+  }
+  if (totalSize === 0) {
+    return [{ chunkIndex: 0, offset: 0, plaintextSize: 0 }];
+  }
+
+  const chunks: PlannedChunk[] = [];
+  let offset = 0;
+  let chunkIndex = 0;
+
+  while (offset < totalSize) {
+    const remaining = totalSize - offset;
+    let size: number;
+
+    if (remaining <= maxChunkSize) {
+      size = remaining;
+    } else if (remaining >= 2 * minChunkSize && remaining < maxChunkSize + minChunkSize) {
+      // Split the final two chunks so both remain within [minChunkSize, maxChunkSize]
+      const upper = Math.min(maxChunkSize, remaining - minChunkSize);
+      const lower = Math.max(minChunkSize, remaining - maxChunkSize);
+      size = randomIntInclusive(lower, upper, randomFloat);
+    } else {
+      size = randomIntInclusive(minChunkSize, maxChunkSize, randomFloat);
+    }
+
+    chunks.push({ chunkIndex, offset, plaintextSize: size });
+    offset += size;
+    chunkIndex++;
+  }
+
+  return chunks;
+}
+
+export function buildChunkOffsets(chunkSizes: number[]): { offsets: number[]; totalSize: number } {
+  const offsets: number[] = new Array(chunkSizes.length);
+  let running = 0;
+  for (let i = 0; i < chunkSizes.length; i++) {
+    const sz = chunkSizes[i]!;
+    if (!Number.isInteger(sz) || sz < 0) {
+      throw new Error(`Invalid chunk size at index ${i}: ${sz}`);
+    }
+    offsets[i] = running;
+    running += sz;
+  }
+  return { offsets, totalSize: running };
+}
+
+function findChunkIndexForOffset(offsets: number[], chunkSizes: number[], byteOffset: number): number {
+  let lo = 0;
+  let hi = offsets.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const start = offsets[mid]!;
+    const endExclusive = start + chunkSizes[mid]!;
+    if (byteOffset < start) {
+      hi = mid - 1;
+    } else if (byteOffset >= endExclusive) {
+      lo = mid + 1;
+    } else {
+      return mid;
+    }
+  }
+  throw new Error(`Byte offset ${byteOffset} not covered by chunk map`);
+}
+
+export function planChunksForVariableByteRange(
+  chunkSizes: number[],
   rangeStart: number,
   rangeEndInclusive: number
 ): ChunkSlicePlan[] {
+  const { offsets, totalSize } = buildChunkOffsets(chunkSizes);
   if (totalSize === 0) {
     return [];
   }
   if (rangeStart < 0 || rangeEndInclusive >= totalSize || rangeStart > rangeEndInclusive) {
     throw new Error(`Range out of bounds: ${rangeStart}-${rangeEndInclusive} for size ${totalSize}`);
   }
-  const firstChunk = Math.floor(rangeStart / chunkSize);
-  const lastChunk = Math.floor(rangeEndInclusive / chunkSize);
+  const firstChunk = findChunkIndexForOffset(offsets, chunkSizes, rangeStart);
+  const lastChunk = findChunkIndexForOffset(offsets, chunkSizes, rangeEndInclusive);
   const plans: ChunkSlicePlan[] = [];
   for (let i = firstChunk; i <= lastChunk; i++) {
-    const chunkStartOffset = i * chunkSize;
-    const chunkPlaintextSize = Math.min(chunkSize, totalSize - chunkStartOffset);
+    const chunkStartOffset = offsets[i]!;
+    const chunkPlaintextSize = chunkSizes[i]!;
     const sliceStartInChunk = Math.max(0, rangeStart - chunkStartOffset);
     const sliceEndInChunk = Math.min(chunkPlaintextSize, rangeEndInclusive - chunkStartOffset + 1);
     plans.push({
@@ -210,6 +364,23 @@ export function planChunksForByteRange(
     });
   }
   return plans;
+}
+
+export function planChunksForByteRange(
+  totalSize: number,
+  chunkSize: number,
+  rangeStart: number,
+  rangeEndInclusive: number
+): ChunkSlicePlan[] {
+  if (totalSize === 0) {
+    return [];
+  }
+  const fixed = planFixedChunks(totalSize, chunkSize);
+  return planChunksForVariableByteRange(
+    fixed.map((c) => c.plaintextSize),
+    rangeStart,
+    rangeEndInclusive
+  );
 }
 
 export async function sha256Hex(data: Uint8Array): Promise<string> {
