@@ -131,11 +131,16 @@ export async function parseStreamingMultipartFile(
           while (buf.byteLength < 2 && (await readMore())) {
             // wait for CRLF or "--"
           }
-          if (buf.byteLength < 2 || (buf[0] === 0x2d && buf[1] === 0x2d)) {
+          if (buf.byteLength < 2) {
+            throw new MultipartError("Unexpected EOF: missing multipart closing boundary terminator");
+          }
+          if (buf[0] === 0x2d && buf[1] === 0x2d) {
             break;
           }
           if (buf[0] === 0x0d && buf[1] === 0x0a) {
             buf = buf.subarray(2);
+          } else {
+            throw new MultipartError("Malformed multipart boundary terminator");
           }
           while (buf.indexOf(headerSep) === -1) {
             if (buf.byteLength > MAX_HEADER_BYTES) {

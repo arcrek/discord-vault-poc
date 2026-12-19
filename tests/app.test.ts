@@ -1484,6 +1484,18 @@ describe("Security, Upgrade Safety, Concurrency, and Data-Integrity Regressions"
     });
     expect(trailBigRes.status).toBe(400);
     expect(h.db.listOrphanUploadingNodes(new Date(Date.now() + 60_000).toISOString())).toHaveLength(0);
+
+    // Truncated multipart request ending right after boundary without '--' terminator must return 400 and not overwrite!
+    const boundary = "----dvTruncatedBoundary";
+    const truncatedBody = `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="protected.txt"\r\nContent-Type: text/plain\r\n\r\ntruncated-data\r\n--${boundary}`;
+    const truncRes = await h.req(jar, "POST", "/api/nodes/upload?overwrite=true", {
+      headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
+      body: Buffer.from(truncatedBody, "utf8"),
+    });
+    expect(truncRes.status).toBe(400);
+    expect(await (await h.req(jar, "GET", `/api/nodes/${rootProtected.id}/content`)).text()).toBe(
+      "root-safe"
+    );
   });
 
   it("revalidates source access on file-overwrite COPY and prevents mid-COPY overlap & fair-schedules pending deletes", async () => {
@@ -1626,7 +1638,11 @@ describe("Security, Upgrade Safety, Concurrency, and Data-Integrity Regressions"
       const whEnc = encryptSecret(MASTER_KEY_BUF, POOL_WEBHOOK_1, "chunk_webhook_url");
 
       oldDb.prepare(`INSERT INTO users VALUES (?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)`).run("u1", "alice", "hash", "admin", 100000, p0.byteLength + p1.byteLength, now, now);
+      oldDb.prepare(`INSERT INTO users VALUES (?, ?, ?, ?, ?, ?, NULL, 0, ?, ?)`).run("u2", "bob", "hash", "member", 100000, 0, now, now);
       oldDb.prepare(`INSERT INTO nodes VALUES (?, ?, NULL, ?, 'file', 'text/plain', ?, 16, 2, ?, 'ready', NULL, ?, ?)`).run(fileId, "u1", "old.txt", p0.byteLength + p1.byteLength, encodeBase64Url(noncePrefix), now, now);
+      oldDb.prepare(`INSERT INTO nodes VALUES (?, ?, NULL, ?, 'folder', 'inode/directory', 0, 0, 0, NULL, 'ready', NULL, ?, ?)`).run("shared-dir-v2", "u1", "SharedDir", now, now);
+      oldDb.prepare(`INSERT INTO shares VALUES ('sh1', ?, 'u1', 'u2', 'write', ?)`).run(fileId, now);
+      oldDb.prepare(`INSERT INTO shares VALUES ('sh2', 'shared-dir-v2', 'u1', 'u2', 'write', ?)`).run(now);
       oldDb.prepare(`INSERT INTO chunks VALUES (?, 0, 'm0', NULL, ?, ?, ?, NULL, NULL)`).run(fileId, whEnc, p0.byteLength, c0.byteLength);
       oldDb.prepare(`INSERT INTO chunks VALUES (?, 1, 'm1', NULL, ?, ?, ?, NULL, NULL)`).run(fileId, whEnc, p1.byteLength, c1.byteLength);
       const futureExp = Date.now() + 3600_000;
@@ -1637,9 +1653,23 @@ describe("Security, Upgrade Safety, Concurrency, and Data-Integrity Regressions"
         futureExp,
         now
       );
+      oldDb.prepare(`INSERT INTO webdav_locks VALUES (?, ?, ?, 'exclusive', '0', 'bob', ?, ?)`).run(
+        "opaquelocktoken:v2-shared-file-lock",
+        "/_Shared/old.txt",
+        "u2",
+        futureExp,
+        now
+      );
+      oldDb.prepare(`INSERT INTO webdav_locks VALUES (?, ?, ?, 'exclusive', '0', 'bob', ?, ?)`).run(
+        "opaquelocktoken:v2-shared-pending-lock",
+        "/_Shared/SharedDir/pending.txt",
+        "u2",
+        futureExp,
+        now
+      );
       oldDb.close();
 
-      // Open with v3 VaultDb -> must upgrade cleanly, compute byte_offsets, AND preserve active WebDAV locks!
+      // Open with v3 VaultDb -> must upgrade cleanly, compute byte_offsets, AND preserve active personal + _Shared WebDAV locks!
       const upgraded = new VaultDb(dbPath, MASTER_KEY_BUF);
       const chunks = upgraded.listChunks(fileId, 1);
       expect(chunks).toHaveLength(2);
@@ -1652,6 +1682,16 @@ describe("Security, Upgrade Safety, Concurrency, and Data-Integrity Regressions"
       expect(migratedLock).not.toBeNull();
       expect(migratedLock!.canonicalKey).toBe(`node:${fileId}`);
       expect(migratedLock!.principalId).toBe("u1");
+
+      const migratedSharedFileLock = upgraded.getWebDavLockByToken("opaquelocktoken:v2-shared-file-lock");
+      expect(migratedSharedFileLock).not.toBeNull();
+      expect(migratedSharedFileLock!.canonicalKey).toBe(`node:${fileId}`);
+      expect(migratedSharedFileLock!.principalId).toBe("u2");
+
+      const migratedSharedPendingLock = upgraded.getWebDavLockByToken("opaquelocktoken:v2-shared-pending-lock");
+      expect(migratedSharedPendingLock).not.toBeNull();
+      expect(migratedSharedPendingLock!.canonicalKey).toBe("pending:node:shared-dir-v2/pending.txt");
+      expect(migratedSharedPendingLock!.principalId).toBe("u2");
       upgraded.close();
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

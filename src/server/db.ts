@@ -644,7 +644,64 @@ export class VaultDb {
 
           if (segs.length === 0) {
             canonicalKey = `root:${old.owner_id}`;
-          } else if (segs[0] !== "_Shared") {
+          } else if (segs[0] === "_Shared") {
+            if (segs.length === 1) {
+              canonicalKey = `shared-root:${old.owner_id}`;
+            } else {
+              // Resolve legacy _Shared mount path against shares received by old.owner_id
+              const shareRows = this.db
+                .prepare(
+                  `SELECT s.node_id, n.name AS node_name, n.owner_id AS node_owner_id, ou.username AS owner_username
+                   FROM shares s
+                   JOIN nodes n ON n.id = s.node_id
+                   JOIN users ou ON ou.id = s.owner_id
+                   WHERE s.target_user_id = ? AND n.trashed_at IS NULL AND n.status = 'ready'
+                   ORDER BY s.created_at DESC`
+                )
+                .all(old.owner_id) as unknown as Array<{
+                node_id: string;
+                node_name: string;
+                node_owner_id: string;
+                owner_username: string;
+              }>;
+              const nameCounts = new Map<string, number>();
+              for (const sr of shareRows) {
+                nameCounts.set(sr.node_name, (nameCounts.get(sr.node_name) ?? 0) + 1);
+              }
+              const matched = shareRows.find((sr) => {
+                const disp =
+                  (nameCounts.get(sr.node_name) ?? 0) > 1
+                    ? `${sr.node_name} (${sr.owner_username})`
+                    : sr.node_name;
+                return disp === segs[1] || sr.node_name === segs[1];
+              });
+              if (matched) {
+                let currId = matched.node_id;
+                let resolved = true;
+                for (let i = 2; i < segs.length; i++) {
+                  const seg = segs[i]!;
+                  const child = this.db
+                    .prepare(
+                      `SELECT id FROM nodes WHERE owner_id = ? AND parent_id = ? AND name = ? AND trashed_at IS NULL AND status = 'ready'`
+                    )
+                    .get(matched.node_owner_id, currId, seg) as { id: string } | undefined;
+                  if (child) {
+                    currId = child.id;
+                  } else if (i === segs.length - 1) {
+                    canonicalKey = `pending:node:${currId}/${seg}`;
+                    resolved = false;
+                    break;
+                  } else {
+                    resolved = false;
+                    break;
+                  }
+                }
+                if (resolved) {
+                  canonicalKey = `node:${currId}`;
+                }
+              }
+            }
+          } else {
             let parentId: string | null = null;
             let resolved = true;
             for (let i = 0; i < segs.length; i++) {

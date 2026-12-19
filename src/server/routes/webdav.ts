@@ -189,6 +189,168 @@ function collectReferencedNamespaces(
   return used;
 }
 
+interface ScannedOpenTag {
+  tagStart: number;
+  tagEnd: number; // index right after '>'
+  fullTag: string;
+  localName: string;
+  attrs: string;
+  selfClosing: boolean;
+}
+
+/**
+ * XML-aware tag scanner that skips comments (<!-- -->), processing instructions (<? ?>),
+ * CDATA sections (<![CDATA[ ]]>), and respects quoted attribute values containing '>'.
+ */
+function scanNextOpenTag(xml: string, startPos: number): ScannedOpenTag | null {
+  let pos = startPos;
+  while (pos < xml.length) {
+    const lt = xml.indexOf("<", pos);
+    if (lt === -1) return null;
+    if (xml.startsWith("<!--", lt)) {
+      const end = xml.indexOf("-->", lt + 4);
+      pos = end === -1 ? xml.length : end + 3;
+      continue;
+    }
+    if (xml.startsWith("<![CDATA[", lt)) {
+      const end = xml.indexOf("]]>", lt + 9);
+      pos = end === -1 ? xml.length : end + 3;
+      continue;
+    }
+    if (xml.startsWith("<?", lt)) {
+      const end = xml.indexOf("?>", lt + 2);
+      pos = end === -1 ? xml.length : end + 2;
+      continue;
+    }
+    if (xml.startsWith("</", lt) || xml.startsWith("<!", lt)) {
+      const gt = xml.indexOf(">", lt + 2);
+      pos = gt === -1 ? xml.length : gt + 1;
+      continue;
+    }
+
+    // Parse tag name
+    const nameMatch = /^<([A-Za-z_][A-Za-z0-9._:-]*)/.exec(xml.slice(lt));
+    if (!nameMatch) {
+      pos = lt + 1;
+      continue;
+    }
+    const fullTag = nameMatch[1]!;
+    let scan = lt + nameMatch[0].length;
+    let quote: string | null = null;
+    while (scan < xml.length) {
+      const ch = xml[scan]!;
+      if (quote) {
+        if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === ">") {
+        break;
+      }
+      scan++;
+    }
+    if (scan >= xml.length) return null;
+
+    let rawAttrs = xml.slice(lt + nameMatch[0].length, scan);
+    let selfClosing = false;
+    const trimmedAttrs = rawAttrs.trimEnd();
+    if (trimmedAttrs.endsWith("/")) {
+      selfClosing = true;
+      rawAttrs = trimmedAttrs.slice(0, -1);
+    }
+
+    const colonIdx = fullTag.indexOf(":");
+    const localName = colonIdx === -1 ? fullTag : fullTag.slice(colonIdx + 1);
+    return {
+      tagStart: lt,
+      tagEnd: scan + 1,
+      fullTag,
+      localName,
+      attrs: rawAttrs,
+      selfClosing,
+    };
+  }
+  return null;
+}
+
+function findMatchingCloseTag(
+  xml: string,
+  afterOpenPos: number,
+  fullTag: string
+): { closeStart: number; closeEnd: number } | null {
+  let pos = afterOpenPos;
+  let depth = 1;
+  while (pos < xml.length) {
+    const lt = xml.indexOf("<", pos);
+    if (lt === -1) return null;
+    if (xml.startsWith("<!--", lt)) {
+      const end = xml.indexOf("-->", lt + 4);
+      pos = end === -1 ? xml.length : end + 3;
+      continue;
+    }
+    if (xml.startsWith("<![CDATA[", lt)) {
+      const end = xml.indexOf("]]>", lt + 9);
+      pos = end === -1 ? xml.length : end + 3;
+      continue;
+    }
+    if (xml.startsWith("<?", lt)) {
+      const end = xml.indexOf("?>", lt + 2);
+      pos = end === -1 ? xml.length : end + 2;
+      continue;
+    }
+    if (xml.startsWith("</", lt)) {
+      const closeMatch = /^<\/([A-Za-z_][A-Za-z0-9._:-]*)\s*>/.exec(xml.slice(lt));
+      if (closeMatch) {
+        if (closeMatch[1] === fullTag) {
+          depth--;
+          if (depth === 0) {
+            return { closeStart: lt, closeEnd: lt + closeMatch[0].length };
+          }
+        }
+        pos = lt + closeMatch[0].length;
+        continue;
+      }
+      const gt = xml.indexOf(">", lt + 2);
+      pos = gt === -1 ? xml.length : gt + 1;
+      continue;
+    }
+
+    const nextOpen = scanNextOpenTag(xml, lt);
+    if (!nextOpen) return null;
+    if (!nextOpen.selfClosing && nextOpen.fullTag === fullTag) {
+      depth++;
+    }
+    pos = nextOpen.tagEnd;
+  }
+  return null;
+}
+
+function findElementByLocalName(
+  xml: string,
+  localTagName: string,
+  startPos = 0
+): { open: ScannedOpenTag; innerXml: string; closeEnd: number } | null {
+  const wanted = localTagName.toLowerCase();
+  let pos = startPos;
+  while (pos < xml.length) {
+    const open = scanNextOpenTag(xml, pos);
+    if (!open) return null;
+    if (open.localName.toLowerCase() === wanted) {
+      if (open.selfClosing) {
+        return { open, innerXml: "", closeEnd: open.tagEnd };
+      }
+      const closed = findMatchingCloseTag(xml, open.tagEnd, open.fullTag);
+      if (!closed) return null;
+      return {
+        open,
+        innerXml: xml.slice(open.tagEnd, closed.closeStart),
+        closeEnd: closed.closeEnd,
+      };
+    }
+    pos = open.tagEnd;
+  }
+  return null;
+}
+
 function parsePropElementsFromInnerXml(
   innerXml: string,
   inheritedNs: Map<string, string>
@@ -198,84 +360,36 @@ function parsePropElementsFromInnerXml(
   let pos = 0;
 
   while (pos < trimmed.length) {
-    const lt = trimmed.indexOf("<", pos);
-    if (lt === -1) break;
-    if (trimmed.startsWith("<!--", lt)) {
-      const endComment = trimmed.indexOf("-->", lt + 4);
-      pos = endComment === -1 ? trimmed.length : endComment + 3;
-      continue;
-    }
-    if (trimmed.startsWith("<?", lt) || trimmed.startsWith("</", lt)) {
-      const gt = trimmed.indexOf(">", lt + 2);
-      pos = gt === -1 ? trimmed.length : gt + 1;
-      continue;
-    }
+    const open = scanNextOpenTag(trimmed, pos);
+    if (!open) break;
 
-    const openMatch = /^<([A-Za-z_][A-Za-z0-9._:-]*)([^>]*?)(\/?)>/.exec(trimmed.slice(lt));
-    if (!openMatch) {
-      pos = lt + 1;
-      continue;
-    }
-
-    const fullTag = openMatch[1]!;
-    const attrs = openMatch[2] ?? "";
-    const selfClosing = openMatch[3] === "/";
     const localNs = new Map(inheritedNs);
-    for (const [k, v] of extractNamespaces(attrs)) {
+    for (const [k, v] of extractNamespaces(open.attrs)) {
       localNs.set(k, v);
     }
 
-    const colonIdx = fullTag.indexOf(":");
-    const prefix = colonIdx === -1 ? "" : fullTag.slice(0, colonIdx);
-    const localName = colonIdx === -1 ? fullTag : fullTag.slice(colonIdx + 1);
+    const colonIdx = open.fullTag.indexOf(":");
+    const prefix = colonIdx === -1 ? "" : open.fullTag.slice(0, colonIdx);
+    const localName = open.localName;
     const namespace = localNs.get(prefix) ?? (prefix === "" ? DAV_NS : "");
 
-    const afterOpen = lt + openMatch[0].length;
-    if (selfClosing) {
+    if (open.selfClosing) {
       results.push({ namespace, name: localName, valueXml: "", nsMapJson: null });
-      pos = afterOpen;
+      pos = open.tagEnd;
       continue;
     }
 
-    let depth = 1;
-    const tagRegex = new RegExp(`<(/?)${fullTag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s[^>]*)?(/?)>`, "g");
-    tagRegex.lastIndex = afterOpen;
-    let closeStart = -1;
-    let closeEnd = -1;
-    let tm: RegExpExecArray | null;
-    while ((tm = tagRegex.exec(trimmed)) !== null) {
-      const isClose = tm[1] === "/";
-      const isSelf = tm[2] === "/";
-      if (isSelf) continue;
-      if (isClose) {
-        depth--;
-        if (depth === 0) {
-          closeStart = tm.index;
-          closeEnd = tm.index + tm[0].length;
-          break;
-        }
-      } else {
-        depth++;
-      }
-    }
+    const closed = findMatchingCloseTag(trimmed, open.tagEnd, open.fullTag);
+    if (!closed) break;
 
-    if (closeStart === -1) {
-      break;
-    }
-    const valueXml = trimmed.slice(afterOpen, closeStart);
+    const valueXml = trimmed.slice(open.tagEnd, closed.closeStart);
     const usedNs = collectReferencedNamespaces(valueXml, localNs);
     const nsMapJson = Object.keys(usedNs).length > 0 ? JSON.stringify(usedNs) : null;
     results.push({ namespace, name: localName, valueXml, nsMapJson });
-    pos = closeEnd;
+    pos = closed.closeEnd;
   }
 
   return results;
-}
-
-function extractOpenTagNamespaces(xml: string, localTagName: string): Map<string, string> {
-  const regex = new RegExp(`<(?:[A-Za-z0-9._-]+:)?${localTagName}\\b([^>]*)>`, "i");
-  const m = regex.exec(xml);
-  return m ? extractNamespaces(m[1] ?? "") : new Map<string, string>();
 }
 
 function parsePropfindBody(xmlBody: string): PropfindQuery {
@@ -283,24 +397,26 @@ function parsePropfindBody(xmlBody: string): PropfindQuery {
   if (!trimmed) {
     return { kind: "allprop" };
   }
-  const rootNs = extractOpenTagNamespaces(trimmed, "propfind");
-  if (/<(?:[A-Za-z0-9._-]+:)?propname\b[^>]*\/?>/i.test(trimmed)) {
-    return { kind: "propname" };
-  }
-  if (/<(?:[A-Za-z0-9._-]+:)?allprop\b[^>]*\/?>/i.test(trimmed)) {
+  const pfEl = findElementByLocalName(trimmed, "propfind");
+  if (!pfEl) {
     return { kind: "allprop" };
   }
-  const propMatch = /<(?:[A-Za-z0-9._-]+:)?prop\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z0-9._-]+:)?prop>/i.exec(
-    trimmed
-  );
-  if (!propMatch) {
+  const rootNs = extractNamespaces(pfEl.open.attrs);
+  if (findElementByLocalName(pfEl.innerXml, "propname")) {
+    return { kind: "propname" };
+  }
+  if (findElementByLocalName(pfEl.innerXml, "allprop")) {
+    return { kind: "allprop" };
+  }
+  const propEl = findElementByLocalName(pfEl.innerXml, "prop");
+  if (!propEl) {
     return { kind: "allprop" };
   }
   const propNs = new Map(rootNs);
-  for (const [k, v] of extractNamespaces(propMatch[1] ?? "")) {
+  for (const [k, v] of extractNamespaces(propEl.open.attrs)) {
     propNs.set(k, v);
   }
-  const elements = parsePropElementsFromInnerXml(propMatch[2] ?? "", propNs);
+  const elements = parsePropElementsFromInnerXml(propEl.innerXml, propNs);
   if (elements.length === 0) {
     return { kind: "allprop" };
   }
@@ -313,40 +429,52 @@ function parsePropfindBody(xmlBody: string): PropfindQuery {
 function parseProppatchBody(xmlBody: string): PropPatchOp[] | null {
   const trimmed = xmlBody.trim();
   if (!trimmed) return null;
-  if (!/<(?:[A-Za-z0-9._-]+:)?propertyupdate\b/i.test(trimmed)) {
+  const rootEl = findElementByLocalName(trimmed, "propertyupdate");
+  if (!rootEl) {
     return null;
   }
-  // Scope root namespaces strictly to the <propertyupdate> opening tag (never scan nested children!)
-  const rootNs = extractOpenTagNamespaces(trimmed, "propertyupdate");
+  const rootNs = extractNamespaces(rootEl.open.attrs);
   const ops: PropPatchOp[] = [];
-  const blockRegex =
-    /<(?:[A-Za-z0-9._-]+:)?(set|remove)\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z0-9._-]+:)?\1>/gi;
-  let bm: RegExpExecArray | null;
-  while ((bm = blockRegex.exec(trimmed)) !== null) {
-    const action = bm[1]!.toLowerCase() as "set" | "remove";
+  let pos = 0;
+
+  while (pos < rootEl.innerXml.length) {
+    const open = scanNextOpenTag(rootEl.innerXml, pos);
+    if (!open) break;
+    const lower = open.localName.toLowerCase();
+    if (lower !== "set" && lower !== "remove") {
+      pos = open.tagEnd;
+      continue;
+    }
+    const closed = open.selfClosing
+      ? { closeStart: open.tagEnd, closeEnd: open.tagEnd }
+      : findMatchingCloseTag(rootEl.innerXml, open.tagEnd, open.fullTag);
+    if (!closed) break;
+
+    const action = lower as "set" | "remove";
+    const blockInner = open.selfClosing ? "" : rootEl.innerXml.slice(open.tagEnd, closed.closeStart);
     const blockNs = new Map(rootNs);
-    for (const [k, v] of extractNamespaces(bm[2] ?? "")) {
+    for (const [k, v] of extractNamespaces(open.attrs)) {
       blockNs.set(k, v);
     }
-    const propMatch =
-      /<(?:[A-Za-z0-9._-]+:)?prop\b([^>]*)>([\s\S]*?)<\/(?:[A-Za-z0-9._-]+:)?prop>/i.exec(
-        bm[3] ?? ""
-      );
-    if (!propMatch) continue;
-    const propNs = new Map(blockNs);
-    for (const [k, v] of extractNamespaces(propMatch[1] ?? "")) {
-      propNs.set(k, v);
+
+    const propEl = findElementByLocalName(blockInner, "prop");
+    if (propEl) {
+      const propNs = new Map(blockNs);
+      for (const [k, v] of extractNamespaces(propEl.open.attrs)) {
+        propNs.set(k, v);
+      }
+      const items = parsePropElementsFromInnerXml(propEl.innerXml, propNs);
+      for (const item of items) {
+        ops.push({
+          action,
+          namespace: item.namespace,
+          name: item.name,
+          valueXml: item.valueXml,
+          nsMapJson: item.nsMapJson,
+        });
+      }
     }
-    const items = parsePropElementsFromInnerXml(propMatch[2] ?? "", propNs);
-    for (const item of items) {
-      ops.push({
-        action,
-        namespace: item.namespace,
-        name: item.name,
-        valueXml: item.valueXml,
-        nsMapJson: item.nsMapJson,
-      });
-    }
+    pos = closed.closeEnd;
   }
   return ops.length > 0 ? ops : null;
 }
@@ -1298,15 +1426,21 @@ export function createWebDavRoutes(
         }
 
         const commitLockCheck = (conflict: NodeRecord | null): void => {
+          // Re-resolve live destination (and source for MOVE) canonical keys INSIDE commit transaction
           if (method === "MOVE") {
-            if (checkLockConflict(target.canonicalKey, target.ancestorKeys)) {
+            const freshSrc = resolveDavTarget(db, user, tokenCanWrite, segments);
+            if (checkLockConflict(freshSrc.canonicalKey, freshSrc.ancestorKeys)) {
               throw new FsError(423, "Locked");
             }
-            if (checkSubtreeLockConflict(target.node)) {
+            if (freshSrc.kind === "node" && checkSubtreeLockConflict(freshSrc.node)) {
               throw new FsError(423, "Locked");
             }
           }
-          if (checkLockConflict(dest.canonicalKey, dest.ancestorKeys)) {
+          const freshDest = resolveDavTarget(db, user, tokenCanWrite, destSegments);
+          if (checkLockConflict(freshDest.canonicalKey, freshDest.ancestorKeys)) {
+            throw new FsError(423, "Locked");
+          }
+          if (freshDest.kind === "node" && checkSubtreeLockConflict(freshDest.node)) {
             throw new FsError(423, "Locked");
           }
           if (conflict) {
