@@ -1,0 +1,345 @@
+export const DISCORD_WEBHOOK_URL_REGEX =
+  /^https:\/\/(canary\.|ptb\.)?discord(app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9._-]+$/;
+
+const ALLOWED_CDN_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
+const WEBHOOK_SECRET_REPLACE_REGEX = /(\/api\/webhooks\/\d+\/)[A-Za-z0-9._-]+/g;
+const MESSAGE_ID_REGEX = /^[0-9A-Za-z_-]+$/;
+
+const DEFAULT_MAX_RETRIES = 5;
+const DEFAULT_MAX_RETRY_DELAY_MS = 30_000;
+const MAX_CDN_REDIRECTS = 2;
+
+export function validateWebhookUrl(url: string): boolean {
+  return typeof url === "string" && DISCORD_WEBHOOK_URL_REGEX.test(url);
+}
+
+export function redactWebhookSecrets(input: string): string {
+  return input.replace(WEBHOOK_SECRET_REPLACE_REGEX, "$1[REDACTED]");
+}
+
+export function parseDiscordCdnExpiry(url: string): number | null {
+  try {
+    const parsed = new URL(url);
+    const ex = parsed.searchParams.get("ex");
+    if (!ex || !/^[0-9a-fA-F]+$/.test(ex)) {
+      return null;
+    }
+    const seconds = Number.parseInt(ex, 16);
+    if (!Number.isSafeInteger(seconds) || seconds <= 0) {
+      return null;
+    }
+    const ms = seconds * 1000;
+    if (!Number.isSafeInteger(ms)) {
+      return null;
+    }
+    return ms;
+  } catch {
+    return null;
+  }
+}
+
+export function isAllowedDiscordCdnHost(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "https:") {
+      return false;
+    }
+    if (parsed.username !== "" || parsed.password !== "") {
+      return false;
+    }
+    if (parsed.port !== "" && parsed.port !== "443") {
+      return false;
+    }
+    return ALLOWED_CDN_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+export interface PoolSelection {
+  index: number;
+  url: string;
+}
+
+export class WebhookPool {
+  private readonly urls: readonly string[];
+  private cursor = 0;
+
+  constructor(urls: readonly string[]) {
+    const validated: string[] = [];
+    for (const raw of urls) {
+      const trimmed = raw.trim();
+      if (!validateWebhookUrl(trimmed)) {
+        throw new Error(`Invalid Discord webhook URL in pool: ${redactWebhookSecrets(trimmed)}`);
+      }
+      validated.push(trimmed);
+    }
+    this.urls = validated;
+  }
+
+  get size(): number {
+    return this.urls.length;
+  }
+
+  get isEmpty(): boolean {
+    return this.urls.length === 0;
+  }
+
+  next(): PoolSelection {
+    if (this.urls.length === 0) {
+      throw new Error("Webhook pool is empty");
+    }
+    const index = this.cursor % this.urls.length;
+    this.cursor = (this.cursor + 1) % this.urls.length;
+    return {
+      index,
+      url: this.urls[index]!,
+    };
+  }
+}
+
+export interface UploadedChunkResult {
+  messageId: string;
+  cdnUrl: string;
+  expiresAt: number | null;
+}
+
+export interface ResignedAttachmentResult {
+  cdnUrl: string;
+  expiresAt: number | null;
+}
+
+export interface DiscordClientOptions {
+  fetchImpl?: typeof globalThis.fetch;
+  sleepImpl?: (ms: number) => Promise<void>;
+  maxRetries?: number;
+  maxRetryDelayMs?: number;
+}
+
+interface DiscordMessagePayload {
+  id?: unknown;
+  attachments?: Array<{ url?: unknown }>;
+  retry_after?: unknown;
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+function parseRetryAfterHeaderMs(headerValue: string | null): number | null {
+  if (!headerValue) {
+    return null;
+  }
+  const trimmed = headerValue.trim();
+  if (trimmed === "") {
+    return null;
+  }
+  const numeric = Number(trimmed);
+  if (Number.isFinite(numeric) && numeric >= 0) {
+    return Math.ceil(numeric * 1000);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.max(0, dateMs - Date.now());
+  }
+  return null;
+}
+
+export class DiscordClient {
+  private readonly fetchImpl: typeof globalThis.fetch;
+  private readonly sleepImpl: (ms: number) => Promise<void>;
+  private readonly maxRetries: number;
+  private readonly maxRetryDelayMs: number;
+
+  constructor(options: DiscordClientOptions = {}) {
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.sleepImpl = options.sleepImpl ?? defaultSleep;
+    this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+    this.maxRetryDelayMs = options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
+  }
+
+  private async fetchWithRateLimitRetry(makeRequest: () => Promise<Response>, contextLabel: string): Promise<Response> {
+    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      let response: Response;
+      try {
+        response = await makeRequest();
+      } catch (err) {
+        const message = err instanceof Error ? redactWebhookSecrets(err.message) : "Network error";
+        throw new Error(`Discord request failed during ${contextLabel}: ${message}`);
+      }
+
+      if (response.status !== 429) {
+        return response;
+      }
+
+      let delayMs = parseRetryAfterHeaderMs(response.headers.get("retry-after"));
+      if (delayMs === null) {
+        delayMs = parseRetryAfterHeaderMs(response.headers.get("x-ratelimit-reset-after"));
+      }
+
+      if (delayMs === null) {
+        try {
+          const body = (await response.json()) as DiscordMessagePayload;
+          if (typeof body?.retry_after === "number" && Number.isFinite(body.retry_after) && body.retry_after >= 0) {
+            delayMs = Math.ceil(body.retry_after * 1000);
+          }
+        } catch {
+          // Ignore non-JSON 429 bodies
+        }
+      } else {
+        await response.body?.cancel().catch(() => {});
+      }
+
+      if (attempt >= this.maxRetries) {
+        throw new Error(`Discord API rate limited (429) during ${contextLabel} after ${this.maxRetries} retries`);
+      }
+
+      const fallbackDelayMs = 500 * Math.pow(2, attempt);
+      const boundedDelayMs = Math.min(this.maxRetryDelayMs, Math.max(0, delayMs ?? fallbackDelayMs));
+      await this.sleepImpl(boundedDelayMs);
+    }
+
+    throw new Error(`Discord API rate limited (429) during ${contextLabel}`);
+  }
+
+  async uploadChunk(webhookUrl: string, chunkBytes: Uint8Array, filename: string): Promise<UploadedChunkResult> {
+    if (!validateWebhookUrl(webhookUrl)) {
+      throw new Error("Invalid Discord webhook URL");
+    }
+
+    const endpoint = `${webhookUrl}?wait=true`;
+    const copyBuffer = chunkBytes.buffer.slice(
+      chunkBytes.byteOffset,
+      chunkBytes.byteOffset + chunkBytes.byteLength
+    ) as ArrayBuffer;
+
+    const response = await this.fetchWithRateLimitRetry(() => {
+      const form = new FormData();
+      const blob = new Blob([copyBuffer], { type: "application/octet-stream" });
+      form.append("files[0]", blob, filename);
+      form.append("payload_json", JSON.stringify({ content: `vault:${filename}` }));
+      return this.fetchImpl(endpoint, {
+        method: "POST",
+        body: form,
+      });
+    }, "uploadChunk");
+
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`Discord uploadChunk failed with HTTP ${response.status}`);
+    }
+
+    const payload = (await response.json()) as DiscordMessagePayload;
+    const messageId = typeof payload?.id === "string" ? payload.id : "";
+    const cdnUrl =
+      Array.isArray(payload?.attachments) && typeof payload.attachments[0]?.url === "string"
+        ? payload.attachments[0].url
+        : "";
+
+    if (!messageId || !cdnUrl) {
+      throw new Error("Discord uploadChunk response missing message id or attachment URL");
+    }
+
+    return {
+      messageId,
+      cdnUrl,
+      expiresAt: parseDiscordCdnExpiry(cdnUrl),
+    };
+  }
+
+  async resignMessageAttachment(webhookUrl: string, messageId: string): Promise<ResignedAttachmentResult> {
+    if (!validateWebhookUrl(webhookUrl)) {
+      throw new Error("Invalid Discord webhook URL");
+    }
+    if (!MESSAGE_ID_REGEX.test(messageId)) {
+      throw new Error("Invalid Discord message ID");
+    }
+
+    const endpoint = `${webhookUrl}/messages/${encodeURIComponent(messageId)}`;
+    const response = await this.fetchWithRateLimitRetry(
+      () => this.fetchImpl(endpoint, { method: "GET" }),
+      "resignMessageAttachment"
+    );
+
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`Discord resignMessageAttachment failed with HTTP ${response.status}`);
+    }
+
+    const payload = (await response.json()) as DiscordMessagePayload;
+    const cdnUrl =
+      Array.isArray(payload?.attachments) && typeof payload.attachments[0]?.url === "string"
+        ? payload.attachments[0].url
+        : "";
+
+    if (!cdnUrl) {
+      throw new Error("Discord resignMessageAttachment response missing attachment URL");
+    }
+
+    return {
+      cdnUrl,
+      expiresAt: parseDiscordCdnExpiry(cdnUrl),
+    };
+  }
+
+  async deleteMessage(webhookUrl: string, messageId: string): Promise<"deleted"> {
+    if (!validateWebhookUrl(webhookUrl)) {
+      throw new Error("Invalid Discord webhook URL");
+    }
+    if (!MESSAGE_ID_REGEX.test(messageId)) {
+      throw new Error("Invalid Discord message ID");
+    }
+
+    const endpoint = `${webhookUrl}/messages/${encodeURIComponent(messageId)}`;
+    const response = await this.fetchWithRateLimitRetry(
+      () => this.fetchImpl(endpoint, { method: "DELETE" }),
+      "deleteMessage"
+    );
+
+    await response.body?.cancel().catch(() => {});
+    if (response.status === 200 || response.status === 204 || response.status === 404) {
+      return "deleted";
+    }
+
+    throw new Error(`Discord deleteMessage failed with HTTP ${response.status}`);
+  }
+
+  async fetchCdnStream(cdnUrl: string): Promise<Response> {
+    let currentUrl = cdnUrl;
+
+    for (let redirects = 0; redirects <= MAX_CDN_REDIRECTS; redirects++) {
+      if (!isAllowedDiscordCdnHost(currentUrl)) {
+        throw new Error("Disallowed Discord CDN host");
+      }
+
+      const response = await this.fetchWithRateLimitRetry(
+        () =>
+          this.fetchImpl(currentUrl, {
+            method: "GET",
+            redirect: "manual",
+          }),
+        "fetchCdnStream"
+      );
+
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location");
+        await response.body?.cancel().catch(() => {});
+        if (!location) {
+          throw new Error(`Discord CDN redirect (${response.status}) missing Location header`);
+        }
+        const resolved = new URL(location, currentUrl).toString();
+        if (!isAllowedDiscordCdnHost(resolved)) {
+          throw new Error("Disallowed Discord CDN redirect host");
+        }
+        currentUrl = resolved;
+        continue;
+      }
+
+      return response;
+    }
+
+    throw new Error("Too many Discord CDN redirects");
+  }
+}
