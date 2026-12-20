@@ -109,6 +109,22 @@ export interface ResignedAttachmentResult {
   expiresAt: number | null;
 }
 
+export class DiscordRateLimitError extends Error {
+  readonly status = 429;
+  readonly retryAfterMs: number | null;
+  readonly contextLabel: string;
+
+  constructor(retryAfterMs: number | null, contextLabel: string, message?: string) {
+    super(
+      message ??
+        `Discord API rate limited (429) during ${contextLabel}${retryAfterMs !== null ? ` (retryAfterMs=${retryAfterMs})` : ""}`
+    );
+    this.name = "DiscordRateLimitError";
+    this.retryAfterMs = retryAfterMs;
+    this.contextLabel = contextLabel;
+  }
+}
+
 export interface DiscordClientOptions {
   fetchImpl?: typeof globalThis.fetch;
   sleepImpl?: (ms: number) => Promise<void>;
@@ -147,6 +163,42 @@ function parseRetryAfterHeaderMs(headerValue: string | null): number | null {
   return null;
 }
 
+async function extractRetryAfterMs(response: Response): Promise<number | null> {
+  let delayMs = parseRetryAfterHeaderMs(response.headers.get("retry-after"));
+  if (delayMs === null) {
+    delayMs = parseRetryAfterHeaderMs(response.headers.get("x-ratelimit-reset-after"));
+  }
+
+  if (delayMs === null) {
+    try {
+      const body = (await response.json()) as DiscordMessagePayload;
+      if (typeof body?.retry_after === "number" && Number.isFinite(body.retry_after) && body.retry_after >= 0) {
+        delayMs = Math.ceil(body.retry_after * 1000);
+      }
+    } catch {
+      // Ignore non-JSON 429 bodies
+    }
+  } else {
+    await response.body?.cancel().catch(() => {});
+  }
+
+  return delayMs;
+}
+
+function toZeroCopyArrayBuffer(chunkBytes: Uint8Array): ArrayBuffer {
+  if (
+    chunkBytes.buffer instanceof ArrayBuffer &&
+    chunkBytes.byteOffset === 0 &&
+    chunkBytes.byteLength === chunkBytes.buffer.byteLength
+  ) {
+    return chunkBytes.buffer;
+  }
+  return chunkBytes.buffer.slice(
+    chunkBytes.byteOffset,
+    chunkBytes.byteOffset + chunkBytes.byteLength
+  ) as ArrayBuffer;
+}
+
 export class DiscordClient {
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly sleepImpl: (ms: number) => Promise<void>;
@@ -158,6 +210,18 @@ export class DiscordClient {
     this.sleepImpl = options.sleepImpl ?? defaultSleep;
     this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
     this.maxRetryDelayMs = options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
+  }
+
+  getMaxRetries(): number {
+    return this.maxRetries;
+  }
+
+  getMaxRetryDelayMs(): number {
+    return this.maxRetryDelayMs;
+  }
+
+  sleep(ms: number): Promise<void> {
+    return this.sleepImpl(ms);
   }
 
   private async fetchWithRateLimitRetry(makeRequest: () => Promise<Response>, contextLabel: string): Promise<Response> {
@@ -174,23 +238,7 @@ export class DiscordClient {
         return response;
       }
 
-      let delayMs = parseRetryAfterHeaderMs(response.headers.get("retry-after"));
-      if (delayMs === null) {
-        delayMs = parseRetryAfterHeaderMs(response.headers.get("x-ratelimit-reset-after"));
-      }
-
-      if (delayMs === null) {
-        try {
-          const body = (await response.json()) as DiscordMessagePayload;
-          if (typeof body?.retry_after === "number" && Number.isFinite(body.retry_after) && body.retry_after >= 0) {
-            delayMs = Math.ceil(body.retry_after * 1000);
-          }
-        } catch {
-          // Ignore non-JSON 429 bodies
-        }
-      } else {
-        await response.body?.cancel().catch(() => {});
-      }
+      const delayMs = await extractRetryAfterMs(response);
 
       if (attempt >= this.maxRetries) {
         throw new Error(`Discord API rate limited (429) during ${contextLabel} after ${this.maxRetries} retries`);
@@ -204,28 +252,7 @@ export class DiscordClient {
     throw new Error(`Discord API rate limited (429) during ${contextLabel}`);
   }
 
-  async uploadChunk(webhookUrl: string, chunkBytes: Uint8Array, filename: string): Promise<UploadedChunkResult> {
-    if (!validateWebhookUrl(webhookUrl)) {
-      throw new Error("Invalid Discord webhook URL");
-    }
-
-    const endpoint = `${webhookUrl}?wait=true`;
-    const copyBuffer = chunkBytes.buffer.slice(
-      chunkBytes.byteOffset,
-      chunkBytes.byteOffset + chunkBytes.byteLength
-    ) as ArrayBuffer;
-
-    const response = await this.fetchWithRateLimitRetry(() => {
-      const form = new FormData();
-      const blob = new Blob([copyBuffer], { type: "application/octet-stream" });
-      form.append("files[0]", blob, filename);
-      form.append("payload_json", JSON.stringify({ content: `vault:${filename}` }));
-      return this.fetchImpl(endpoint, {
-        method: "POST",
-        body: form,
-      });
-    }, "uploadChunk");
-
+  private async parseUploadResponse(response: Response): Promise<UploadedChunkResult> {
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
       throw new Error(`Discord uploadChunk failed with HTTP ${response.status}`);
@@ -247,6 +274,63 @@ export class DiscordClient {
       cdnUrl,
       expiresAt: parseDiscordCdnExpiry(cdnUrl),
     };
+  }
+
+  async uploadChunkSingleAttempt(
+    webhookUrl: string,
+    chunkBytes: Uint8Array,
+    filename: string
+  ): Promise<UploadedChunkResult> {
+    if (!validateWebhookUrl(webhookUrl)) {
+      throw new Error("Invalid Discord webhook URL");
+    }
+
+    const endpoint = `${webhookUrl}?wait=true`;
+    const bodyBuffer = toZeroCopyArrayBuffer(chunkBytes);
+    const form = new FormData();
+    const blob = new Blob([bodyBuffer], { type: "application/octet-stream" });
+    form.append("files[0]", blob, filename);
+    form.append("payload_json", JSON.stringify({ content: `vault:${filename}` }));
+
+    let response: Response;
+    try {
+      response = await this.fetchImpl(endpoint, {
+        method: "POST",
+        body: form,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? redactWebhookSecrets(err.message) : "Network error";
+      throw new Error(`Discord request failed during uploadChunk: ${message}`);
+    }
+
+    if (response.status === 429) {
+      const delayMs = await extractRetryAfterMs(response);
+      throw new DiscordRateLimitError(delayMs, "uploadChunk");
+    }
+
+    return this.parseUploadResponse(response);
+  }
+
+  async uploadChunk(webhookUrl: string, chunkBytes: Uint8Array, filename: string): Promise<UploadedChunkResult> {
+    if (!validateWebhookUrl(webhookUrl)) {
+      throw new Error("Invalid Discord webhook URL");
+    }
+
+    const endpoint = `${webhookUrl}?wait=true`;
+    const bodyBuffer = toZeroCopyArrayBuffer(chunkBytes);
+
+    const response = await this.fetchWithRateLimitRetry(() => {
+      const form = new FormData();
+      const blob = new Blob([bodyBuffer], { type: "application/octet-stream" });
+      form.append("files[0]", blob, filename);
+      form.append("payload_json", JSON.stringify({ content: `vault:${filename}` }));
+      return this.fetchImpl(endpoint, {
+        method: "POST",
+        body: form,
+      });
+    }, "uploadChunk");
+
+    return this.parseUploadResponse(response);
   }
 
   async resignMessageAttachment(webhookUrl: string, messageId: string): Promise<ResignedAttachmentResult> {

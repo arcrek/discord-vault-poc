@@ -3,14 +3,15 @@
 > **Warning — Technical Research & Personal Lab Use Only (Discord ToS Notice)**
 > Using Discord as external file/CDN storage violates Discord's Terms of Service and carries data-loss, webhook-revocation, and account-suspension risks. Do **not** store irreplaceable or production-critical data in DiscordVault. Run only against a disposable Discord test server/channel.
 
-**DiscordVault** is a self-hosted, multi-user cloud drive and **WebDAV (RFC 4918 Class 1 & 2)** server backed by Discord webhooks and local SQLite metadata. Files are split on-the-fly into randomized `2 MiB – 9.5 MiB` chunks, encrypted server-side with **DV3 AES-256-GCM** using per-file HKDF-SHA256 keys, streamed with $O(1)$ RAM, and served over both a modern **Material 3** web app and standard WebDAV clients.
+**DiscordVault** is a self-hosted, multi-user cloud drive and **WebDAV (RFC 4918 Class 1 & 2)** server backed by Discord webhooks and local SQLite metadata. Files are split on-the-fly into randomized `8 MiB – 9.5 MiB` chunks, encrypted server-side with **DV3 AES-256-GCM** using per-file HKDF-SHA256 keys, uploaded in parallel with bounded RAM via a global chunk semaphore and rate-limit-aware webhook scheduler, and served over both a modern **Material 3** web app and standard WebDAV clients.
 
 ---
 
 ## Architecture & Key Features
 
-- **Server-Side DV3 Chunked AES-256-GCM Encryption**:
-  - Streams uploads directly into randomized chunk sizes (`MIN_CHUNK_SIZE_BYTES` to `CHUNK_SIZE_BYTES`, default `2 MiB – 9.5 MiB`) safe under Discord's standard unboosted 10 MiB attachment ceiling.
+- **Server-Side DV3 Chunked AES-256-GCM Encryption & Parallel Uploads**:
+  - Streams uploads directly into randomized chunk sizes (`MIN_CHUNK_SIZE_BYTES` to `CHUNK_SIZE_BYTES`, default `8 MiB – 9.5 MiB`; backward-compatible with existing variable-size chunks) safe under Discord's standard unboosted 10 MiB attachment ceiling.
+  - Supports parallel chunked upload sessions (`/api/uploads/*`) and concurrent streaming fan-out across multiple webhooks, bounded server-wide by `UPLOAD_MAX_CONCURRENT_CHUNKS` with a rate-limit-aware webhook scheduler that fails over immediately to healthy webhooks on HTTP `429`.
   - Derives a unique 256-bit key per file via HKDF-SHA256 from `VAULT_MASTER_KEY` and binds `("DV3", fileId, chunkIndex, isFinal, chunkByteOffset, plaintextSize)` into AAD — preventing bit-flip tampering, chunk reordering, cross-file swaps, truncation, and offset spoofing even on unknown-length chunked streams.
   - All Discord webhook URLs (admin pool, user BYO webhooks, and per-chunk webhook references) are encrypted at rest in SQLite (`node:sqlite`) with context-bound AES-256-GCM.
 - **HTTP `206 Partial Content` Streaming & CDN Re-Sign Deduplication**:
@@ -109,7 +110,8 @@
 | `HOST` | No | `127.0.0.1` | Bind address (`0.0.0.0` in Docker). |
 | `DB_PATH` | No | `./data/vault-v2.sqlite` | Path to the SQLite database file (`/app/data/vault-v2.sqlite` in Docker). |
 | `CHUNK_SIZE_BYTES` | No | `9961472` | Upper bound for randomized chunk sizing (`9.5 MiB` max ceiling). |
-| `MIN_CHUNK_SIZE_BYTES` | No | `2097152` | Lower bound for randomized chunk sizing (`2 MiB`, must be `<= CHUNK_SIZE_BYTES`). |
+| `MIN_CHUNK_SIZE_BYTES` | No | `8388608` | Lower bound for randomized chunk sizing (`8 MiB`, must be `<= CHUNK_SIZE_BYTES`). |
+| `UPLOAD_MAX_CONCURRENT_CHUNKS` | No | `4` | Global server-wide cap on concurrent in-flight encrypted chunk uploads (`1–32`). |
 | `DEFAULT_QUOTA_BYTES` | No | `10737418240` | Default per-user quota in bytes (`10 GiB`). |
 | `TRASH_RETENTION_DAYS` | No | `30` | Days before trashed items are permanently purged by the cleanup job. |
 | `ORPHAN_UPLOAD_HOURS` | No | `6` | Hours before incomplete `uploading` staging nodes are purged. |

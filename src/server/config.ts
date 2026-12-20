@@ -11,8 +11,10 @@ import { redactWebhookSecrets, validateWebhookUrl } from "./discord.js";
 export const DEFAULT_PORT = 3000;
 export const DEFAULT_HOST = "127.0.0.1";
 export const DEFAULT_CHUNK_SIZE_BYTES = DISCORD_STANDARD_MAX_CHUNK_BYTES; // 9.5 MiB
-export const DEFAULT_MIN_CHUNK_SIZE_BYTES = DEFAULT_RANDOM_MIN_CHUNK_BYTES; // 2 MiB
+export const DEFAULT_MIN_CHUNK_SIZE_BYTES = DEFAULT_RANDOM_MIN_CHUNK_BYTES; // 8 MiB
 export const MAX_CHUNK_SIZE_BYTES = DISCORD_STANDARD_MAX_CHUNK_BYTES; // 9.5 MiB
+export const DEFAULT_UPLOAD_MAX_CONCURRENT_CHUNKS = 4;
+export const MAX_UPLOAD_MAX_CONCURRENT_CHUNKS = 32;
 export const DEFAULT_DB_PATH = "./data/vault-v2.sqlite";
 export const DEFAULT_SESSION_TTL_DAYS = 7;
 export const DEFAULT_TRASH_RETENTION_DAYS = 30;
@@ -25,6 +27,7 @@ export interface ServerConfig {
   chunkSizeBytes: number;
   minChunkSizeBytes: number;
   maxChunkSizeBytes: number;
+  uploadMaxConcurrentChunks?: number;
   dbPath: string;
   masterKey: Buffer;
   webhookUrls: string[];
@@ -99,7 +102,9 @@ function parseStrictInt(raw: string, name: string): number {
   return value;
 }
 
-export function loadConfig(options: LoadConfigOptions = {}): ServerConfig {
+export function loadConfig(
+  options: LoadConfigOptions = {}
+): ServerConfig & { uploadMaxConcurrentChunks: number } {
   const cwd = options.cwd ?? process.cwd();
   const sourceEnv = options.env ?? process.env;
   const dotEnv = readDotEnvFile(cwd);
@@ -143,6 +148,20 @@ export function loadConfig(options: LoadConfigOptions = {}): ServerConfig {
 
   if (minChunkSizeBytes <= 0 || minChunkSizeBytes > chunkSizeBytes) {
     throw new Error(`MIN_CHUNK_SIZE_BYTES must be between 1 and ${chunkSizeBytes}`);
+  }
+
+  const uploadMaxConcurrentChunks =
+    merged.UPLOAD_MAX_CONCURRENT_CHUNKS && merged.UPLOAD_MAX_CONCURRENT_CHUNKS.trim() !== ""
+      ? parseStrictInt(merged.UPLOAD_MAX_CONCURRENT_CHUNKS, "UPLOAD_MAX_CONCURRENT_CHUNKS")
+      : DEFAULT_UPLOAD_MAX_CONCURRENT_CHUNKS;
+
+  if (
+    uploadMaxConcurrentChunks < 1 ||
+    uploadMaxConcurrentChunks > MAX_UPLOAD_MAX_CONCURRENT_CHUNKS
+  ) {
+    throw new Error(
+      `UPLOAD_MAX_CONCURRENT_CHUNKS must be between 1 and ${MAX_UPLOAD_MAX_CONCURRENT_CHUNKS}`
+    );
   }
 
   const dbPath = merged.DB_PATH && merged.DB_PATH.trim() !== "" ? merged.DB_PATH.trim() : DEFAULT_DB_PATH;
@@ -201,6 +220,7 @@ export function loadConfig(options: LoadConfigOptions = {}): ServerConfig {
     chunkSizeBytes,
     minChunkSizeBytes,
     maxChunkSizeBytes: MAX_CHUNK_SIZE_BYTES,
+    uploadMaxConcurrentChunks,
     dbPath,
     masterKey,
     webhookUrls,

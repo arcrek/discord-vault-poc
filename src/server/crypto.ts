@@ -122,7 +122,14 @@ export function encryptChunkBuffer(
   const enc1 = cipher.update(plaintext);
   const enc2 = cipher.final();
   const tag = cipher.getAuthTag();
-  return Buffer.concat([enc1, enc2, tag]);
+  const totalLen = enc1.byteLength + enc2.byteLength + tag.byteLength;
+  const out = Buffer.allocUnsafe(totalLen);
+  enc1.copy(out, 0);
+  if (enc2.byteLength > 0) {
+    enc2.copy(out, enc1.byteLength);
+  }
+  tag.copy(out, enc1.byteLength + enc2.byteLength);
+  return out;
 }
 
 export function decryptChunkBuffer(
@@ -146,7 +153,7 @@ export function decryptChunkBuffer(
   decipher.setAuthTag(tag);
   const dec1 = decipher.update(body);
   const dec2 = decipher.final();
-  const plain = Buffer.concat([dec1, dec2]);
+  const plain = dec2.byteLength === 0 ? dec1 : Buffer.concat([dec1, dec2]);
   if (plain.byteLength !== params.plaintextSize) {
     throw new Error(
       `Decrypted length mismatch: expected ${params.plaintextSize} bytes, got ${plain.byteLength}`

@@ -10,6 +10,7 @@ import { createAdminRoutes } from "./routes/admin.js";
 import { createAuthRoutes } from "./routes/auth.js";
 import { createNodeRoutes } from "./routes/nodes.js";
 import { createShareRoutes } from "./routes/shares.js";
+import { createUploadRoutes } from "./routes/uploads.js";
 import { createWebDavRoutes } from "./routes/webdav.js";
 import { CleanupService } from "./services/cleanup.js";
 import { FsService } from "./services/fs.js";
@@ -60,8 +61,9 @@ export function createApp(options: CreateAppOptions): CreatedApp {
   // Mount API and WebDAV routers
   app.route("/", createAuthRoutes(db, discord, config));
   app.route("/", createNodeRoutes(db, fsService, storage));
+  app.route("/", createUploadRoutes(db, fsService));
   app.route("/", createShareRoutes(db, fsService, storage, config));
-  app.route("/", createAdminRoutes(db, discord, fsService, cleanup));
+  app.route("/", createAdminRoutes(db, discord, fsService, cleanup, storage));
   app.route("/", createWebDavRoutes(db, fsService, storage));
 
   app.all("/api/*", (c) => {

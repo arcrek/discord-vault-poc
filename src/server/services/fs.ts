@@ -1,11 +1,21 @@
 import crypto from "node:crypto";
-import { encodeBase64Url, inferMimeTypeFromName } from "../../shared/crypto.js";
+import {
+  decodeBase64Url,
+  encodeBase64Url,
+  inferMimeTypeFromName,
+  planRandomChunks,
+} from "../../shared/crypto.js";
 import type {
   BreadcrumbItem,
+  CompleteUploadSessionResponse,
   EffectivePermission,
   FolderTreeItem,
+  InitUploadSessionRequest,
+  InitUploadSessionResponse,
   ListNodesResponse,
   NodeDto,
+  UploadChunkPlanItem,
+  UploadChunkResponse,
 } from "../../shared/types.js";
 import { generateNoncePrefix } from "../crypto.js";
 import type { NodeRecord, VaultDb } from "../db.js";
@@ -36,6 +46,62 @@ export function validateNodeName(raw: string, isRootLevel = false): string {
     throw new FsError(400, `Name '${VIRTUAL_SHARED_DIR_NAME}' is reserved at root for WebDAV shared items`);
   }
   return name;
+}
+
+async function readExactBytes(
+  stream: ReadableStream<Uint8Array> | null,
+  expectedSize: number
+): Promise<Buffer> {
+  if (expectedSize === 0) {
+    if (!stream) {
+      return Buffer.alloc(0);
+    }
+    const reader = stream.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          await reader.cancel().catch(() => {});
+          throw new FsError(400, "Chunk size exceeds expected 0 bytes");
+        }
+      }
+      return Buffer.alloc(0);
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  if (!stream) {
+    throw new FsError(400, `Missing chunk body: expected ${expectedSize} bytes`);
+  }
+
+  const out = Buffer.allocUnsafe(expectedSize);
+  let received = 0;
+  const reader = stream.getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (received + value.byteLength > expectedSize) {
+        await reader.cancel().catch(() => {});
+        throw new FsError(400, `Chunk size exceeds expected ${expectedSize} bytes`);
+      }
+      out.set(value, received);
+      received += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (received !== expectedSize) {
+    throw new FsError(
+      400,
+      `Chunk size mismatch: received ${received} bytes, expected ${expectedSize} bytes`
+    );
+  }
+  return out;
 }
 
 export class FsService {
@@ -490,6 +556,427 @@ export class FsService {
     return {
       node: toNodeDto(finalNode, { permission: finalPermission }),
       overwritten,
+    };
+  }
+
+  // --- Chunked Parallel Upload Sessions ---
+  initChunkedUpload(
+    actorUserId: string,
+    req: InitUploadSessionRequest
+  ): InitUploadSessionResponse {
+    const parentId =
+      typeof req.parentId === "string" && req.parentId.trim() !== ""
+        ? req.parentId.trim()
+        : null;
+    const { ownerId } = this.resolveTargetContainer(actorUserId, parentId);
+    const name = validateNodeName(req.name, parentId === null);
+
+    if (typeof req.size !== "number" || !Number.isSafeInteger(req.size) || req.size < 0) {
+      throw new FsError(400, "Invalid file size");
+    }
+
+    const overwrite = Boolean(req.overwrite);
+    const existing = this.db.findActiveChildByName(ownerId, parentId, name);
+    if (existing) {
+      if (!overwrite) {
+        throw new FsError(409, `An item named '${name}' already exists`);
+      }
+      if (existing.type !== "file") {
+        throw new FsError(409, `Cannot overwrite folder '${name}' with a file`);
+      }
+    }
+
+    const owner = this.db.getUserById(ownerId);
+    if (!owner || owner.disabled) {
+      throw new FsError(403, "Owner account is unavailable");
+    }
+
+    const reclaimableBytes = existing && overwrite ? existing.size : 0;
+    const availableQuotaBytes = Math.max(
+      0,
+      owner.quotaBytes - (owner.usedBytes - reclaimableBytes)
+    );
+    if (req.size > availableQuotaBytes) {
+      throw new QuotaExceededError();
+    }
+
+    this.storage.assertWebhookAvailable(ownerId);
+
+    const mimeType =
+      req.mimeType &&
+      req.mimeType.trim() !== "" &&
+      req.mimeType.trim().toLowerCase() !== "application/octet-stream"
+        ? req.mimeType.trim().toLowerCase()
+        : inferMimeTypeFromName(name);
+
+    const planned = planRandomChunks(
+      req.size,
+      this.storage.minChunkSizeBytes,
+      this.storage.chunkSizeBytes
+    );
+    const chunks: UploadChunkPlanItem[] = planned.map((c) => ({
+      chunkIndex: c.chunkIndex,
+      offset: c.offset,
+      size: c.plaintextSize,
+    }));
+
+    const stagingNodeId = crypto.randomUUID();
+    const uploadId = crypto.randomUUID();
+    const noncePrefix = encodeBase64Url(generateNoncePrefix());
+
+    this.db.transaction(() => {
+      this.db.createNode({
+        id: stagingNodeId,
+        ownerId,
+        parentId,
+        name,
+        type: "file",
+        mimeType,
+        size: 0,
+        chunkSize: this.storage.chunkSizeBytes,
+        totalChunks: chunks.length,
+        noncePrefix,
+        activeGeneration: 1,
+        status: "uploading",
+      });
+      this.db.createUploadSession({
+        id: uploadId,
+        stagingNodeId,
+        actorUserId,
+        ownerId,
+        targetParentId: parentId,
+        targetName: name,
+        mimeType,
+        overwrite,
+        expectedSize: req.size,
+        chunkPlanJson: JSON.stringify(chunks),
+      });
+    });
+
+    return {
+      uploadId,
+      chunks,
+      recommendedConcurrency: this.storage.getRecommendedConcurrency(ownerId),
+    };
+  }
+
+  async uploadSessionChunk(
+    actorUserId: string,
+    uploadId: string,
+    chunkIndex: number,
+    bodyStream: ReadableStream<Uint8Array> | null,
+    contentLengthHeader: string | null
+  ): Promise<UploadChunkResponse> {
+    const cancelBody = async (): Promise<void> => {
+      await bodyStream?.cancel().catch(() => {});
+    };
+
+    const session = this.db.getUploadSession(uploadId);
+    if (!session) {
+      await cancelBody();
+      throw new FsError(404, "Upload session not found");
+    }
+    if (session.actorUserId !== actorUserId) {
+      await cancelBody();
+      throw new FsError(403, "Access denied to upload session");
+    }
+
+    const stagingNode = this.db.getNode(session.stagingNodeId);
+    if (!stagingNode || stagingNode.status !== "uploading" || !stagingNode.noncePrefix) {
+      await cancelBody();
+      throw new FsError(404, "Upload session is no longer active");
+    }
+
+    const chunkPlan = JSON.parse(session.chunkPlanJson) as UploadChunkPlanItem[];
+    if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= chunkPlan.length) {
+      await cancelBody();
+      throw new FsError(400, "Chunk index out of range");
+    }
+    const expectedChunk = chunkPlan[chunkIndex]!;
+
+    // Fast-path idempotency before acquiring semaphore or reading body
+    const existingChunk = this.db.getChunk(session.stagingNodeId, 1, chunkIndex);
+    if (existingChunk && existingChunk.plaintextSize === expectedChunk.size) {
+      await cancelBody();
+      return {
+        chunkIndex,
+        uploadedBytes: expectedChunk.size,
+        alreadyUploaded: true,
+      };
+    }
+
+    // Fast-path Content-Length check before acquiring semaphore
+    if (contentLengthHeader !== null && contentLengthHeader.trim() !== "") {
+      const trimmedLen = contentLengthHeader.trim();
+      if (!/^\d+$/.test(trimmedLen)) {
+        await cancelBody();
+        throw new FsError(400, "Invalid Content-Length header");
+      }
+      const declaredLen = Number.parseInt(trimmedLen, 10);
+      if (declaredLen !== expectedChunk.size) {
+        await cancelBody();
+        throw new FsError(
+          400,
+          `Chunk size mismatch: declared ${declaredLen} bytes, expected ${expectedChunk.size} bytes`
+        );
+      }
+    }
+
+    await this.storage.chunkSemaphore.acquire();
+    try {
+      // Re-verify session & idempotency after acquiring semaphore
+      const freshSession = this.db.getUploadSession(uploadId);
+      const freshStaging = freshSession ? this.db.getNode(freshSession.stagingNodeId) : null;
+      if (!freshSession || !freshStaging || freshStaging.status !== "uploading" || !freshStaging.noncePrefix) {
+        await cancelBody();
+        throw new FsError(404, "Upload session is no longer active");
+      }
+
+      const recheckExisting = this.db.getChunk(freshSession.stagingNodeId, 1, chunkIndex);
+      if (recheckExisting && recheckExisting.plaintextSize === expectedChunk.size) {
+        await cancelBody();
+        return {
+          chunkIndex,
+          uploadedBytes: expectedChunk.size,
+          alreadyUploaded: true,
+        };
+      }
+
+      let plaintext: Buffer | null = await readExactBytes(bodyStream, expectedChunk.size);
+      const noncePrefixBytes = decodeBase64Url(freshStaging.noncePrefix);
+      const isFinal = chunkIndex === chunkPlan.length - 1;
+
+      const ciphertext = this.storage.encryptNodeChunk(plaintext, {
+        fileId: freshSession.stagingNodeId,
+        noncePrefix: noncePrefixBytes,
+        chunkIndex,
+        isFinal,
+        chunkByteOffset: expectedChunk.offset,
+        plaintextSize: expectedChunk.size,
+      });
+      // Release plaintext reference before awaiting Discord network upload
+      plaintext = null;
+
+      const attachmentName = `${freshSession.stagingNodeId}.g1.chunk.${chunkIndex}.enc`;
+      const { uploaded, webhookId, webhookUrl } = await this.storage.uploadCiphertextWithFailover(
+        freshSession.ownerId,
+        ciphertext,
+        attachmentName
+      );
+
+      let abortedWhileUploading = false;
+      let duplicateRace = false;
+
+      this.db.transaction(() => {
+        const currentSession = this.db.getUploadSession(uploadId);
+        const currentStaging = currentSession ? this.db.getNode(currentSession.stagingNodeId) : null;
+        if (!currentSession || !currentStaging || currentStaging.status !== "uploading") {
+          this.db.enqueuePendingDiscordDeleteRaw(uploaded.messageId, webhookUrl);
+          abortedWhileUploading = true;
+          return;
+        }
+
+        const alreadyPresent = this.db.getChunk(currentSession.stagingNodeId, 1, chunkIndex);
+        if (alreadyPresent && alreadyPresent.plaintextSize === expectedChunk.size) {
+          this.db.enqueuePendingDiscordDeleteRaw(uploaded.messageId, webhookUrl);
+          duplicateRace = true;
+          return;
+        }
+
+        this.db.upsertChunk({
+          nodeId: currentSession.stagingNodeId,
+          generation: 1,
+          chunkIndex,
+          byteOffset: expectedChunk.offset,
+          messageId: uploaded.messageId,
+          webhookId,
+          webhookUrl,
+          plaintextSize: expectedChunk.size,
+          ciphertextSize: ciphertext.byteLength,
+          cdnUrl: uploaded.cdnUrl,
+          cdnExpiresAt: uploaded.expiresAt,
+        });
+        this.db.touchUploadSession(uploadId);
+      });
+
+      if (abortedWhileUploading) {
+        await this.storage.drainPendingDiscordDeletes();
+        throw new FsError(404, "Upload session was aborted");
+      }
+
+      if (duplicateRace) {
+        await this.storage.drainPendingDiscordDeletes();
+        return {
+          chunkIndex,
+          uploadedBytes: expectedChunk.size,
+          alreadyUploaded: true,
+        };
+      }
+
+      return {
+        chunkIndex,
+        uploadedBytes: expectedChunk.size,
+        alreadyUploaded: false,
+      };
+    } finally {
+      this.storage.chunkSemaphore.release();
+    }
+  }
+
+  async completeChunkedUpload(
+    actorUserId: string,
+    uploadId: string
+  ): Promise<CompleteUploadSessionResponse> {
+    const session = this.db.getUploadSession(uploadId);
+    if (!session) {
+      throw new FsError(404, "Upload session not found");
+    }
+    if (session.actorUserId !== actorUserId) {
+      throw new FsError(403, "Access denied to upload session");
+    }
+
+    const stagingNode = this.db.getNode(session.stagingNodeId);
+    if (!stagingNode || stagingNode.status !== "uploading" || !stagingNode.noncePrefix) {
+      throw new FsError(404, "Upload session is no longer active");
+    }
+
+    const chunkPlan = JSON.parse(session.chunkPlanJson) as UploadChunkPlanItem[];
+
+    let finalNodeId = session.stagingNodeId;
+    let finalPermission: EffectivePermission = "owner";
+    let overwritten = false;
+
+    this.db.transaction(() => {
+      const freshSession = this.db.getUploadSession(uploadId);
+      if (!freshSession) {
+        throw new FsError(404, "Upload session not found");
+      }
+      const freshStaging = this.db.getNode(freshSession.stagingNodeId);
+      if (!freshStaging || freshStaging.status !== "uploading" || !freshStaging.noncePrefix) {
+        throw new FsError(404, "Upload session is no longer active");
+      }
+
+      const uploadedCount = this.db.countChunksForGeneration(freshSession.stagingNodeId, 1);
+      const uploadedBytes = this.db.sumChunkPlaintextSizeForGeneration(
+        freshSession.stagingNodeId,
+        1
+      );
+      if (uploadedCount !== chunkPlan.length || uploadedBytes !== freshSession.expectedSize) {
+        throw new FsError(400, "Upload is incomplete: missing chunks");
+      }
+
+      const resolvedTarget = this.resolveTargetContainer(
+        actorUserId,
+        freshSession.targetParentId
+      );
+      const freshOwnerId = resolvedTarget.ownerId;
+      finalPermission = resolvedTarget.permission;
+
+      const freshOwner = this.db.getUserById(freshOwnerId);
+      if (!freshOwner || freshOwner.disabled) {
+        throw new FsError(403, "Owner account is unavailable");
+      }
+
+      const currentExisting = this.db.findActiveChildByName(
+        freshOwnerId,
+        freshSession.targetParentId,
+        freshSession.targetName
+      );
+
+      if (currentExisting) {
+        if (!freshSession.overwrite || currentExisting.type !== "file") {
+          throw new FsError(409, `An item named '${freshSession.targetName}' already exists`);
+        }
+        const effectiveUsed =
+          freshOwner.usedBytes - currentExisting.size + freshSession.expectedSize;
+        if (effectiveUsed > freshOwner.quotaBytes) {
+          throw new QuotaExceededError();
+        }
+
+        const prevGen = currentExisting.activeGeneration;
+        const nextGen = this.db.reserveNextGenerationInTx(currentExisting.id);
+        this.db.reassignStagingChunksToNode(
+          freshSession.stagingNodeId,
+          currentExisting.id,
+          nextGen
+        );
+        this.db.finalizeFileNode(currentExisting.id, {
+          size: freshSession.expectedSize,
+          chunkSize: this.storage.chunkSizeBytes,
+          totalChunks: chunkPlan.length,
+          mimeType: freshSession.mimeType,
+          noncePrefix: freshStaging.noncePrefix,
+          activeGeneration: nextGen,
+          cryptoFileId: freshSession.stagingNodeId,
+        });
+        this.db.enqueueAndDeleteChunksForGeneration(currentExisting.id, prevGen);
+        // Deleting the staging node cascade-deletes the upload_sessions row
+        this.db.deleteNodeRow(freshSession.stagingNodeId);
+        finalNodeId = currentExisting.id;
+        overwritten = true;
+      } else {
+        if (freshOwner.usedBytes + freshSession.expectedSize > freshOwner.quotaBytes) {
+          throw new QuotaExceededError();
+        }
+        if (freshOwnerId !== freshSession.ownerId) {
+          this.db.updateNodeMetadata(freshSession.stagingNodeId, {
+            ownerId: freshOwnerId,
+          });
+        }
+        this.db.finalizeFileNode(freshSession.stagingNodeId, {
+          size: freshSession.expectedSize,
+          chunkSize: this.storage.chunkSizeBytes,
+          totalChunks: chunkPlan.length,
+          mimeType: freshSession.mimeType,
+          noncePrefix: freshStaging.noncePrefix,
+          activeGeneration: 1,
+        });
+        this.db.deleteUploadSession(uploadId);
+        finalNodeId = freshSession.stagingNodeId;
+        overwritten = false;
+      }
+
+      this.db.recalculateUserUsage(freshOwnerId);
+    });
+
+    if (overwritten) {
+      await this.storage.drainPendingDiscordDeletes();
+    }
+
+    const finalNode = this.db.getNode(finalNodeId)!;
+    return {
+      node: toNodeDto(finalNode, { permission: finalPermission }),
+      overwritten,
+    };
+  }
+
+  async abortChunkedUpload(
+    actorUserId: string,
+    uploadId: string
+  ): Promise<{ ok: true; deletedMessages: number; failedMessages: number }> {
+    const session = this.db.getUploadSession(uploadId);
+    if (!session) {
+      throw new FsError(404, "Upload session not found");
+    }
+    if (session.actorUserId !== actorUserId) {
+      throw new FsError(403, "Access denied to upload session");
+    }
+
+    this.db.transaction(() => {
+      const freshSession = this.db.getUploadSession(uploadId);
+      if (!freshSession) {
+        return;
+      }
+      this.db.enqueueSubtreeChunksForDelete(freshSession.stagingNodeId);
+      // Deleting the staging node cascade-deletes upload_sessions & chunks
+      this.db.deleteNodeRow(freshSession.stagingNodeId);
+    });
+
+    const drained = await this.storage.drainPendingDiscordDeletes();
+    return {
+      ok: true,
+      deletedMessages: drained.deleted,
+      failedMessages: drained.failed,
     };
   }
 

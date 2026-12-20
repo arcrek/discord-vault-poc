@@ -13,6 +13,7 @@ import {
 } from "../middleware/auth.js";
 import type { CleanupService } from "../services/cleanup.js";
 import type { FsService } from "../services/fs.js";
+import type { StorageService } from "../services/storage.js";
 
 const USERNAME_REGEX = /^[a-zA-Z0-9._-]{3,32}$/;
 
@@ -20,7 +21,8 @@ export function createAdminRoutes(
   db: VaultDb,
   discord: DiscordClient,
   fsService: FsService,
-  cleanup: CleanupService
+  cleanup: CleanupService,
+  storage?: StorageService
 ): Hono<{ Variables: AuthVariables }> {
   const router = new Hono<{ Variables: AuthVariables }>();
   router.use("/api/admin/*", requireAuth(db), requireAdmin());
@@ -233,6 +235,7 @@ export function createAdminRoutes(
     }
 
     const created = db.addWebhook(label, url, enabled);
+    storage?.invalidateWebhookCache();
     db.addAuditLog({
       userId: admin.id,
       username: admin.username,
@@ -260,6 +263,7 @@ export function createAdminRoutes(
     if (!ok) {
       return c.json({ error: "Webhook not found" }, 404);
     }
+    storage?.invalidateWebhookCache();
     db.addAuditLog({
       userId: admin.id,
       username: admin.username,
@@ -292,6 +296,7 @@ export function createAdminRoutes(
     if (!deleted) {
       return c.json({ error: "Webhook not found" }, 404);
     }
+    storage?.invalidateWebhookCache();
     db.addAuditLog({
       userId: admin.id,
       username: admin.username,
