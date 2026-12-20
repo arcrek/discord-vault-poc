@@ -214,6 +214,9 @@ export class WebhookScheduler {
     const byoUrl = this.resolveByoWebhook(ownerId);
     if (byoUrl) {
       const cooldownUntil = this.cooldownUntilByUrl.get(byoUrl) ?? 0;
+      if (cooldownUntil > 0 && cooldownUntil <= now) {
+        this.cooldownUntilByUrl.delete(byoUrl);
+      }
       const waitMs = Math.max(0, cooldownUntil - now);
       this.inFlightByUrl.set(byoUrl, (this.inFlightByUrl.get(byoUrl) ?? 0) + 1);
       return {

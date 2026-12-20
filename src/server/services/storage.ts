@@ -249,10 +249,16 @@ export class StorageService {
     ownerId: string,
     ciphertext: Uint8Array,
     attachmentName: string
-  ): Promise<{ uploaded: UploadedChunkResult; webhookId: string | null; webhookUrl: string }> {
+  ): Promise<{
+    uploaded: UploadedChunkResult;
+    webhookId: string | null;
+    webhookUrl: string;
+    bufferSafeToReuse: boolean;
+  }> {
     const maxRetries = this.discord.getMaxRetries();
     const maxRetryDelayMs = this.discord.getMaxRetryDelayMs();
     const excludeUrls = new Set<string>();
+    let allAttemptsSafe = true;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       const lease = this.webhookScheduler.acquireWebhook(ownerId, excludeUrls);
@@ -265,12 +271,17 @@ export class StorageService {
           ciphertext,
           attachmentName
         );
+        if (uploaded.bufferSafeToReuse === false) {
+          allAttemptsSafe = false;
+        }
         return {
           uploaded,
           webhookId: lease.id,
           webhookUrl: lease.url,
+          bufferSafeToReuse: allAttemptsSafe,
         };
       } catch (err) {
+        allAttemptsSafe = false;
         if (err instanceof DiscordRateLimitError) {
           const fallbackDelayMs = 500 * Math.pow(2, attempt);
           const retryMs = Math.min(
@@ -366,10 +377,11 @@ export class StorageService {
     const dispatchAcquiredChunk = (plaintextSize: number, isFinal: boolean): void => {
       const myChunkIndex = chunkIndex;
       const myByteOffset = totalBytesWritten;
-      const slotBuf = this.acquireChunkBuffer(plaintextSize + GCM_TAG_BYTES);
 
+      let slotBuf: Buffer | null = null;
       let ciphertext: Buffer;
       try {
+        slotBuf = this.acquireChunkBuffer(plaintextSize + GCM_TAG_BYTES);
         if (plaintextSize > 0) {
           takeBytesInto(slotBuf, plaintextSize);
         }
@@ -382,7 +394,9 @@ export class StorageService {
           plaintextSize,
         });
       } catch (encErr) {
-        this.releaseChunkBuffer(slotBuf);
+        if (slotBuf) {
+          this.releaseChunkBuffer(slotBuf);
+        }
         this.chunkSemaphore.release();
         throw encErr;
       }
@@ -397,14 +411,18 @@ export class StorageService {
         return;
       }
 
+      const leasedBuf = slotBuf;
       const attachmentName = `${effectiveCryptoId}.g${generation}.chunk.${myChunkIndex}.enc`;
       const tracked: Promise<void> = (async () => {
+        let bufferSafeToReuse = false;
         try {
-          const { uploaded, webhookId, webhookUrl } = await this.uploadCiphertextWithFailover(
-            ownerId,
-            ciphertext,
-            attachmentName
-          );
+          const {
+            uploaded,
+            webhookId,
+            webhookUrl,
+            bufferSafeToReuse: uploadSafe,
+          } = await this.uploadCiphertextWithFailover(ownerId, ciphertext, attachmentName);
+          bufferSafeToReuse = uploadSafe;
           if (aborted) {
             this.db.enqueuePendingDiscordDeleteRaw(uploaded.messageId, webhookUrl);
             return;
@@ -434,7 +452,9 @@ export class StorageService {
           }
           aborted = true;
         } finally {
-          this.releaseChunkBuffer(slotBuf);
+          if (bufferSafeToReuse) {
+            this.releaseChunkBuffer(leasedBuf);
+          }
           this.chunkSemaphore.release();
         }
       })().finally(() => {

@@ -104,6 +104,11 @@ export interface UploadedChunkResult {
   messageId: string;
   cdnUrl: string;
   expiresAt: number | null;
+  /**
+   * True when the caller's `chunkBytes` backing buffer is guaranteed no longer referenced by
+   * the HTTP transport (either copied into a Blob or the streaming multipart body fully drained).
+   */
+  bufferSafeToReuse?: boolean;
 }
 
 export interface ResignedAttachmentResult {
@@ -208,10 +213,14 @@ export class DiscordClient {
     this.useStreamingMultipart = options.useStreamingMultipart ?? options.fetchImpl === undefined;
   }
 
-  private buildUploadRequestInit(chunkBytes: Uint8Array, filename: string): RequestInit {
+  private buildUploadRequestInit(
+    chunkBytes: Uint8Array,
+    filename: string
+  ): { init: RequestInit; isBufferSafeToReuse: () => boolean } {
     if (this.useStreamingMultipart) {
+      const STREAM_SLICE_BYTES = 64 * 1024;
       const boundary = `----DiscordVault${crypto.randomBytes(12).toString("hex")}`;
-      const safeFilename = filename.replace(/["\\\r\n]/g, "_");
+      const safeFilename = filename.replace(/[^\x20-\x7E]|["\\;\r\n]/g, "_");
       const headerBuf = Buffer.from(
         `--${boundary}\r\n` +
           `Content-Disposition: form-data; name="payload_json"\r\n` +
@@ -224,25 +233,59 @@ export class DiscordClient {
       );
       const footerBuf = Buffer.from(`\r\n--${boundary}--\r\n`, "utf8");
       const contentLength = headerBuf.byteLength + chunkBytes.byteLength + footerBuf.byteLength;
+
+      let stage: "header" | "body" | "footer" | "done" = "header";
+      let offset = 0;
+      let cancelled = false;
+      let bodyFullyDrained = false;
+
       const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(headerBuf);
-          if (chunkBytes.byteLength > 0) {
-            controller.enqueue(chunkBytes);
+        pull(controller) {
+          if (cancelled || stage === "done") {
+            return;
           }
-          controller.enqueue(footerBuf);
-          controller.close();
+          if (stage === "header") {
+            controller.enqueue(headerBuf);
+            stage = chunkBytes.byteLength > 0 ? "body" : "footer";
+            return;
+          }
+          if (stage === "body") {
+            const end = Math.min(chunkBytes.byteLength, offset + STREAM_SLICE_BYTES);
+            // Copy each small 64 KiB slice so Undici/libuv never retains a pointer into caller's pooled slotBuf
+            const sliceCopy = Buffer.allocUnsafe(end - offset);
+            sliceCopy.set(chunkBytes.subarray(offset, end), 0);
+            offset = end;
+            controller.enqueue(sliceCopy);
+            if (offset >= chunkBytes.byteLength) {
+              stage = "footer";
+            }
+            return;
+          }
+          if (stage === "footer") {
+            stage = "done";
+            controller.enqueue(footerBuf);
+            controller.close();
+            bodyFullyDrained = true;
+          }
+        },
+        cancel() {
+          cancelled = true;
+          stage = "done";
         },
       });
+
       return {
-        method: "POST",
-        headers: {
-          "Content-Type": `multipart/form-data; boundary=${boundary}`,
-          "Content-Length": String(contentLength),
+        init: {
+          method: "POST",
+          headers: {
+            "Content-Type": `multipart/form-data; boundary=${boundary}`,
+            "Content-Length": String(contentLength),
+          },
+          body,
+          // Node/Undici requires duplex: "half" for ReadableStream request bodies
+          ...({ duplex: "half" } as Record<string, unknown>),
         },
-        body,
-        // Node/Undici requires duplex: "half" for ReadableStream request bodies
-        ...({ duplex: "half" } as Record<string, unknown>),
+        isBufferSafeToReuse: () => bodyFullyDrained && !cancelled,
       };
     }
 
@@ -253,8 +296,11 @@ export class DiscordClient {
     form.append("files[0]", blob, filename);
     form.append("payload_json", JSON.stringify({ content: `vault:${filename}` }));
     return {
-      method: "POST",
-      body: form,
+      init: {
+        method: "POST",
+        body: form,
+      },
+      isBufferSafeToReuse: () => true,
     };
   }
 
@@ -332,10 +378,11 @@ export class DiscordClient {
     }
 
     const endpoint = `${webhookUrl}?wait=true`;
+    const built = this.buildUploadRequestInit(chunkBytes, filename);
 
     let response: Response;
     try {
-      response = await this.fetchImpl(endpoint, this.buildUploadRequestInit(chunkBytes, filename));
+      response = await this.fetchImpl(endpoint, built.init);
     } catch (err) {
       const message = err instanceof Error ? redactWebhookSecrets(err.message) : "Network error";
       throw new Error(`Discord request failed during uploadChunk: ${message}`);
@@ -346,7 +393,11 @@ export class DiscordClient {
       throw new DiscordRateLimitError(delayMs, "uploadChunk");
     }
 
-    return this.parseUploadResponse(response);
+    const parsed = await this.parseUploadResponse(response);
+    return {
+      ...parsed,
+      bufferSafeToReuse: built.isBufferSafeToReuse(),
+    };
   }
 
   async uploadChunk(webhookUrl: string, chunkBytes: Uint8Array, filename: string): Promise<UploadedChunkResult> {
@@ -355,13 +406,23 @@ export class DiscordClient {
     }
 
     const endpoint = `${webhookUrl}?wait=true`;
+    let allSafe = true;
 
-    const response = await this.fetchWithRateLimitRetry(
-      () => this.fetchImpl(endpoint, this.buildUploadRequestInit(chunkBytes, filename)),
-      "uploadChunk"
-    );
+    const response = await this.fetchWithRateLimitRetry(() => {
+      const built = this.buildUploadRequestInit(chunkBytes, filename);
+      return this.fetchImpl(endpoint, built.init).then((res) => {
+        if (!built.isBufferSafeToReuse()) {
+          allSafe = false;
+        }
+        return res;
+      });
+    }, "uploadChunk");
 
-    return this.parseUploadResponse(response);
+    const parsed = await this.parseUploadResponse(response);
+    return {
+      ...parsed,
+      bufferSafeToReuse: allSafe,
+    };
   }
 
   async resignMessageAttachment(webhookUrl: string, messageId: string): Promise<ResignedAttachmentResult> {

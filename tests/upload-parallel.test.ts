@@ -1247,11 +1247,36 @@ describe("Backward compatibility with smaller variable chunks", () => {
         "node-1.g1.chunk.0.enc"
       );
       expect(uploaded.messageId).toBe("stream_msg_1");
+      expect(uploaded.bufferSafeToReuse).toBe(true);
       expect(receivedFilename).toBe("node-1.g1.chunk.0.enc");
       expect(JSON.parse(receivedPayloadJson)).toEqual({ content: "vault:node-1.g1.chunk.0.enc" });
       expect(receivedBytes.equals(payload)).toBe(true);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it("DiscordClient marks bufferSafeToReuse=false when streaming body is not fully drained before response", async () => {
+    const payload = crypto.randomBytes(200_000);
+    const discord = new DiscordClient({
+      useStreamingMultipart: true,
+      fetchImpl: async (_input, init) => {
+        // Simulate early upstream response without draining the ReadableStream body
+        const body = init?.body as ReadableStream<Uint8Array> | undefined;
+        await body?.cancel().catch(() => {});
+        const exHex = Math.floor(Date.now() / 1000 + 3600).toString(16);
+        return new Response(
+          JSON.stringify({
+            id: "early_msg_1",
+            attachments: [{ url: `https://cdn.discordapp.com/attachments/1/early_msg_1/c.enc?ex=${exHex}` }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      },
+    });
+
+    const uploaded = await discord.uploadChunkSingleAttempt(WEBHOOK_1, payload, "early.enc");
+    expect(uploaded.messageId).toBe("early_msg_1");
+    expect(uploaded.bufferSafeToReuse).toBe(false);
   });
 });

@@ -87,7 +87,8 @@ export function createUploadRoutes(
         uploadId,
         chunkIndex,
         c.req.raw.body,
-        c.req.header("content-length") ?? null
+        c.req.header("content-length") ?? null,
+        c.req.raw.signal
       );
       return c.json(result, 200);
     } catch (err) {

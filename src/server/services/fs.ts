@@ -664,7 +664,8 @@ export class FsService {
     uploadId: string,
     chunkIndex: number,
     bodyStream: ReadableStream<Uint8Array> | null,
-    contentLengthHeader: string | null
+    contentLengthHeader: string | null,
+    signal?: AbortSignal
   ): Promise<UploadChunkResponse> {
     const cancelBody = async (): Promise<void> => {
       await bodyStream?.cancel().catch(() => {});
@@ -721,7 +722,12 @@ export class FsService {
       }
     }
 
-    await this.storage.chunkSemaphore.acquire();
+    try {
+      await this.storage.chunkSemaphore.acquire(signal);
+    } catch (err) {
+      await cancelBody();
+      throw err;
+    }
     try {
       // Re-verify session & idempotency after acquiring semaphore
       const freshSession = this.db.getUploadSession(uploadId);
@@ -742,6 +748,8 @@ export class FsService {
       }
 
       const slotBuf = this.storage.acquireChunkBuffer(expectedChunk.size + 16);
+      let handedToUpload = false;
+      let bufferSafeToReuse = false;
       try {
         await readExactBytesInto(bodyStream, slotBuf, expectedChunk.size);
         const noncePrefixBytes = decodeBase64Url(freshStaging.noncePrefix);
@@ -757,11 +765,18 @@ export class FsService {
         });
 
         const attachmentName = `${freshSession.stagingNodeId}.g1.chunk.${chunkIndex}.enc`;
-        const { uploaded, webhookId, webhookUrl } = await this.storage.uploadCiphertextWithFailover(
+        handedToUpload = true;
+        const {
+          uploaded,
+          webhookId,
+          webhookUrl,
+          bufferSafeToReuse: uploadSafe,
+        } = await this.storage.uploadCiphertextWithFailover(
           freshSession.ownerId,
           ciphertext,
           attachmentName
         );
+        bufferSafeToReuse = uploadSafe;
         const ciphertextSize = ciphertext.byteLength;
 
         let abortedWhileUploading = false;
@@ -819,7 +834,9 @@ export class FsService {
           alreadyUploaded: false,
         };
       } finally {
-        this.storage.releaseChunkBuffer(slotBuf);
+        if (!handedToUpload || bufferSafeToReuse) {
+          this.storage.releaseChunkBuffer(slotBuf);
+        }
       }
     } finally {
       this.storage.chunkSemaphore.release();
