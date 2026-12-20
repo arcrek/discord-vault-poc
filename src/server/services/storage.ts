@@ -12,6 +12,7 @@ import {
   decryptChunkBuffer,
   deriveFileKey,
   encryptChunkBuffer,
+  encryptChunkInPlace,
 } from "../crypto.js";
 import type { ChunkRecord, NodeRecord, VaultDb } from "../db.js";
 import {
@@ -166,6 +167,7 @@ export class StorageService {
   private readonly config: ServerConfig;
   readonly chunkSemaphore: AsyncSemaphore;
   readonly webhookScheduler: WebhookScheduler;
+  private readonly chunkBufferPool: Buffer[] = [];
   private readonly inflightResigns = new Map<string, Promise<ResignedAttachmentResult>>();
 
   constructor(db: VaultDb, discord: DiscordClient, config: ServerConfig) {
@@ -215,6 +217,32 @@ export class StorageService {
   encryptNodeChunk(plaintext: Uint8Array, params: ServerChunkCryptoParams): Buffer {
     const fileKey = deriveFileKey(this.config.masterKey, params.fileId);
     return encryptChunkBuffer(fileKey, plaintext, params);
+  }
+
+  encryptNodeChunkInPlace(slotBuffer: Buffer, params: ServerChunkCryptoParams): Buffer {
+    const fileKey = deriveFileKey(this.config.masterKey, params.fileId);
+    return encryptChunkInPlace(fileKey, slotBuffer, params);
+  }
+
+  acquireChunkBuffer(requiredBytes = this.config.chunkSizeBytes + GCM_TAG_BYTES): Buffer {
+    const minLen = Math.max(this.config.chunkSizeBytes + GCM_TAG_BYTES, requiredBytes);
+    while (this.chunkBufferPool.length > 0) {
+      const candidate = this.chunkBufferPool.pop()!;
+      if (candidate.byteLength >= minLen) {
+        return candidate;
+      }
+    }
+    return Buffer.allocUnsafe(minLen);
+  }
+
+  releaseChunkBuffer(buf: Buffer): void {
+    const maxSlotBytes = this.config.chunkSizeBytes + GCM_TAG_BYTES;
+    if (
+      buf.byteLength === maxSlotBytes &&
+      this.chunkBufferPool.length < this.chunkSemaphore.maxConcurrency
+    ) {
+      this.chunkBufferPool.push(buf);
+    }
   }
 
   async uploadCiphertextWithFailover(
@@ -303,24 +331,22 @@ export class StorageService {
     let firstError: unknown = null;
     let aborted = false;
 
-    const takeBytes = (count: number): Uint8Array => {
-      const out = Buffer.allocUnsafe(count);
+    const takeBytesInto = (dest: Buffer, count: number): void => {
       let written = 0;
       while (written < count) {
         const head = pendingBuffers[0]!;
         const needed = count - written;
         if (head.byteLength <= needed) {
-          out.set(head, written);
+          dest.set(head, written);
           written += head.byteLength;
           pendingBuffers.shift();
         } else {
-          out.set(head.subarray(0, needed), written);
+          dest.set(head.subarray(0, needed), written);
           pendingBuffers[0] = head.subarray(needed);
           written += needed;
         }
       }
       pendingLength -= count;
-      return out;
     };
 
     const waitForSlotAndAcquire = async (): Promise<void> => {
@@ -337,14 +363,17 @@ export class StorageService {
       }
     };
 
-    const dispatchAcquiredChunk = (plaintext: Uint8Array, isFinal: boolean): void => {
+    const dispatchAcquiredChunk = (plaintextSize: number, isFinal: boolean): void => {
       const myChunkIndex = chunkIndex;
       const myByteOffset = totalBytesWritten;
-      const plaintextSize = plaintext.byteLength;
+      const slotBuf = this.acquireChunkBuffer(plaintextSize + GCM_TAG_BYTES);
 
       let ciphertext: Buffer;
       try {
-        ciphertext = encryptChunkBuffer(fileKey, plaintext, {
+        if (plaintextSize > 0) {
+          takeBytesInto(slotBuf, plaintextSize);
+        }
+        ciphertext = encryptChunkInPlace(fileKey, slotBuf, {
           fileId: effectiveCryptoId,
           noncePrefix,
           chunkIndex: myChunkIndex,
@@ -353,6 +382,7 @@ export class StorageService {
           plaintextSize,
         });
       } catch (encErr) {
+        this.releaseChunkBuffer(slotBuf);
         this.chunkSemaphore.release();
         throw encErr;
       }
@@ -362,6 +392,7 @@ export class StorageService {
       targetSize = this.pickRandomChunkTarget();
 
       if (aborted) {
+        this.releaseChunkBuffer(slotBuf);
         this.chunkSemaphore.release();
         return;
       }
@@ -403,6 +434,7 @@ export class StorageService {
           }
           aborted = true;
         } finally {
+          this.releaseChunkBuffer(slotBuf);
           this.chunkSemaphore.release();
         }
       })().finally(() => {
@@ -444,8 +476,7 @@ export class StorageService {
           // Flush full chunks ONLY when pendingLength > targetSize (guarantees >= 1 byte lookahead => isFinal === false)
           while (pendingLength > targetSize) {
             await waitForSlotAndAcquire();
-            const plain = takeBytes(targetSize);
-            dispatchAcquiredChunk(plain, false);
+            dispatchAcquiredChunk(targetSize, false);
           }
         }
       }
@@ -456,17 +487,15 @@ export class StorageService {
 
       if (pendingLength === 0 && chunkIndex === 0) {
         await waitForSlotAndAcquire();
-        dispatchAcquiredChunk(new Uint8Array(0), true);
+        dispatchAcquiredChunk(0, true);
       } else {
         while (pendingLength > this.config.chunkSizeBytes) {
           await waitForSlotAndAcquire();
-          const plain = takeBytes(this.config.chunkSizeBytes);
-          dispatchAcquiredChunk(plain, false);
+          dispatchAcquiredChunk(this.config.chunkSizeBytes, false);
         }
         if (pendingLength > 0) {
           await waitForSlotAndAcquire();
-          const plain = takeBytes(pendingLength);
-          dispatchAcquiredChunk(plain, true);
+          dispatchAcquiredChunk(pendingLength, true);
         }
       }
 

@@ -48,13 +48,14 @@ export function validateNodeName(raw: string, isRootLevel = false): string {
   return name;
 }
 
-async function readExactBytes(
+async function readExactBytesInto(
   stream: ReadableStream<Uint8Array> | null,
+  target: Buffer,
   expectedSize: number
-): Promise<Buffer> {
+): Promise<void> {
   if (expectedSize === 0) {
     if (!stream) {
-      return Buffer.alloc(0);
+      return;
     }
     const reader = stream.getReader();
     try {
@@ -66,7 +67,7 @@ async function readExactBytes(
           throw new FsError(400, "Chunk size exceeds expected 0 bytes");
         }
       }
-      return Buffer.alloc(0);
+      return;
     } finally {
       reader.releaseLock();
     }
@@ -76,7 +77,6 @@ async function readExactBytes(
     throw new FsError(400, `Missing chunk body: expected ${expectedSize} bytes`);
   }
 
-  const out = Buffer.allocUnsafe(expectedSize);
   let received = 0;
   const reader = stream.getReader();
   try {
@@ -88,7 +88,7 @@ async function readExactBytes(
         await reader.cancel().catch(() => {});
         throw new FsError(400, `Chunk size exceeds expected ${expectedSize} bytes`);
       }
-      out.set(value, received);
+      target.set(value, received);
       received += value.byteLength;
     }
   } finally {
@@ -101,7 +101,6 @@ async function readExactBytes(
       `Chunk size mismatch: received ${received} bytes, expected ${expectedSize} bytes`
     );
   }
-  return out;
 }
 
 export class FsService {
@@ -742,82 +741,86 @@ export class FsService {
         };
       }
 
-      let plaintext: Buffer | null = await readExactBytes(bodyStream, expectedChunk.size);
-      const noncePrefixBytes = decodeBase64Url(freshStaging.noncePrefix);
-      const isFinal = chunkIndex === chunkPlan.length - 1;
+      const slotBuf = this.storage.acquireChunkBuffer(expectedChunk.size + 16);
+      try {
+        await readExactBytesInto(bodyStream, slotBuf, expectedChunk.size);
+        const noncePrefixBytes = decodeBase64Url(freshStaging.noncePrefix);
+        const isFinal = chunkIndex === chunkPlan.length - 1;
 
-      const ciphertext = this.storage.encryptNodeChunk(plaintext, {
-        fileId: freshSession.stagingNodeId,
-        noncePrefix: noncePrefixBytes,
-        chunkIndex,
-        isFinal,
-        chunkByteOffset: expectedChunk.offset,
-        plaintextSize: expectedChunk.size,
-      });
-      // Release plaintext reference before awaiting Discord network upload
-      plaintext = null;
-
-      const attachmentName = `${freshSession.stagingNodeId}.g1.chunk.${chunkIndex}.enc`;
-      const { uploaded, webhookId, webhookUrl } = await this.storage.uploadCiphertextWithFailover(
-        freshSession.ownerId,
-        ciphertext,
-        attachmentName
-      );
-
-      let abortedWhileUploading = false;
-      let duplicateRace = false;
-
-      this.db.transaction(() => {
-        const currentSession = this.db.getUploadSession(uploadId);
-        const currentStaging = currentSession ? this.db.getNode(currentSession.stagingNodeId) : null;
-        if (!currentSession || !currentStaging || currentStaging.status !== "uploading") {
-          this.db.enqueuePendingDiscordDeleteRaw(uploaded.messageId, webhookUrl);
-          abortedWhileUploading = true;
-          return;
-        }
-
-        const alreadyPresent = this.db.getChunk(currentSession.stagingNodeId, 1, chunkIndex);
-        if (alreadyPresent && alreadyPresent.plaintextSize === expectedChunk.size) {
-          this.db.enqueuePendingDiscordDeleteRaw(uploaded.messageId, webhookUrl);
-          duplicateRace = true;
-          return;
-        }
-
-        this.db.upsertChunk({
-          nodeId: currentSession.stagingNodeId,
-          generation: 1,
+        const ciphertext = this.storage.encryptNodeChunkInPlace(slotBuf, {
+          fileId: freshSession.stagingNodeId,
+          noncePrefix: noncePrefixBytes,
           chunkIndex,
-          byteOffset: expectedChunk.offset,
-          messageId: uploaded.messageId,
-          webhookId,
-          webhookUrl,
+          isFinal,
+          chunkByteOffset: expectedChunk.offset,
           plaintextSize: expectedChunk.size,
-          ciphertextSize: ciphertext.byteLength,
-          cdnUrl: uploaded.cdnUrl,
-          cdnExpiresAt: uploaded.expiresAt,
         });
-        this.db.touchUploadSession(uploadId);
-      });
 
-      if (abortedWhileUploading) {
-        await this.storage.drainPendingDiscordDeletes();
-        throw new FsError(404, "Upload session was aborted");
-      }
+        const attachmentName = `${freshSession.stagingNodeId}.g1.chunk.${chunkIndex}.enc`;
+        const { uploaded, webhookId, webhookUrl } = await this.storage.uploadCiphertextWithFailover(
+          freshSession.ownerId,
+          ciphertext,
+          attachmentName
+        );
+        const ciphertextSize = ciphertext.byteLength;
 
-      if (duplicateRace) {
-        await this.storage.drainPendingDiscordDeletes();
+        let abortedWhileUploading = false;
+        let duplicateRace = false;
+
+        this.db.transaction(() => {
+          const currentSession = this.db.getUploadSession(uploadId);
+          const currentStaging = currentSession ? this.db.getNode(currentSession.stagingNodeId) : null;
+          if (!currentSession || !currentStaging || currentStaging.status !== "uploading") {
+            this.db.enqueuePendingDiscordDeleteRaw(uploaded.messageId, webhookUrl);
+            abortedWhileUploading = true;
+            return;
+          }
+
+          const alreadyPresent = this.db.getChunk(currentSession.stagingNodeId, 1, chunkIndex);
+          if (alreadyPresent && alreadyPresent.plaintextSize === expectedChunk.size) {
+            this.db.enqueuePendingDiscordDeleteRaw(uploaded.messageId, webhookUrl);
+            duplicateRace = true;
+            return;
+          }
+
+          this.db.upsertChunk({
+            nodeId: currentSession.stagingNodeId,
+            generation: 1,
+            chunkIndex,
+            byteOffset: expectedChunk.offset,
+            messageId: uploaded.messageId,
+            webhookId,
+            webhookUrl,
+            plaintextSize: expectedChunk.size,
+            ciphertextSize,
+            cdnUrl: uploaded.cdnUrl,
+            cdnExpiresAt: uploaded.expiresAt,
+          });
+          this.db.touchUploadSession(uploadId);
+        });
+
+        if (abortedWhileUploading) {
+          await this.storage.drainPendingDiscordDeletes();
+          throw new FsError(404, "Upload session was aborted");
+        }
+
+        if (duplicateRace) {
+          await this.storage.drainPendingDiscordDeletes();
+          return {
+            chunkIndex,
+            uploadedBytes: expectedChunk.size,
+            alreadyUploaded: true,
+          };
+        }
+
         return {
           chunkIndex,
           uploadedBytes: expectedChunk.size,
-          alreadyUploaded: true,
+          alreadyUploaded: false,
         };
+      } finally {
+        this.storage.releaseChunkBuffer(slotBuf);
       }
-
-      return {
-        chunkIndex,
-        uploadedBytes: expectedChunk.size,
-        alreadyUploaded: false,
-      };
     } finally {
       this.storage.chunkSemaphore.release();
     }

@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,10 +12,18 @@ import {
   loadConfig,
   type ServerConfig,
 } from "../src/server/config.js";
-import { parseMasterKey } from "../src/server/crypto.js";
+import {
+  decryptChunkBuffer,
+  deriveFileKey,
+  encryptChunkBuffer,
+  encryptChunkInPlace,
+  generateNoncePrefix,
+  parseMasterKey,
+} from "../src/server/crypto.js";
 import { VaultDb } from "../src/server/db.js";
 import { DiscordClient } from "../src/server/discord.js";
 import { AsyncSemaphore, WebhookScheduler } from "../src/server/services/uploadScheduler.js";
+import { parseStreamingMultipartFile } from "../src/server/utils/multipart.js";
 import type {
   CompleteUploadSessionResponse,
   InitUploadSessionResponse,
@@ -1135,6 +1144,114 @@ describe("Backward compatibility with smaller variable chunks", () => {
     } finally {
       db2.close();
       fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("encryptChunkInPlace produces identical DV3 ciphertext to encryptChunkBuffer across multi-64KiB slices", () => {
+    const masterKey = parseMasterKey(TEST_MASTER_KEY_HEX);
+    const fileKey = deriveFileKey(masterKey, "file-inplace-test");
+    const noncePrefix = generateNoncePrefix();
+    const plaintext = crypto.randomBytes(200_000); // spans > 3x 64 KiB slices
+    const params = {
+      fileId: "file-inplace-test",
+      noncePrefix,
+      chunkIndex: 7,
+      isFinal: false,
+      chunkByteOffset: 1_000_000,
+      plaintextSize: plaintext.byteLength,
+    };
+
+    const expected = encryptChunkBuffer(fileKey, plaintext, params);
+    const slotBuf = Buffer.allocUnsafe(plaintext.byteLength + 16 + 1024);
+    plaintext.copy(slotBuf, 0);
+    const actual = encryptChunkInPlace(fileKey, slotBuf, params);
+
+    expect(actual.equals(expected)).toBe(true);
+    const decrypted = decryptChunkBuffer(fileKey, actual, params);
+    expect(decrypted.equals(plaintext)).toBe(true);
+  });
+
+  it("DiscordClient useStreamingMultipart sends valid RFC 7578 multipart/form-data with exact bytes", async () => {
+    let receivedFilename = "";
+    let receivedPayloadJson = "";
+    let receivedBytes = Buffer.alloc(0);
+
+    const server = http.createServer(async (req, res) => {
+      try {
+        const contentType = req.headers["content-type"] ?? "";
+        let done = false;
+        const webStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            req.on("data", (chunk: Buffer) => {
+              if (!done) controller.enqueue(new Uint8Array(chunk));
+            });
+            req.on("end", () => {
+              if (!done) {
+                done = true;
+                controller.close();
+              }
+            });
+            req.on("error", (err) => {
+              if (!done) {
+                done = true;
+                controller.error(err);
+              }
+            });
+          },
+          cancel() {
+            done = true;
+            req.resume();
+          },
+        });
+        const parsed = await parseStreamingMultipartFile(webStream, contentType);
+        receivedFilename = parsed.filename;
+        receivedBytes = Buffer.from(await new Response(parsed.stream).arrayBuffer());
+        const allFields = await parsed.trailingFieldsReady;
+        receivedPayloadJson = allFields.payload_json ?? parsed.fields.payload_json ?? "";
+        const exHex = Math.floor(Date.now() / 1000 + 3600).toString(16);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "stream_msg_1",
+            attachments: [
+              {
+                url: `https://cdn.discordapp.com/attachments/1/stream_msg_1/${encodeURIComponent(receivedFilename)}?ex=${exHex}`,
+              },
+            ],
+          })
+        );
+      } catch (err) {
+        res.writeHead(500);
+        res.end(String(err));
+      }
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+
+    try {
+      const payload = crypto.randomBytes(150_000);
+      const discord = new DiscordClient({
+        useStreamingMultipart: true,
+        fetchImpl: (input, init) => {
+          const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          const localUrl = rawUrl.replace(/^https:\/\/discord\.com/, `http://127.0.0.1:${port}`);
+          return globalThis.fetch(localUrl, init);
+        },
+      });
+
+      const uploaded = await discord.uploadChunkSingleAttempt(
+        WEBHOOK_1,
+        payload,
+        "node-1.g1.chunk.0.enc"
+      );
+      expect(uploaded.messageId).toBe("stream_msg_1");
+      expect(receivedFilename).toBe("node-1.g1.chunk.0.enc");
+      expect(JSON.parse(receivedPayloadJson)).toEqual({ content: "vault:node-1.g1.chunk.0.enc" });
+      expect(receivedBytes.equals(payload)).toBe(true);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });

@@ -103,6 +103,50 @@ export function buildChunkAad(params: ServerChunkCryptoParams): Buffer {
   return aad;
 }
 
+const ENCRYPT_SLICE_BYTES = 64 * 1024;
+
+/**
+ * Encrypts plaintext stored at `slotBuffer[0..params.plaintextSize)` in-place in 64 KiB slices
+ * and appends the 16-byte AES-GCM authentication tag at `slotBuffer[params.plaintextSize..+16)`.
+ * Eliminates multi-MiB transient Buffer allocations during high-concurrency uploads.
+ */
+export function encryptChunkInPlace(
+  fileKey: Buffer,
+  slotBuffer: Buffer,
+  params: ServerChunkCryptoParams
+): Buffer {
+  const requiredLen = params.plaintextSize + GCM_TAG_BYTES;
+  if (slotBuffer.byteLength < requiredLen) {
+    throw new Error(
+      `Target buffer too small: has ${slotBuffer.byteLength} bytes, need ${requiredLen}`
+    );
+  }
+  const nonce = buildChunkNonce(params.noncePrefix, params.chunkIndex);
+  const aad = buildChunkAad(params);
+  const cipher = crypto.createCipheriv("aes-256-gcm", fileKey, nonce, {
+    authTagLength: GCM_TAG_BYTES,
+  });
+  cipher.setAAD(aad);
+
+  let writeOffset = 0;
+  for (let pos = 0; pos < params.plaintextSize; pos += ENCRYPT_SLICE_BYTES) {
+    const end = Math.min(params.plaintextSize, pos + ENCRYPT_SLICE_BYTES);
+    const enc = cipher.update(slotBuffer.subarray(pos, end));
+    if (enc.byteLength > 0) {
+      enc.copy(slotBuffer, writeOffset);
+      writeOffset += enc.byteLength;
+    }
+  }
+  const finalEnc = cipher.final();
+  if (finalEnc.byteLength > 0) {
+    finalEnc.copy(slotBuffer, writeOffset);
+    writeOffset += finalEnc.byteLength;
+  }
+  const tag = cipher.getAuthTag();
+  tag.copy(slotBuffer, writeOffset);
+  return slotBuffer.subarray(0, writeOffset + tag.byteLength);
+}
+
 export function encryptChunkBuffer(
   fileKey: Buffer,
   plaintext: Uint8Array,
@@ -119,16 +163,24 @@ export function encryptChunkBuffer(
     authTagLength: GCM_TAG_BYTES,
   });
   cipher.setAAD(aad);
-  const enc1 = cipher.update(plaintext);
-  const enc2 = cipher.final();
-  const tag = cipher.getAuthTag();
-  const totalLen = enc1.byteLength + enc2.byteLength + tag.byteLength;
-  const out = Buffer.allocUnsafe(totalLen);
-  enc1.copy(out, 0);
-  if (enc2.byteLength > 0) {
-    enc2.copy(out, enc1.byteLength);
+
+  const out = Buffer.allocUnsafe(params.plaintextSize + GCM_TAG_BYTES);
+  let writeOffset = 0;
+  for (let pos = 0; pos < params.plaintextSize; pos += ENCRYPT_SLICE_BYTES) {
+    const end = Math.min(params.plaintextSize, pos + ENCRYPT_SLICE_BYTES);
+    const enc = cipher.update(plaintext.subarray(pos, end));
+    if (enc.byteLength > 0) {
+      enc.copy(out, writeOffset);
+      writeOffset += enc.byteLength;
+    }
   }
-  tag.copy(out, enc1.byteLength + enc2.byteLength);
+  const finalEnc = cipher.final();
+  if (finalEnc.byteLength > 0) {
+    finalEnc.copy(out, writeOffset);
+    writeOffset += finalEnc.byteLength;
+  }
+  const tag = cipher.getAuthTag();
+  tag.copy(out, writeOffset);
   return out;
 }
 
