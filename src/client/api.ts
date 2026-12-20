@@ -6,14 +6,19 @@ import type {
   AuditLogDto,
   AuthStatusResponse,
   CleanupResult,
+  CompleteUploadSessionResponse,
   CreateAppPasswordResponse,
   FolderTreeItem,
+  InitUploadSessionRequest,
+  InitUploadSessionResponse,
   InternalShareDto,
   ListNodesResponse,
   NodeDto,
   PublicLinkDto,
   PublicLinkInfoResponse,
   SharePermission,
+  UploadChunkPlanItem,
+  UploadChunkResponse,
   UserPublic,
   UserRole,
   WebhookDto,
@@ -21,11 +26,13 @@ import type {
 
 export class ApiError extends Error {
   readonly status: number;
+  readonly aborted: boolean;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, aborted = false) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.aborted = aborted;
   }
 }
 
@@ -248,7 +255,7 @@ export function uploadFileWithProgress(
     };
 
     xhr.onabort = () => {
-      reject(new ApiError("Đã hủy tải tệp lên", 0));
+      reject(new ApiError("Đã hủy tải tệp lên", 0, true));
     };
 
     if (options.signal) {
@@ -261,6 +268,474 @@ export function uploadFileWithProgress(
 
     xhr.send(file);
   });
+}
+
+export interface ChunkedUploadRetryInfo {
+  chunkIndex: number;
+  attempt: number;
+  maxAttempts: number;
+}
+
+export interface ChunkedUploadProgress {
+  percent: number;
+  confirmedBytes: number;
+  totalBytes: number;
+  completedChunks: number;
+  totalChunks: number;
+  speedBytesPerSec: number;
+  etaSeconds: number | null;
+  retryingChunk?: ChunkedUploadRetryInfo | null;
+}
+
+export interface UploadFileChunkedOptions {
+  parentId: string | null;
+  overwrite?: boolean;
+  maxConcurrency?: number;
+  maxChunkRetries?: number;
+  retryBaseDelayMs?: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: ChunkedUploadProgress) => void;
+  fetchImpl?: typeof fetch;
+  sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  nowImpl?: () => number;
+}
+
+const RETRYABLE_UPLOAD_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const SPEED_WINDOW_MS = 4000;
+
+function isRetryableUploadError(err: unknown): boolean {
+  if (err instanceof ApiError) {
+    if (err.aborted) return false;
+    if (err.status === 0) return true;
+    return RETRYABLE_UPLOAD_STATUSES.has(err.status);
+  }
+  if (err instanceof Error && err.name === "AbortError") {
+    return false;
+  }
+  return true;
+}
+
+function normalizeUploadError(err: unknown): ApiError {
+  if (err instanceof ApiError) return err;
+  if (err instanceof Error && err.name === "AbortError") {
+    return new ApiError("Đã hủy tải tệp lên", 0, true);
+  }
+  return new ApiError("Lỗi kết nối mạng khi tải tệp lên", 0);
+}
+
+function computeBackoffMs(
+  retryAttempt: number,
+  baseDelayMs: number,
+  retryAfterHeader?: string | null
+): number {
+  const expDelay = Math.min(10_000, baseDelayMs * Math.pow(2, retryAttempt - 1));
+  const jitterCap = Math.max(1, Math.min(250, Math.floor(expDelay * 0.5)));
+  const jitter = Math.floor(Math.random() * jitterCap);
+  let delay = expDelay + jitter;
+  if (retryAfterHeader) {
+    const secs = Number(retryAfterHeader);
+    if (Number.isFinite(secs) && secs > 0) {
+      delay = Math.min(15_000, Math.max(delay, Math.round(secs * 1000)));
+    }
+  }
+  return delay;
+}
+
+function defaultUploadSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new ApiError("Đã hủy tải tệp lên", 0, true));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new ApiError("Đã hủy tải tệp lên", 0, true));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function fetchWithAbort(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+  signal: AbortSignal
+): Promise<Response> {
+  if (signal.aborted) {
+    throw new ApiError("Đã hủy tải tệp lên", 0, true);
+  }
+  return new Promise<Response>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new ApiError("Đã hủy tải tệp lên", 0, true));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    fetchImpl(url, { ...init, signal }).then(
+      (res) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(res);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function extractUploadError(res: Response, fallbackPrefix: string): Promise<ApiError> {
+  let msg = `${fallbackPrefix} (${res.status})`;
+  try {
+    const data = (await res.json()) as { error?: string };
+    if (data?.error) msg = data.error;
+  } catch {
+    // ignore non-JSON body
+  }
+  return new ApiError(msg, res.status);
+}
+
+export async function uploadFileChunked(
+  file: File,
+  options: UploadFileChunkedOptions
+): Promise<CompleteUploadSessionResponse> {
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+  const sleepImpl = options.sleepImpl ?? defaultUploadSleep;
+  const nowImpl = options.nowImpl ?? (() => Date.now());
+  const maxChunkRetries = Math.max(0, options.maxChunkRetries ?? 3);
+  const retryBaseDelayMs = Math.max(1, options.retryBaseDelayMs ?? 500);
+  const externalSignal = options.signal;
+
+  if (externalSignal?.aborted) {
+    throw new ApiError("Đã hủy tải tệp lên", 0, true);
+  }
+
+  const internalController = new AbortController();
+  const onExternalAbort = () => {
+    internalController.abort();
+  };
+  externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+
+  let uploadId: string | null = null;
+  let cleanupSent = false;
+
+  const abortSessionBestEffort = async () => {
+    if (!uploadId || cleanupSent) return;
+    cleanupSent = true;
+    try {
+      await fetchImpl(`/api/uploads/${encodeURIComponent(uploadId)}`, {
+        method: "DELETE",
+        credentials: "include",
+        keepalive: true,
+      });
+    } catch {
+      // Best-effort cleanup
+    }
+  };
+
+  try {
+    // 1. Initialize upload session
+    const initPayload: InitUploadSessionRequest = {
+      parentId: options.parentId,
+      name: file.name,
+      size: file.size,
+      ...(file.type ? { mimeType: file.type } : {}),
+      ...(options.overwrite !== undefined ? { overwrite: options.overwrite } : {}),
+    };
+
+    let initRes: Response;
+    try {
+      initRes = await fetchWithAbort(
+        fetchImpl,
+        "/api/uploads/init",
+        {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(initPayload),
+        },
+        internalController.signal
+      );
+    } catch (err) {
+      if (externalSignal?.aborted) {
+        throw new ApiError("Đã hủy tải tệp lên", 0, true);
+      }
+      throw normalizeUploadError(err);
+    }
+
+    if (!initRes.ok) {
+      throw await extractUploadError(initRes, "Không thể khởi tạo phiên tải lên");
+    }
+
+    const session = (await initRes.json()) as InitUploadSessionResponse;
+    uploadId = session.uploadId;
+
+    if (externalSignal?.aborted) {
+      await abortSessionBestEffort();
+      throw new ApiError("Đã hủy tải tệp lên", 0, true);
+    }
+
+    const chunks: UploadChunkPlanItem[] = session.chunks;
+    const totalChunks = chunks.length;
+    const totalBytes = file.size;
+
+    const confirmedIndices = new Set<number>();
+    const activeRetries = new Map<number, ChunkedUploadRetryInfo>();
+    let confirmedBytes = 0;
+    let completedChunks = 0;
+    let lastSpeedBytesPerSec = 0;
+    let lastEtaSeconds: number | null = null;
+
+    const samples: Array<{ time: number; bytes: number }> = [
+      { time: nowImpl(), bytes: 0 },
+    ];
+
+    const getActiveRetry = (): ChunkedUploadRetryInfo | null => {
+      const first = activeRetries.values().next();
+      return first.done ? null : first.value;
+    };
+
+    const computePercentBeforeComplete = (): number => {
+      if (totalBytes === 0) {
+        return completedChunks > 0 ? 99 : 0;
+      }
+      return Math.min(99, Math.round((confirmedBytes / totalBytes) * 100));
+    };
+
+    const emitProgress = (
+      overridePercent?: number,
+      overrideEta?: number | null,
+      overrideRetry?: ChunkedUploadRetryInfo | null
+    ) => {
+      options.onProgress?.({
+        percent: overridePercent ?? computePercentBeforeComplete(),
+        confirmedBytes,
+        totalBytes,
+        completedChunks,
+        totalChunks,
+        speedBytesPerSec: lastSpeedBytesPerSec,
+        etaSeconds: overrideEta !== undefined ? overrideEta : lastEtaSeconds,
+        retryingChunk: overrideRetry !== undefined ? overrideRetry : getActiveRetry(),
+      });
+    };
+
+    const recordChunkConfirmed = (chunk: UploadChunkPlanItem) => {
+      if (!confirmedIndices.has(chunk.chunkIndex)) {
+        confirmedIndices.add(chunk.chunkIndex);
+        completedChunks += 1;
+        confirmedBytes = Math.min(totalBytes, confirmedBytes + chunk.size);
+      }
+      activeRetries.delete(chunk.chunkIndex);
+
+      const now = nowImpl();
+      samples.push({ time: now, bytes: confirmedBytes });
+      const cutoff = now - SPEED_WINDOW_MS;
+      while (samples.length > 2 && samples[1]!.time <= cutoff) {
+        samples.shift();
+      }
+      const oldest = samples[0]!;
+      const elapsedMs = now - oldest.time;
+      const deltaBytes = confirmedBytes - oldest.bytes;
+      lastSpeedBytesPerSec =
+        elapsedMs > 0 && deltaBytes > 0 ? (deltaBytes * 1000) / elapsedMs : 0;
+      const remainingBytes = Math.max(0, totalBytes - confirmedBytes);
+      lastEtaSeconds =
+        lastSpeedBytesPerSec > 0 && remainingBytes > 0
+          ? remainingBytes / lastSpeedBytesPerSec
+          : null;
+
+      emitProgress();
+    };
+
+    emitProgress(0, null);
+
+    // 2. Upload chunks with bounded worker pool and per-chunk retry
+    const uploadSingleChunk = async (chunk: UploadChunkPlanItem): Promise<void> => {
+      const chunkUrl = `/api/uploads/${encodeURIComponent(uploadId!)}/chunks/${chunk.chunkIndex}`;
+
+      for (let retryAttempt = 0; retryAttempt <= maxChunkRetries; retryAttempt++) {
+        if (internalController.signal.aborted) {
+          return;
+        }
+
+        let retryAfterHeader: string | null = null;
+        try {
+          const blob = file.slice(chunk.offset, chunk.offset + chunk.size);
+          const res = await fetchWithAbort(
+            fetchImpl,
+            chunkUrl,
+            {
+              method: "PUT",
+              credentials: "include",
+              headers: { "Content-Type": "application/octet-stream" },
+              body: blob,
+            },
+            internalController.signal
+          );
+
+          if (!res.ok) {
+            retryAfterHeader = res.headers?.get?.("Retry-After") ?? null;
+            throw await extractUploadError(res, "Tải phần tệp thất bại");
+          }
+
+          // Consume JSON response if present
+          try {
+            (await res.json()) as UploadChunkResponse;
+          } catch {
+            // tolerate empty JSON body
+          }
+
+          if (internalController.signal.aborted) {
+            return;
+          }
+
+          recordChunkConfirmed(chunk);
+          return;
+        } catch (err) {
+          if (internalController.signal.aborted) {
+            return;
+          }
+
+          const canRetry = retryAttempt < maxChunkRetries && isRetryableUploadError(err);
+          if (!canRetry) {
+            activeRetries.delete(chunk.chunkIndex);
+            throw normalizeUploadError(err);
+          }
+
+          const nextRetry = retryAttempt + 1;
+          const retryInfo: ChunkedUploadRetryInfo = {
+            chunkIndex: chunk.chunkIndex,
+            attempt: nextRetry,
+            maxAttempts: maxChunkRetries,
+          };
+          activeRetries.set(chunk.chunkIndex, retryInfo);
+          emitProgress(undefined, undefined, retryInfo);
+
+          const delayMs = computeBackoffMs(nextRetry, retryBaseDelayMs, retryAfterHeader);
+          try {
+            await sleepImpl(delayMs, internalController.signal);
+          } catch {
+            if (internalController.signal.aborted) {
+              return;
+            }
+          }
+        }
+      }
+    };
+
+    let fatalError: ApiError | null = null;
+    if (totalChunks > 0) {
+      const concurrency = Math.max(
+        1,
+        Math.min(
+          options.maxConcurrency ?? 6,
+          session.recommendedConcurrency || 1,
+          totalChunks
+        )
+      );
+
+      let nextCursor = 0;
+      const runWorker = async () => {
+        while (!internalController.signal.aborted) {
+          const idx = nextCursor;
+          if (idx >= totalChunks) break;
+          nextCursor += 1;
+          const chunk = chunks[idx]!;
+          try {
+            await uploadSingleChunk(chunk);
+          } catch (err) {
+            if (!fatalError) {
+              fatalError = normalizeUploadError(err);
+            }
+            internalController.abort();
+            return;
+          }
+        }
+      };
+
+      const workers: Array<Promise<void>> = [];
+      for (let w = 0; w < concurrency; w++) {
+        workers.push(runWorker());
+      }
+      await Promise.all(workers);
+    }
+
+    if (externalSignal?.aborted) {
+      await abortSessionBestEffort();
+      throw new ApiError("Đã hủy tải tệp lên", 0, true);
+    }
+
+    if (fatalError) {
+      await abortSessionBestEffort();
+      throw fatalError;
+    }
+
+    // 3. Finalize upload session (1 retry on transient network/5xx)
+    const completeUrl = `/api/uploads/${encodeURIComponent(uploadId)}/complete`;
+    let completeData: CompleteUploadSessionResponse | null = null;
+    let completeError: ApiError | null = null;
+
+    for (let attempt = 0; attempt <= 1; attempt++) {
+      if (externalSignal?.aborted) {
+        await abortSessionBestEffort();
+        throw new ApiError("Đã hủy tải tệp lên", 0, true);
+      }
+
+      try {
+        const res = await fetchWithAbort(
+          fetchImpl,
+          completeUrl,
+          {
+            method: "POST",
+            credentials: "include",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+          },
+          internalController.signal
+        );
+
+        if (!res.ok) {
+          throw await extractUploadError(res, "Không thể hoàn tất tải tệp lên");
+        }
+
+        completeData = (await res.json()) as CompleteUploadSessionResponse;
+        completeError = null;
+        break;
+      } catch (err) {
+        if (externalSignal?.aborted) {
+          await abortSessionBestEffort();
+          throw new ApiError("Đã hủy tải tệp lên", 0, true);
+        }
+        const normalized = normalizeUploadError(err);
+        if (attempt === 0 && isRetryableUploadError(normalized)) {
+          const delayMs = computeBackoffMs(1, retryBaseDelayMs);
+          try {
+            await sleepImpl(delayMs, internalController.signal);
+          } catch {
+            // handled on next loop check
+          }
+          continue;
+        }
+        completeError = normalized;
+        break;
+      }
+    }
+
+    if (completeError || !completeData?.node) {
+      await abortSessionBestEffort();
+      throw completeError ?? new ApiError("Không thể hoàn tất tải tệp lên", 500);
+    }
+
+    activeRetries.clear();
+    emitProgress(100, null);
+    return {
+      node: completeData.node,
+      overwritten: Boolean(completeData.overwritten),
+    };
+  } finally {
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+  }
 }
 
 export function renameNode(id: string, name: string): Promise<{ node: NodeDto }> {

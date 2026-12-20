@@ -67,6 +67,8 @@ import type {
 } from "../../shared/types.js";
 import type { ToastAction } from "../App.js";
 import {
+  ApiError,
+  type ChunkedUploadRetryInfo,
   copyNode,
   createFolder,
   listNodes,
@@ -76,7 +78,7 @@ import {
   restoreNode,
   searchNodes,
   trashNode,
-  uploadFileWithProgress,
+  uploadFileChunked,
 } from "../api.js";
 import { FileIcon } from "../components/FileIcon.js";
 import { PreviewDialog, type PreviewTarget } from "../components/PreviewDialog.js";
@@ -88,6 +90,8 @@ import {
   collectDescendantIds,
   formatBytes,
   formatDate,
+  formatEta,
+  formatSpeed,
   matchesMimeFilter,
 } from "../utils/format.js";
 
@@ -96,7 +100,13 @@ interface UploadItem {
   name: string;
   size: number;
   progress: number;
-  status: "uploading" | "done" | "error";
+  confirmedBytes: number;
+  completedChunks: number;
+  totalChunks: number;
+  speedBytesPerSec: number;
+  etaSeconds: number | null;
+  retryingChunk: ChunkedUploadRetryInfo | null;
+  status: "uploading" | "done" | "error" | "cancelled";
   error?: string;
 }
 
@@ -171,6 +181,8 @@ export function DriveView({
   // Upload queue
   const [uploads, setUploads] = useState<UploadItem[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const uploadChainRef = useRef<Promise<void>>(Promise.resolve());
 
   // Dialogs & menus
   const [previewTarget, setPreviewTarget] = useState<PreviewTarget | null>(null);
@@ -278,6 +290,26 @@ export function DriveView({
     return collectDescendantIds(folderTree, transferTarget.id);
   }, [folderTree, transferMode, transferTarget]);
 
+  const handleCancelUpload = useCallback((itemId: string) => {
+    const controller = uploadControllersRef.current.get(itemId);
+    if (controller) {
+      controller.abort();
+    }
+    setUploads((prev) =>
+      prev.map((u) =>
+        u.id === itemId && u.status === "uploading"
+          ? {
+              ...u,
+              status: "cancelled",
+              speedBytesPerSec: 0,
+              etaSeconds: null,
+              retryingChunk: null,
+            }
+          : u
+      )
+    );
+  }, []);
+
   const handleFilesUpload = useCallback(
     async (fileList: FileList | File[]) => {
       const files = Array.from(fileList);
@@ -288,56 +320,132 @@ export function DriveView({
       }
 
       const targetParent = folderId;
-      let anySuccess = false;
 
-      for (const file of files) {
-        const itemId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        setUploads((prev) => [
-          {
-            id: itemId,
-            name: file.name,
-            size: file.size,
-            progress: 0,
-            status: "uploading",
-          },
-          ...prev,
-        ]);
+      const runBatch = async () => {
+        let successCount = 0;
 
-        try {
-          await uploadFileWithProgress(file, {
-            parentId: targetParent,
-            overwrite: true,
-            onProgress: (percent) => {
-              setUploads((prev) =>
-                prev.map((u) => (u.id === itemId ? { ...u, progress: percent } : u))
-              );
+        for (const file of files) {
+          const itemId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+          const controller = new AbortController();
+          uploadControllersRef.current.set(itemId, controller);
+
+          setUploads((prev) => [
+            {
+              id: itemId,
+              name: file.name,
+              size: file.size,
+              progress: 0,
+              confirmedBytes: 0,
+              completedChunks: 0,
+              totalChunks: 0,
+              speedBytesPerSec: 0,
+              etaSeconds: null,
+              retryingChunk: null,
+              status: "uploading",
             },
-          });
-          setUploads((prev) =>
-            prev.map((u) => (u.id === itemId ? { ...u, progress: 100, status: "done" } : u))
-          );
-          anySuccess = true;
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : "Tải lên thất bại";
-          setUploads((prev) =>
-            prev.map((u) => (u.id === itemId ? { ...u, status: "error", error: msg } : u))
-          );
-          onNotify(`Lỗi tải lên "${file.name}": ${msg}`, "error");
-        }
-      }
+            ...prev,
+          ]);
 
-      if (anySuccess) {
-        onNotify(
-          files.length === 1
-            ? `Đã tải lên "${files[0]!.name}"`
-            : `Đã hoàn tất tải tệp lên`,
-          "success"
-        );
-        onDataMutated();
-        await loadListing();
-      }
+          try {
+            await uploadFileChunked(file, {
+              parentId: targetParent,
+              overwrite: true,
+              signal: controller.signal,
+              onProgress: (p) => {
+                setUploads((prev) =>
+                  prev.map((u) =>
+                    u.id === itemId && u.status === "uploading"
+                      ? {
+                          ...u,
+                          progress: p.percent,
+                          confirmedBytes: p.confirmedBytes,
+                          completedChunks: p.completedChunks,
+                          totalChunks: p.totalChunks,
+                          speedBytesPerSec: p.speedBytesPerSec,
+                          etaSeconds: p.etaSeconds,
+                          retryingChunk: p.retryingChunk ?? null,
+                        }
+                      : u
+                  )
+                );
+              },
+            });
+
+            setUploads((prev) =>
+              prev.map((u) =>
+                u.id === itemId
+                  ? {
+                      ...u,
+                      progress: 100,
+                      confirmedBytes: file.size,
+                      etaSeconds: null,
+                      retryingChunk: null,
+                      status: "done",
+                    }
+                  : u
+              )
+            );
+            successCount += 1;
+          } catch (err) {
+            const isCancelled =
+              controller.signal.aborted || (err instanceof ApiError && err.aborted);
+            if (isCancelled) {
+              setUploads((prev) =>
+                prev.map((u) =>
+                  u.id === itemId
+                    ? {
+                        ...u,
+                        status: "cancelled",
+                        speedBytesPerSec: 0,
+                        etaSeconds: null,
+                        retryingChunk: null,
+                      }
+                    : u
+                )
+              );
+              onNotify(`Đã hủy tải lên "${file.name}"`, "info");
+            } else {
+              const msg = err instanceof Error ? err.message : "Tải lên thất bại";
+              setUploads((prev) =>
+                prev.map((u) =>
+                  u.id === itemId
+                    ? {
+                        ...u,
+                        status: "error",
+                        error: msg,
+                        speedBytesPerSec: 0,
+                        etaSeconds: null,
+                        retryingChunk: null,
+                      }
+                    : u
+                )
+              );
+              onNotify(`Lỗi tải lên "${file.name}": ${msg}`, "error");
+            }
+          } finally {
+            uploadControllersRef.current.delete(itemId);
+          }
+        }
+
+        if (successCount > 0) {
+          onNotify(
+            files.length === 1
+              ? `Đã tải lên "${files[0]!.name}"`
+              : `Đã tải lên ${successCount}/${files.length} tệp`,
+            "success"
+          );
+          onDataMutated();
+          if (mountedRef.current) {
+            await loadListingRef.current();
+          }
+        }
+      };
+
+      const nextPromise = uploadChainRef.current.then(runBatch, runBatch);
+      uploadChainRef.current = nextPromise.catch(() => {});
+      await nextPromise;
     },
-    [canWrite, folderId, loadListing, onDataMutated, onNotify]
+    [canWrite, folderId, onDataMutated, onNotify]
   );
 
   const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
@@ -1154,7 +1262,7 @@ export function DriveView({
             position: "fixed",
             bottom: 24,
             right: 24,
-            width: 340,
+            width: 380,
             maxWidth: "calc(100vw - 32px)",
             borderRadius: 2,
             border: (t) => `1px solid ${(t.vars ?? t).palette.divider}`,
@@ -1180,45 +1288,137 @@ export function DriveView({
             </Typography>
             <IconButton
               size="small"
-              onClick={() => setUploads([])}
+              onClick={() => {
+                if (hasActiveUploads) {
+                  setUploads((prev) => prev.filter((u) => u.status === "uploading"));
+                } else {
+                  setUploads([]);
+                }
+              }}
               aria-label="Đóng hàng đợi tải lên"
               sx={{ color: "inherit" }}
             >
               <CloseRoundedIcon fontSize="small" />
             </IconButton>
           </Stack>
-          <Box sx={{ maxHeight: 240, overflowY: "auto", p: 1.5 }}>
-            <Stack spacing={1.25}>
-              {uploads.map((u) => (
-                <Box key={u.id}>
-                  <Stack direction="row" spacing={1} sx={{ alignItems: "center", justifyContent: "space-between" }}>
-                    <Typography variant="body2" noWrap sx={{ flex: 1 }}>
-                      {u.name}
-                    </Typography>
-                    {u.status === "done" ? (
-                      <CheckCircleRoundedIcon fontSize="small" color="success" />
-                    ) : u.status === "error" ? (
-                      <ErrorOutlineRoundedIcon fontSize="small" color="error" />
-                    ) : (
-                      <Typography variant="caption" sx={{ fontWeight: 600, fontVariantNumeric: "tabular-nums" }}>
-                        {u.progress}%
+          <Box sx={{ maxHeight: 280, overflowY: "auto", p: 1.5 }}>
+            <Stack spacing={1.25} divider={<Divider flexItem />}>
+              {uploads.map((u) => {
+                const etaText = formatEta(u.etaSeconds);
+                const speedText = formatSpeed(u.speedBytesPerSec);
+                return (
+                  <Box key={u.id}>
+                    <Stack
+                      direction="row"
+                      spacing={1}
+                      sx={{ alignItems: "center", justifyContent: "space-between", minWidth: 0 }}
+                    >
+                      <Box sx={{ minWidth: 0, flex: 1 }}>
+                        <Typography variant="body2" noWrap title={u.name} sx={{ fontWeight: 500 }}>
+                          {u.name}
+                        </Typography>
+                        <Typography
+                          variant="caption"
+                          color="text.secondary"
+                          sx={{ display: "block", fontVariantNumeric: "tabular-nums" }}
+                        >
+                          {formatBytes(u.size)}
+                        </Typography>
+                      </Box>
+
+                      <Stack
+                        direction="row"
+                        spacing={0.5}
+                        sx={{ alignItems: "center", flexShrink: 0 }}
+                      >
+                        {u.status === "done" ? (
+                          <CheckCircleRoundedIcon fontSize="small" color="success" />
+                        ) : u.status === "error" ? (
+                          <ErrorOutlineRoundedIcon fontSize="small" color="error" />
+                        ) : u.status === "cancelled" ? (
+                          <Chip
+                            size="small"
+                            variant="outlined"
+                            label="Đã hủy"
+                            sx={{
+                              height: 22,
+                              fontSize: "0.7rem",
+                              color: "text.secondary",
+                            }}
+                          />
+                        ) : (
+                          <>
+                            <Typography
+                              variant="caption"
+                              sx={{ fontWeight: 600, fontVariantNumeric: "tabular-nums" }}
+                            >
+                              {u.progress}%
+                            </Typography>
+                            <Tooltip title="Hủy tải lên">
+                              <IconButton
+                                size="small"
+                                onClick={() => handleCancelUpload(u.id)}
+                                aria-label="Hủy tải lên"
+                                data-testid={`cancel-upload-${u.id}`}
+                                sx={{ p: 0.25 }}
+                              >
+                                <CloseRoundedIcon fontSize="small" />
+                              </IconButton>
+                            </Tooltip>
+                          </>
+                        )}
+                      </Stack>
+                    </Stack>
+
+                    {u.status === "uploading" && (
+                      <>
+                        <LinearProgress
+                          variant="determinate"
+                          value={u.progress}
+                          sx={{ mt: 0.75, borderRadius: 999, height: 6 }}
+                        />
+                        <Stack
+                          direction="row"
+                          spacing={1}
+                          useFlexGap
+                          sx={{
+                            mt: 0.5,
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            flexWrap: "wrap",
+                            fontVariantNumeric: "tabular-nums",
+                          }}
+                        >
+                          <Typography variant="caption" color="text.secondary" noWrap>
+                            {etaText ? `${speedText} · ${etaText}` : speedText}
+                          </Typography>
+                          {u.totalChunks > 0 && (
+                            <Typography variant="caption" color="text.secondary" noWrap>
+                              {u.completedChunks}/{u.totalChunks} phần
+                            </Typography>
+                          )}
+                        </Stack>
+                        {u.retryingChunk && (
+                          <Typography
+                            variant="caption"
+                            color="warning.main"
+                            sx={{ display: "block", mt: 0.25 }}
+                          >
+                            Đang thử lại phần #{u.retryingChunk.chunkIndex + 1} (
+                            {u.retryingChunk.attempt}/{u.retryingChunk.maxAttempts})…
+                          </Typography>
+                        )}
+                      </>
+                    )}
+
+                    {u.status === "error" && u.error && (
+                      <Typography variant="caption" color="error" sx={{ display: "block", mt: 0.25 }}>
+                        {u.error}
                       </Typography>
                     )}
-                  </Stack>
-                  {u.status === "uploading" && (
-                    <LinearProgress
-                      variant="determinate"
-                      value={u.progress}
-                      sx={{ mt: 0.5, borderRadius: 999, height: 6 }}
-                    />
-                  )}
-                  {u.error && (
-                    <Typography variant="caption" color="error">
-                      {u.error}
-                    </Typography>
-                  )}
-                </Box>
-              ))}
+                  </Box>
+                );
+              })}
             </Stack>
           </Box>
         </Paper>

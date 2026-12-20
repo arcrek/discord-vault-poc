@@ -3,6 +3,38 @@ import type { FolderTreeItem } from "../../shared/types.js";
 
 export { formatBytes };
 
+export function formatSpeed(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return "0 B/s";
+  const units = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
+  const idx = Math.max(
+    0,
+    Math.min(units.length - 1, Math.floor(Math.log(bytesPerSec) / Math.log(1024)))
+  );
+  const value = bytesPerSec / Math.pow(1024, idx);
+  if (idx === 0) {
+    return `${Math.round(value)} B/s`;
+  }
+  const formatted = value >= 100 ? String(Math.round(value)) : value.toFixed(1);
+  return `${formatted} ${units[idx]}`;
+}
+
+export function formatEta(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) return "";
+  if (seconds === 0) return "~0s";
+  const totalSec = Math.ceil(seconds);
+  if (totalSec < 60) {
+    return `~${totalSec}s`;
+  }
+  const totalMin = Math.floor(totalSec / 60);
+  const remSec = totalSec % 60;
+  if (totalMin < 60) {
+    return remSec > 0 ? `~${totalMin}p ${remSec}s` : `~${totalMin}p`;
+  }
+  const hours = Math.floor(totalMin / 60);
+  const remMin = totalMin % 60;
+  return remMin > 0 ? `~${hours}g ${remMin}p` : `~${hours}g`;
+}
+
 export function formatDate(iso: string | null | undefined): string {
   if (!iso) return "—";
   const d = new Date(iso);
