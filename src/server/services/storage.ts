@@ -3,10 +3,31 @@ import {
   decodeBase64Url,
   randomIntInclusive,
 } from "../../shared/crypto.js";
-import type { ServerConfig } from "../config.js";
-import { decryptChunkBuffer, deriveFileKey, encryptChunkBuffer } from "../crypto.js";
+import {
+  DEFAULT_UPLOAD_MAX_CONCURRENT_CHUNKS,
+  type ServerConfig,
+} from "../config.js";
+import {
+  type ServerChunkCryptoParams,
+  decryptChunkBuffer,
+  deriveFileKey,
+  encryptChunkBuffer,
+  encryptChunkInPlace,
+} from "../crypto.js";
 import type { ChunkRecord, NodeRecord, VaultDb } from "../db.js";
-import type { DiscordClient, ResignedAttachmentResult } from "../discord.js";
+import {
+  type DiscordClient,
+  DiscordRateLimitError,
+  type ResignedAttachmentResult,
+  type UploadedChunkResult,
+} from "../discord.js";
+import {
+  AsyncSemaphore,
+  NoWebhookConfiguredError,
+  WebhookScheduler,
+} from "./uploadScheduler.js";
+
+export { NoWebhookConfiguredError };
 
 const CDN_EXPIRY_BUFFER_MS = 60_000;
 
@@ -52,14 +73,6 @@ export class QuotaExceededError extends Error {
   constructor(message = "Storage quota exceeded") {
     super(message);
     this.name = "QuotaExceededError";
-  }
-}
-
-export class NoWebhookConfiguredError extends Error {
-  readonly status = 503;
-  constructor(message = "No enabled Discord webhook configured") {
-    super(message);
-    this.name = "NoWebhookConfiguredError";
   }
 }
 
@@ -152,30 +165,145 @@ export class StorageService {
   private readonly db: VaultDb;
   private readonly discord: DiscordClient;
   private readonly config: ServerConfig;
-  private webhookCursor = 0;
+  readonly chunkSemaphore: AsyncSemaphore;
+  readonly webhookScheduler: WebhookScheduler;
+  private readonly chunkBufferPool: Buffer[] = [];
   private readonly inflightResigns = new Map<string, Promise<ResignedAttachmentResult>>();
 
   constructor(db: VaultDb, discord: DiscordClient, config: ServerConfig) {
     this.db = db;
     this.discord = discord;
     this.config = config;
+    const maxConcurrent = Math.max(
+      1,
+      config.uploadMaxConcurrentChunks ?? DEFAULT_UPLOAD_MAX_CONCURRENT_CHUNKS
+    );
+    this.chunkSemaphore = new AsyncSemaphore(maxConcurrent);
+    this.webhookScheduler = new WebhookScheduler(db, {
+      maxConcurrentChunks: maxConcurrent,
+    });
+  }
+
+  get minChunkSizeBytes(): number {
+    return this.config.minChunkSizeBytes;
+  }
+
+  get chunkSizeBytes(): number {
+    return this.config.chunkSizeBytes;
+  }
+
+  get maxConcurrentChunks(): number {
+    return this.chunkSemaphore.maxConcurrency;
+  }
+
+  invalidateWebhookCache(): void {
+    this.webhookScheduler.invalidateCache();
+  }
+
+  assertWebhookAvailable(ownerId: string): void {
+    this.webhookScheduler.assertWebhookAvailable(ownerId);
+  }
+
+  getRecommendedConcurrency(ownerId: string): number {
+    return this.webhookScheduler.getRecommendedConcurrency(ownerId);
   }
 
   pickWebhookForUser(ownerId: string): { id: string | null; url: string } {
-    const settings = this.db.getSettings();
-    if (settings.allowUserByoWebhook) {
-      const byoUrl = this.db.getUserByoWebhookDecrypted(ownerId);
-      if (byoUrl) {
-        return { id: null, url: byoUrl };
+    const lease = this.webhookScheduler.acquireWebhook(ownerId);
+    this.webhookScheduler.releaseWebhook(lease);
+    return { id: lease.id, url: lease.url };
+  }
+
+  encryptNodeChunk(plaintext: Uint8Array, params: ServerChunkCryptoParams): Buffer {
+    const fileKey = deriveFileKey(this.config.masterKey, params.fileId);
+    return encryptChunkBuffer(fileKey, plaintext, params);
+  }
+
+  encryptNodeChunkInPlace(slotBuffer: Buffer, params: ServerChunkCryptoParams): Buffer {
+    const fileKey = deriveFileKey(this.config.masterKey, params.fileId);
+    return encryptChunkInPlace(fileKey, slotBuffer, params);
+  }
+
+  acquireChunkBuffer(requiredBytes = this.config.chunkSizeBytes + GCM_TAG_BYTES): Buffer {
+    const minLen = Math.max(this.config.chunkSizeBytes + GCM_TAG_BYTES, requiredBytes);
+    while (this.chunkBufferPool.length > 0) {
+      const candidate = this.chunkBufferPool.pop()!;
+      if (candidate.byteLength >= minLen) {
+        return candidate;
       }
     }
-    const enabled = this.db.listEnabledWebhooksDecrypted();
-    if (enabled.length === 0) {
-      throw new NoWebhookConfiguredError();
+    return Buffer.allocUnsafe(minLen);
+  }
+
+  releaseChunkBuffer(buf: Buffer): void {
+    const maxSlotBytes = this.config.chunkSizeBytes + GCM_TAG_BYTES;
+    if (
+      buf.byteLength === maxSlotBytes &&
+      this.chunkBufferPool.length < this.chunkSemaphore.maxConcurrency
+    ) {
+      this.chunkBufferPool.push(buf);
     }
-    const selected = enabled[this.webhookCursor % enabled.length]!;
-    this.webhookCursor = (this.webhookCursor + 1) % enabled.length;
-    return { id: selected.id, url: selected.url };
+  }
+
+  async uploadCiphertextWithFailover(
+    ownerId: string,
+    ciphertext: Uint8Array,
+    attachmentName: string
+  ): Promise<{
+    uploaded: UploadedChunkResult;
+    webhookId: string | null;
+    webhookUrl: string;
+    bufferSafeToReuse: boolean;
+  }> {
+    const maxRetries = this.discord.getMaxRetries();
+    const maxRetryDelayMs = this.discord.getMaxRetryDelayMs();
+    const excludeUrls = new Set<string>();
+    let allAttemptsSafe = true;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const lease = this.webhookScheduler.acquireWebhook(ownerId, excludeUrls);
+      try {
+        if (lease.waitMs > 0) {
+          await this.discord.sleep(Math.min(maxRetryDelayMs, lease.waitMs));
+        }
+        const uploaded = await this.discord.uploadChunkSingleAttempt(
+          lease.url,
+          ciphertext,
+          attachmentName
+        );
+        if (uploaded.bufferSafeToReuse === false) {
+          allAttemptsSafe = false;
+        }
+        return {
+          uploaded,
+          webhookId: lease.id,
+          webhookUrl: lease.url,
+          bufferSafeToReuse: allAttemptsSafe,
+        };
+      } catch (err) {
+        allAttemptsSafe = false;
+        if (err instanceof DiscordRateLimitError) {
+          const fallbackDelayMs = 500 * Math.pow(2, attempt);
+          const retryMs = Math.min(
+            maxRetryDelayMs,
+            Math.max(0, err.retryAfterMs ?? fallbackDelayMs)
+          );
+          this.webhookScheduler.reportRateLimit(lease.url, retryMs);
+          excludeUrls.add(lease.url);
+          if (attempt >= maxRetries) {
+            throw new Error(
+              `Discord API rate limited (429) during uploadChunk after ${maxRetries} retries`
+            );
+          }
+          continue;
+        }
+        throw err;
+      } finally {
+        this.webhookScheduler.releaseWebhook(lease);
+      }
+    }
+
+    throw new Error("Discord API rate limited (429) during uploadChunk");
   }
 
   private pickRandomChunkTarget(): number {
@@ -183,9 +311,9 @@ export class StorageService {
   }
 
   /**
-   * Streams an incoming byte stream into randomized encrypted chunks (2-9.5 MiB) directly to Discord,
-   * maintaining O(1) RAM (~1 chunk per stream), persisting indexed byte_offset per chunk, and
-   * storing rollback state in SQLite (no unbounded in-memory chunk tracking array).
+   * Streams an incoming byte stream into randomized encrypted chunks (default 8-9.5 MiB) directly
+   * to Discord with bounded parallel fan-out across healthy webhooks, enforcing the server-wide
+   * global chunk semaphore and persisting indexed byte_offset per chunk with atomic SQLite rollback.
    */
   async uploadStreamToNode(params: {
     nodeId: string;
@@ -197,8 +325,11 @@ export class StorageService {
     availableQuotaBytes: number;
   }): Promise<StreamUploadResult> {
     const { nodeId, generation, ownerId, noncePrefix, stream, availableQuotaBytes } = params;
+    this.assertWebhookAvailable(ownerId);
+
     const effectiveCryptoId = params.cryptoFileId ?? nodeId;
     const fileKey = deriveFileKey(this.config.masterKey, effectiveCryptoId);
+    const streamLimit = this.getRecommendedConcurrency(ownerId);
 
     let chunkIndex = 0;
     let totalBytesWritten = 0;
@@ -207,75 +338,136 @@ export class StorageService {
     const pendingBuffers: Uint8Array[] = [];
     let pendingLength = 0;
 
-    const takeBytes = (count: number): Uint8Array => {
-      const out = Buffer.allocUnsafe(count);
+    const inFlight = new Set<Promise<void>>();
+    let firstError: unknown = null;
+    let aborted = false;
+
+    const takeBytesInto = (dest: Buffer, count: number): void => {
       let written = 0;
       while (written < count) {
         const head = pendingBuffers[0]!;
         const needed = count - written;
         if (head.byteLength <= needed) {
-          out.set(head, written);
+          dest.set(head, written);
           written += head.byteLength;
           pendingBuffers.shift();
         } else {
-          out.set(head.subarray(0, needed), written);
+          dest.set(head.subarray(0, needed), written);
           pendingBuffers[0] = head.subarray(needed);
           written += needed;
         }
       }
       pendingLength -= count;
-      return out;
     };
 
-    const flushChunk = async (plaintext: Uint8Array, isFinal: boolean): Promise<void> => {
-      const chunkByteOffset = totalBytesWritten;
-      const plaintextSize = plaintext.byteLength;
-      const ciphertext = encryptChunkBuffer(fileKey, plaintext, {
-        fileId: effectiveCryptoId,
-        noncePrefix,
-        chunkIndex,
-        isFinal,
-        chunkByteOffset,
-        plaintextSize,
-      });
+    const waitForSlotAndAcquire = async (): Promise<void> => {
+      while (inFlight.size >= streamLimit && !aborted) {
+        await Promise.race(inFlight);
+      }
+      if (firstError !== null) {
+        throw firstError;
+      }
+      await this.chunkSemaphore.acquire();
+      if (firstError !== null) {
+        this.chunkSemaphore.release();
+        throw firstError;
+      }
+    };
 
-      const webhook = this.pickWebhookForUser(ownerId);
-      const attachmentName = `${effectiveCryptoId}.g${generation}.chunk.${chunkIndex}.enc`;
-      const uploaded = await this.discord.uploadChunk(webhook.url, ciphertext, attachmentName);
+    const dispatchAcquiredChunk = (plaintextSize: number, isFinal: boolean): void => {
+      const myChunkIndex = chunkIndex;
+      const myByteOffset = totalBytesWritten;
 
+      let slotBuf: Buffer | null = null;
+      let ciphertext: Buffer;
       try {
-        this.db.upsertChunk({
-          nodeId,
-          generation,
-          chunkIndex,
-          byteOffset: chunkByteOffset,
-          messageId: uploaded.messageId,
-          webhookId: webhook.id,
-          webhookUrl: webhook.url,
+        slotBuf = this.acquireChunkBuffer(plaintextSize + GCM_TAG_BYTES);
+        if (plaintextSize > 0) {
+          takeBytesInto(slotBuf, plaintextSize);
+        }
+        ciphertext = encryptChunkInPlace(fileKey, slotBuf, {
+          fileId: effectiveCryptoId,
+          noncePrefix,
+          chunkIndex: myChunkIndex,
+          isFinal,
+          chunkByteOffset: myByteOffset,
           plaintextSize,
-          ciphertextSize: ciphertext.byteLength,
-          cdnUrl: uploaded.cdnUrl,
-          cdnExpiresAt: uploaded.expiresAt,
         });
-      } catch (dbErr) {
-        // Persist remote message reference into durable retry queue (no FK to nodes) so it is never leaked!
-        this.db.enqueuePendingDiscordDeleteRaw(uploaded.messageId, webhook.url);
-        await this.drainPendingDiscordDeletes();
-        throw dbErr;
+      } catch (encErr) {
+        if (slotBuf) {
+          this.releaseChunkBuffer(slotBuf);
+        }
+        this.chunkSemaphore.release();
+        throw encErr;
       }
 
       totalBytesWritten += plaintextSize;
       chunkIndex += 1;
       targetSize = this.pickRandomChunkTarget();
+
+      if (aborted) {
+        this.releaseChunkBuffer(slotBuf);
+        this.chunkSemaphore.release();
+        return;
+      }
+
+      const leasedBuf = slotBuf;
+      const attachmentName = `${effectiveCryptoId}.g${generation}.chunk.${myChunkIndex}.enc`;
+      const tracked: Promise<void> = (async () => {
+        let bufferSafeToReuse = false;
+        try {
+          const {
+            uploaded,
+            webhookId,
+            webhookUrl,
+            bufferSafeToReuse: uploadSafe,
+          } = await this.uploadCiphertextWithFailover(ownerId, ciphertext, attachmentName);
+          bufferSafeToReuse = uploadSafe;
+          if (aborted) {
+            this.db.enqueuePendingDiscordDeleteRaw(uploaded.messageId, webhookUrl);
+            return;
+          }
+          try {
+            this.db.upsertChunk({
+              nodeId,
+              generation,
+              chunkIndex: myChunkIndex,
+              byteOffset: myByteOffset,
+              messageId: uploaded.messageId,
+              webhookId,
+              webhookUrl,
+              plaintextSize,
+              ciphertextSize: ciphertext.byteLength,
+              cdnUrl: uploaded.cdnUrl,
+              cdnExpiresAt: uploaded.expiresAt,
+            });
+          } catch (dbErr) {
+            // Persist remote message reference into durable retry queue (no FK to nodes) so it is never leaked!
+            this.db.enqueuePendingDiscordDeleteRaw(uploaded.messageId, webhookUrl);
+            throw dbErr;
+          }
+        } catch (err) {
+          if (firstError === null) {
+            firstError = err;
+          }
+          aborted = true;
+        } finally {
+          if (bufferSafeToReuse) {
+            this.releaseChunkBuffer(leasedBuf);
+          }
+          this.chunkSemaphore.release();
+        }
+      })().finally(() => {
+        inFlight.delete(tracked);
+      });
+      inFlight.add(tracked);
     };
 
     const rollbackGeneration = async (): Promise<void> => {
-      const queued = this.db.transaction(() =>
+      this.db.transaction(() =>
         this.db.enqueueAndDeleteChunksForGeneration(nodeId, generation)
       );
-      if (queued > 0) {
-        await this.drainPendingDiscordDeletes();
-      }
+      await this.drainPendingDiscordDeletes();
     };
 
     const reader = stream?.getReader() ?? null;
@@ -284,6 +476,10 @@ export class StorageService {
 
       if (reader) {
         while (true) {
+          if (firstError !== null) {
+            await reader.cancel().catch(() => {});
+            throw firstError;
+          }
           const { done, value } = await reader.read();
           if (done) break;
           if (!value || value.byteLength === 0) continue;
@@ -299,23 +495,35 @@ export class StorageService {
 
           // Flush full chunks ONLY when pendingLength > targetSize (guarantees >= 1 byte lookahead => isFinal === false)
           while (pendingLength > targetSize) {
-            const plain = takeBytes(targetSize);
-            await flushChunk(plain, false);
+            await waitForSlotAndAcquire();
+            dispatchAcquiredChunk(targetSize, false);
           }
         }
       }
 
+      if (firstError !== null) {
+        throw firstError;
+      }
+
       if (pendingLength === 0 && chunkIndex === 0) {
-        await flushChunk(new Uint8Array(0), true);
+        await waitForSlotAndAcquire();
+        dispatchAcquiredChunk(0, true);
       } else {
         while (pendingLength > this.config.chunkSizeBytes) {
-          const plain = takeBytes(this.config.chunkSizeBytes);
-          await flushChunk(plain, false);
+          await waitForSlotAndAcquire();
+          dispatchAcquiredChunk(this.config.chunkSizeBytes, false);
         }
         if (pendingLength > 0) {
-          const plain = takeBytes(pendingLength);
-          await flushChunk(plain, true);
+          await waitForSlotAndAcquire();
+          dispatchAcquiredChunk(pendingLength, true);
         }
+      }
+
+      if (inFlight.size > 0) {
+        await Promise.allSettled(Array.from(inFlight));
+      }
+      if (firstError !== null) {
+        throw firstError;
       }
 
       return {
@@ -324,6 +532,13 @@ export class StorageService {
         chunkSizeCeiling: this.config.chunkSizeBytes,
       };
     } catch (err) {
+      aborted = true;
+      if (reader) {
+        await reader.cancel().catch(() => {});
+      }
+      if (inFlight.size > 0) {
+        await Promise.allSettled(Array.from(inFlight));
+      }
       await rollbackGeneration();
       throw err;
     } finally {

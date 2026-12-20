@@ -7,7 +7,7 @@ export const MAX_CHUNKS = 0xffffffff;
 // Safe ceiling for standard (unboosted) Discord servers (10 MiB attachment cap minus ~512 KiB
 // headroom for 16-byte AES-GCM tag + multipart/form-data headers & payload_json).
 export const DISCORD_STANDARD_MAX_CHUNK_BYTES = 9_961_472; // 9.5 MiB
-export const DEFAULT_RANDOM_MIN_CHUNK_BYTES = 2_097_152; // 2 MiB
+export const DEFAULT_RANDOM_MIN_CHUNK_BYTES = 8_388_608; // 8 MiB
 export const DEFAULT_USER_QUOTA_BYTES = 10 * 1024 * 1024 * 1024; // 10 GiB
 
 export interface PlannedChunk {

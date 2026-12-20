@@ -37,7 +37,7 @@ function main(): void {
     (info) => {
       const enabledWebhooks = db.listEnabledWebhooksDecrypted().length;
       console.log(
-        `[discord-vault] listening on http://${info.address}:${info.port} (webhooks=${enabledWebhooks}, chunkRange=${config.minChunkSizeBytes}-${config.chunkSizeBytes}, db=${config.dbPath})`
+        `[discord-vault] listening on http://${info.address}:${info.port} (webhooks=${enabledWebhooks}, chunkRange=${config.minChunkSizeBytes}-${config.chunkSizeBytes}, maxConcurrentChunks=${config.uploadMaxConcurrentChunks}, db=${config.dbPath})`
       );
     }
   );

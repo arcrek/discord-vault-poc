@@ -183,3 +183,34 @@ export interface CleanupResult {
   deletedDiscordMessages: number;
   failedDiscordMessages: number;
 }
+
+export interface UploadChunkPlanItem {
+  chunkIndex: number;
+  offset: number;
+  size: number;
+}
+
+export interface InitUploadSessionRequest {
+  parentId: string | null;
+  name: string;
+  size: number;
+  mimeType?: string;
+  overwrite?: boolean;
+}
+
+export interface InitUploadSessionResponse {
+  uploadId: string;
+  chunks: UploadChunkPlanItem[];
+  recommendedConcurrency: number;
+}
+
+export interface UploadChunkResponse {
+  chunkIndex: number;
+  uploadedBytes: number;
+  alreadyUploaded?: boolean;
+}
+
+export interface CompleteUploadSessionResponse {
+  node: NodeDto;
+  overwritten: boolean;
+}

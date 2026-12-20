@@ -151,6 +151,21 @@ export interface WebDavPropertyRecord {
   nsMapJson: string | null;
 }
 
+export interface UploadSessionRecord {
+  id: string;
+  stagingNodeId: string;
+  actorUserId: string;
+  ownerId: string;
+  targetParentId: string | null;
+  targetName: string;
+  mimeType: string;
+  overwrite: boolean;
+  expectedSize: number;
+  chunkPlanJson: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 const WEBHOOK_SECRET_CTX = "webhook_url";
 const BYO_WEBHOOK_SECRET_CTX = "user_byo_webhook";
 const CHUNK_WEBHOOK_SECRET_CTX = "chunk_webhook_url";
@@ -256,6 +271,23 @@ function toWebDavLockRecord(row: Record<string, unknown>): WebDavLockRecord {
   };
 }
 
+function toUploadSessionRecord(row: Record<string, unknown>): UploadSessionRecord {
+  return {
+    id: String(row.id),
+    stagingNodeId: String(row.staging_node_id),
+    actorUserId: String(row.actor_user_id),
+    ownerId: String(row.owner_id),
+    targetParentId: row.target_parent_id ? String(row.target_parent_id) : null,
+    targetName: String(row.target_name),
+    mimeType: String(row.mime_type),
+    overwrite: Boolean(row.overwrite),
+    expectedSize: Number(row.expected_size),
+    chunkPlanJson: String(row.chunk_plan_json),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
 function categorizeMime(mime: string): string {
   const lower = mime.toLowerCase();
   if (lower.startsWith("video/")) return "Video";
@@ -285,6 +317,7 @@ export class VaultDb {
   private readonly db: DatabaseSync;
   private readonly masterKey: Buffer;
   private readonly dbPath: string;
+  private webhookPoolVersion = 0;
 
   constructor(dbPath: string, masterKey: Buffer, options: VaultDbOptions = {}) {
     this.dbPath = dbPath;
@@ -425,6 +458,23 @@ export class VaultDb {
         last_error TEXT,
         created_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS upload_sessions (
+        id TEXT PRIMARY KEY,
+        staging_node_id TEXT NOT NULL UNIQUE REFERENCES nodes(id) ON DELETE CASCADE,
+        actor_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        target_parent_id TEXT,
+        target_name TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        overwrite INTEGER NOT NULL DEFAULT 0,
+        expected_size INTEGER NOT NULL,
+        chunk_plan_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_upload_sessions_staging ON upload_sessions(staging_node_id);
+      CREATE INDEX IF NOT EXISTS idx_upload_sessions_actor ON upload_sessions(actor_user_id);
 
       CREATE TABLE IF NOT EXISTS shares (
         id TEXT PRIMARY KEY,
@@ -1054,6 +1104,10 @@ export class VaultDb {
   }
 
   // --- Webhooks (encrypted at rest) ---
+  getWebhookPoolVersion(): number {
+    return this.webhookPoolVersion;
+  }
+
   countWebhooks(): number {
     const row = this.db.prepare(`SELECT COUNT(*) AS cnt FROM webhooks`).get() as { cnt: number };
     return Number(row.cnt);
@@ -1068,6 +1122,7 @@ export class VaultDb {
         `INSERT INTO webhooks (id, label, url_enc, enabled, created_at) VALUES (?, ?, ?, ?, ?)`
       )
       .run(id, label.trim(), urlEnc, enabled ? 1 : 0, now);
+    this.webhookPoolVersion += 1;
     return {
       id,
       label: label.trim(),
@@ -1160,12 +1215,19 @@ export class VaultDb {
         nextLastCheckedAt,
         id
       );
+    if (patch.label !== undefined || patch.enabled !== undefined) {
+      this.webhookPoolVersion += 1;
+    }
     return true;
   }
 
   deleteWebhook(id: string): boolean {
     const res = this.db.prepare(`DELETE FROM webhooks WHERE id = ?`).run(id);
-    return Number(res.changes) > 0;
+    const deleted = Number(res.changes) > 0;
+    if (deleted) {
+      this.webhookPoolVersion += 1;
+    }
+    return deleted;
   }
 
   // --- Nodes (Virtual FS) ---
@@ -1603,6 +1665,86 @@ export class VaultDb {
       .prepare(`SELECT * FROM chunks WHERE node_id = ? AND generation = ? AND chunk_index = ?`)
       .get(nodeId, generation, chunkIndex) as Record<string, unknown> | undefined;
     return row ? toChunkRecord(row) : null;
+  }
+
+  countChunksForGeneration(nodeId: string, generation: number): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM chunks WHERE node_id = ? AND generation = ?`)
+      .get(nodeId, generation) as { cnt: number };
+    return Number(row.cnt);
+  }
+
+  sumChunkPlaintextSizeForGeneration(nodeId: string, generation: number): number {
+    const row = this.db
+      .prepare(
+        `SELECT COALESCE(SUM(plaintext_size), 0) AS total FROM chunks WHERE node_id = ? AND generation = ?`
+      )
+      .get(nodeId, generation) as { total: number };
+    return Number(row.total);
+  }
+
+  // --- Upload Sessions ---
+  createUploadSession(input: {
+    id?: string;
+    stagingNodeId: string;
+    actorUserId: string;
+    ownerId: string;
+    targetParentId: string | null;
+    targetName: string;
+    mimeType: string;
+    overwrite: boolean;
+    expectedSize: number;
+    chunkPlanJson: string;
+  }): UploadSessionRecord {
+    const id = input.id ?? crypto.randomUUID();
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO upload_sessions (
+          id, staging_node_id, actor_user_id, owner_id, target_parent_id,
+          target_name, mime_type, overwrite, expected_size, chunk_plan_json,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.stagingNodeId,
+        input.actorUserId,
+        input.ownerId,
+        input.targetParentId,
+        input.targetName,
+        input.mimeType,
+        input.overwrite ? 1 : 0,
+        input.expectedSize,
+        input.chunkPlanJson,
+        now,
+        now
+      );
+    return this.getUploadSession(id)!;
+  }
+
+  getUploadSession(id: string): UploadSessionRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM upload_sessions WHERE id = ?`)
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? toUploadSessionRecord(row) : null;
+  }
+
+  touchUploadSession(id: string): void {
+    const now = new Date().toISOString();
+    const row = this.db
+      .prepare(`UPDATE upload_sessions SET updated_at = ? WHERE id = ? RETURNING staging_node_id`)
+      .get(now, id) as { staging_node_id: string } | undefined;
+    if (row) {
+      this.db
+        .prepare(`UPDATE nodes SET updated_at = ? WHERE id = ?`)
+        .run(now, row.staging_node_id);
+    }
+  }
+
+  deleteUploadSession(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM upload_sessions WHERE id = ?`).run(id);
+    return Number(res.changes) > 0;
   }
 
   listChunks(nodeId: string, generation?: number): ChunkRecord[] {
