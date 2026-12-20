@@ -130,3 +130,42 @@ npm run build       # Build server (tsc) + client SPA (vite)
 npm test            # Offline Vitest unit, integration & WebDAV compliance suites
 npm run test:e2e    # Live Playwright E2E tests (requires valid webhook in .env)
 ```
+
+---
+
+## Production Deployment (VPS + Nginx + GitHub Actions)
+
+### Runtime Layout
+- **Service**: `discord-vault.service` (systemd, runs as unprivileged `discordvault` user with `MemoryMax=512M`)
+- **Releases**: `/opt/discord-vault/releases/<timestamp>-<sha>` with atomic symlink `/opt/discord-vault/current` (keeps last 3 releases)
+- **Configuration**: `/opt/discord-vault/shared/.env` (`0600`, `discordvault:discordvault`)
+- **SQLite Database**: `/var/lib/discord-vault/vault-v2.sqlite` (persists across releases)
+- **Reverse Proxy**: Nginx `/etc/nginx/sites-available/data.datnd.io.vn` → `http://127.0.0.1:3000` with `client_max_body_size 0`, `proxy_request_buffering off`, and `proxy_buffering off` for streaming uploads/downloads and WebDAV.
+
+### CI/CD Pipeline
+[`.github/workflows/ci-deploy.yml`](.github/workflows/ci-deploy.yml) runs `typecheck`, `test`, and `build` on pull requests and pushes to `main`. On pushes to `main` (or manual `workflow_dispatch`), it packages `dist/` with production `node_modules` and deploys atomically over SSH, verifying `/api/health` both directly and via Nginx with automatic rollback on failure.
+
+Required GitHub Actions repository secrets (names only):
+- `VPS_HOST`, `VPS_USER`, `VPS_PORT`, `VPS_SSH_KEY`, `VPS_KNOWN_HOSTS`
+
+### Operations & Rollback
+
+```bash
+# Service status & logs
+systemctl status discord-vault.service
+journalctl -u discord-vault.service -n 100 -f
+
+# Manual rollback to a prior release
+ls -1dt /opt/discord-vault/releases/*
+ln -sfn /opt/discord-vault/releases/<previous-release> /opt/discord-vault/current
+systemctl restart discord-vault.service
+curl -fsS http://127.0.0.1:3000/api/health
+```
+
+### DNS & HTTPS
+Point an `A` record for `data.datnd.io.vn` to the VPS IP. If using Cloudflare proxy (orange cloud), HTTPS terminates at Cloudflare and forwards `X-Forwarded-Proto: https` (honored by `COOKIE_SECURE=auto`). For direct TLS termination on Nginx (or Cloudflare Full Strict), run:
+
+```bash
+apt-get update && apt-get install -y certbot python3-certbot-nginx
+certbot --nginx -d data.datnd.io.vn
+```

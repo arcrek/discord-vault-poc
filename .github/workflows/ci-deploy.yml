@@ -1,0 +1,160 @@
+name: CI & Deploy
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Typecheck, Test & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Unit & integration tests
+        run: npm test
+
+      - name: Build server & client
+        run: npm run build
+
+      - name: Upload build artifact
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        uses: actions/upload-artifact@v4
+        with:
+          name: discord-vault-dist
+          path: dist
+          retention-days: 1
+
+  deploy:
+    name: Deploy to Production VPS
+    needs: ci
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: discord-vault-dist
+          path: dist
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Package production release
+        id: pack
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA::7}"
+          RELEASE_ID="$(date -u +%Y%m%d%H%M%S)-${SHORT_SHA}"
+          STAGE="$(mktemp -d)"
+          cp -r dist package.json package-lock.json "$STAGE/"
+          (cd "$STAGE" && npm ci --omit=dev --no-audit --no-fund)
+          tar -czf release.tar.gz -C "$STAGE" dist package.json package-lock.json node_modules
+          rm -rf "$STAGE"
+          ls -lh release.tar.gz
+          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure SSH
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Upload & activate release with health check and rollback
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          RELEASE_ID: ${{ steps.pack.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          SSH_OPTS="-i ~/.ssh/deploy_key -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -p ${VPS_PORT:-22}"
+          SCP_OPTS="-i ~/.ssh/deploy_key -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -P ${VPS_PORT:-22}"
+
+          scp $SCP_OPTS release.tar.gz "${VPS_USER}@${VPS_HOST}:/tmp/discord-vault-${RELEASE_ID}.tar.gz"
+
+          ssh $SSH_OPTS "${VPS_USER}@${VPS_HOST}" "RELEASE_ID='${RELEASE_ID}' bash -s" <<'REMOTE'
+          set -euo pipefail
+
+          BASE_DIR="/opt/discord-vault"
+          RELEASE_DIR="${BASE_DIR}/releases/${RELEASE_ID}"
+          ARCHIVE="/tmp/discord-vault-${RELEASE_ID}.tar.gz"
+          PREV_TARGET="$(readlink -f "${BASE_DIR}/current" 2>/dev/null || true)"
+
+          mkdir -p "$RELEASE_DIR"
+          tar -xzf "$ARCHIVE" -C "$RELEASE_DIR"
+          rm -f "$ARCHIVE"
+          chown -R discordvault:discordvault "$RELEASE_DIR"
+
+          ln -sfn "$RELEASE_DIR" "${BASE_DIR}/current"
+          systemctl restart discord-vault.service
+
+          HEALTH_OK=0
+          for _ in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:3000/api/health | grep -q '"ok":true'; then
+              HEALTH_OK=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$HEALTH_OK" -ne 1 ]; then
+            echo "::error::Health check failed for release ${RELEASE_ID}"
+            journalctl -u discord-vault.service -n 40 --no-pager || true
+            if [ -n "$PREV_TARGET" ] && [ -d "$PREV_TARGET" ] && [ "$PREV_TARGET" != "$RELEASE_DIR" ]; then
+              echo "Rolling back to ${PREV_TARGET}"
+              ln -sfn "$PREV_TARGET" "${BASE_DIR}/current"
+              systemctl restart discord-vault.service
+            fi
+            exit 1
+          fi
+
+          # Verify reverse proxy routing for data.datnd.io.vn
+          curl -fsS -H "Host: data.datnd.io.vn" http://127.0.0.1/api/health | grep -q '"ok":true'
+
+          # Prune old releases, keeping the 3 most recent
+          ls -1dt "${BASE_DIR}"/releases/* 2>/dev/null | tail -n +4 | while read -r old_rel; do
+            if [ "$old_rel" != "$RELEASE_DIR" ]; then
+              rm -rf "$old_rel"
+            fi
+          done
+
+          echo "Deployed ${RELEASE_ID} successfully."
+          REMOTE
