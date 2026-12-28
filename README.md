@@ -3,7 +3,7 @@
 > **Warning — Technical Research & Personal Lab Use Only (Discord ToS Notice)**
 > Using Discord as external file/CDN storage violates Discord's Terms of Service and carries data-loss, webhook-revocation, and account-suspension risks. Do **not** store irreplaceable or production-critical data in DiscordVault. Run only against a disposable Discord test server/channel.
 
-**DiscordVault** is a self-hosted, multi-user cloud drive and **WebDAV (RFC 4918 Class 1 & 2)** server backed by Discord webhooks and local SQLite metadata. Files are split on-the-fly into randomized `8 MiB – 9.5 MiB` chunks, encrypted server-side with **DV3 AES-256-GCM** using per-file HKDF-SHA256 keys, uploaded in parallel with bounded RAM via a global chunk semaphore and rate-limit-aware webhook scheduler, and served over both a modern **Material 3** web app and standard WebDAV clients.
+**DiscordVault** is a self-hosted, multi-user cloud drive, **WebDAV (RFC 4918 Class 1 & 2)** server, and **S3-Compatible API Gateway (SigV4 path-style)** backed by Discord webhooks and local SQLite metadata. Files are split on-the-fly into randomized `8 MiB – 9.5 MiB` chunks, encrypted server-side with **DV3 AES-256-GCM** using per-file HKDF-SHA256 keys, uploaded in parallel with bounded RAM via a global chunk semaphore and rate-limit-aware webhook scheduler, and served over a modern **Material 3** web app, standard WebDAV clients, and AWS S3 SDKs/CLIs.
 
 ---
 
@@ -30,6 +30,10 @@
   - Authenticated via scoped **WebDAV App Passwords** (`read` or `write`) — your main account password is never accepted on `/dav/`.
   - Supports `OPTIONS`, `PROPFIND` (Depth 0 & 1), `GET`/`HEAD` (with `Range`), `PUT` (including chunked streaming without `Content-Length`), `MKCOL`, `MOVE`, `COPY`, `DELETE` (soft-deletes to Trash), `LOCK`, `UNLOCK`, and `PROPPATCH`.
   - Exposes items shared with you under the virtual `/dav/_Shared/` directory (disambiguating duplicate names as `<name> (<owner>)`).
+- **S3-Compatible API Gateway (SigV4 Path-Style)**:
+  - Authenticated via per-user **S3 Access Keys** (`read` or `write` scope, optional per-bucket `allowedBuckets` restriction) with AWS Signature Version 4 (Authorization header, `aws-chunked` streaming, and presigned URLs).
+  - Unifies S3 buckets directly with your top-level Drive folders — objects uploaded via S3 appear immediately in the Web UI and WebDAV, and vice versa.
+  - Supports `ListBuckets`, `CreateBucket`, `HeadBucket`, `DeleteBucket`, `ListObjectsV2`, `ListObjects` (v1), `PutObject`, `HeadObject`, `GetObject` (`Range` 206, conditional headers, response overrides), `CopyObject`, `DeleteObject`, `DeleteObjects`, and zero-reupload **Multipart Uploads** (`CreateMultipartUpload`, `UploadPart`, `ListParts`, `ListMultipartUploads`, `CompleteMultipartUpload`, `AbortMultipartUpload`).
 
 ---
 
@@ -100,6 +104,102 @@
 
 ---
 
+## S3-Compatible API Gateway Setup Guide
+
+DiscordVault exposes a path-style S3-compatible API secured by **AWS Signature Version 4 (SigV4)** and per-user **S3 Access Keys** (created under **Account → S3 Access Keys** in the Web UI or `POST /api/account/s3-keys`).
+
+### Bucket ↔ Drive Mapping & Delete Semantics
+- **Unified Storage**: Each valid S3 bucket corresponds directly to a top-level folder in your personal Drive whose name matches S3 bucket naming rules (`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`, excluding IPv4 literals and `_Shared`). Nested object keys (e.g. `backups/2026/db.sql`) automatically map to Drive subfolders and appear immediately in both the Web UI and WebDAV.
+- **Visibility Filter**: Loose files at Drive root and top-level folders with non-S3 names (e.g. uppercase letters or spaces) remain private to Drive/WebDAV and are hidden from S3 `ListBuckets`.
+- **Hard-Delete Semantics**: Per AWS S3 expectations, S3 `DeleteObject` and `DeleteObjects` **permanently delete** the object immediately (bypassing Trash), reclaim user quota right away, and delete the underlying Discord chunk messages. (WebDAV `DELETE` continues to soft-delete into Trash.)
+- **Endpoint Routing**:
+  - **Path-prefix mode** (default): `http://<host>:3000/s3` (configured via `S3_PATH_PREFIX=/s3`).
+  - **Dedicated S3 host mode** (recommended for production): set `S3_HOST=s3.data.datnd.io.vn` so requests matching that `Host` header (forwarded by Nginx via `proxy_set_header Host $http_host;`) route directly at `/` (even buckets literally named `api`, `dav`, or `s` work without conflicting with the web app).
+
+### Client Examples
+
+#### AWS CLI (`aws s3`)
+```bash
+export AWS_ACCESS_KEY_ID="DVAK..."
+export AWS_SECRET_ACCESS_KEY="..."
+export AWS_DEFAULT_REGION="us-east-1"
+
+# Create bucket, upload, list, and download (use https://s3.data.datnd.io.vn in production)
+aws --endpoint-url http://127.0.0.1:3000/s3 s3 mb s3://backups
+aws --endpoint-url http://127.0.0.1:3000/s3 s3 cp ./archive.tar.gz s3://backups/daily/archive.tar.gz
+aws --endpoint-url http://127.0.0.1:3000/s3 s3 ls s3://backups/daily/
+aws --endpoint-url http://127.0.0.1:3000/s3 s3 presign s3://backups/daily/archive.tar.gz --expires-in 3600
+```
+
+#### rclone (`s3`)
+```bash
+rclone config create discordvault-s3 s3 \
+  provider=Other \
+  access_key_id=DVAK... \
+  secret_access_key=... \
+  region=us-east-1 \
+  endpoint=https://s3.data.datnd.io.vn \
+  force_path_style=true
+
+rclone lsd discordvault-s3:
+rclone copy ./local-folder discordvault-s3:backups/local-folder
+```
+
+#### Node.js (`@aws-sdk/client-s3`)
+```ts
+import { S3Client, PutObjectCommand, GetObjectCommand } from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+
+const s3 = new S3Client({
+  endpoint: "https://s3.data.datnd.io.vn", // or "http://127.0.0.1:3000/s3"
+  region: "us-east-1",
+  forcePathStyle: true,
+  credentials: {
+    accessKeyId: process.env.AWS_ACCESS_KEY_ID!,
+    secretAccessKey: process.env.AWS_SECRET_ACCESS_KEY!,
+  },
+});
+
+await s3.send(new PutObjectCommand({ Bucket: "backups", Key: "hello.txt", Body: "hello world" }));
+const signedUrl = await getSignedUrl(
+  s3,
+  new GetObjectCommand({ Bucket: "backups", Key: "hello.txt" }),
+  { expiresIn: 300 }
+);
+```
+
+### Dedicated S3 Reverse Proxy (Nginx + Cloudflare Note)
+
+Configure a dedicated Nginx virtual host for `s3.data.datnd.io.vn` with request/response buffering disabled so large streaming uploads, multipart uploads, and `Range` downloads stream directly with low RAM usage:
+
+```nginx
+server {
+    listen 80;
+    listen [::]:80;
+    server_name s3.data.datnd.io.vn;
+
+    client_max_body_size 0;
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
+```
+
+> **Cloudflare Proxy Upload Limit Warning**: Cloudflare Free and Pro plans enforce a **100 MiB maximum HTTP request body size** when orange-cloud proxying is enabled. For `s3.data.datnd.io.vn`, either configure S3 clients to use multipart uploads with part sizes `< 100 MiB` (the AWS SDK/CLI default is `8 MiB`–`16 MiB` per part, which works under Cloudflare!) or set the `s3.data.datnd.io.vn` DNS record to **DNS-only (grey cloud)** with direct TLS termination via Certbot/Nginx for unrestricted single-PUT sizes.
+
+---
+
 ## Environment Variables
 
 | Variable | Required | Default | Description |
@@ -119,6 +219,9 @@
 | `ADMIN_USERNAME` | No | — | Optional headless bootstrap admin username (only used when DB has 0 users). |
 | `ADMIN_PASSWORD` | No | — | Optional headless bootstrap admin password (`>= 8` chars, used with `ADMIN_USERNAME`). |
 | `COOKIE_SECURE` | No | `auto` | Cookie `Secure` attribute mode: `auto` (detects HTTPS / `X-Forwarded-Proto`), `true`, or `false`. |
+| `S3_HOST` | No | — | Dedicated bare hostname (with optional `:port`, e.g. `s3.data.datnd.io.vn`) that routes directly to the S3 gateway at `/`. |
+| `S3_REGION` | No | `us-east-1` | AWS SigV4 region expected by the S3 gateway (`^[a-z0-9-]+$`). |
+| `S3_PATH_PREFIX` | No | `/s3` | Path prefix fallback for S3 requests on the main host (set to `none` or empty to disable). |
 
 ---
 

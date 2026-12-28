@@ -23,7 +23,56 @@ import { toNodeDto } from "../db.js";
 import { QuotaExceededError, StorageService } from "./storage.js";
 
 const MAX_NAME_LENGTH = 255;
+const MAX_S3_KEY_BYTES = 1024;
 export const VIRTUAL_SHARED_DIR_NAME = "_Shared";
+export const S3_BUCKET_NAME_REGEX = /^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/;
+
+export function isValidS3BucketName(name: string): boolean {
+  if (!name || !S3_BUCKET_NAME_REGEX.test(name)) {
+    return false;
+  }
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(name)) {
+    return false;
+  }
+  if (name.toLowerCase() === VIRTUAL_SHARED_DIR_NAME.toLowerCase()) {
+    return false;
+  }
+  return true;
+}
+
+export function splitAndValidateS3Key(key: string): {
+  folderSegments: string[];
+  fileName: string;
+} {
+  if (!key || key.length === 0) {
+    throw new FsError(400, "Invalid S3 object key: key must not be empty");
+  }
+  if (Buffer.byteLength(key, "utf8") > MAX_S3_KEY_BYTES) {
+    throw new FsError(400, `Invalid S3 object key: exceeds ${MAX_S3_KEY_BYTES} bytes`);
+  }
+  if (key.startsWith("/") || key.endsWith("/")) {
+    throw new FsError(400, "Invalid S3 object key: must not start or end with '/'");
+  }
+  if (key.includes("\\") || key.includes("\0")) {
+    throw new FsError(400, "Invalid S3 object key: contains forbidden characters");
+  }
+  const segments = key.split("/");
+  for (const seg of segments) {
+    if (
+      seg.length === 0 ||
+      seg.trim().length === 0 ||
+      seg.length > MAX_NAME_LENGTH ||
+      seg === "." ||
+      seg === ".."
+    ) {
+      throw new FsError(400, `Invalid S3 object key segment: '${seg}'`);
+    }
+  }
+  return {
+    folderSegments: segments.slice(0, -1),
+    fileName: segments[segments.length - 1]!,
+  };
+}
 
 export class FsError extends Error {
   readonly status: number;
@@ -344,6 +393,7 @@ export class FsService {
           noncePrefix,
           activeGeneration: nextGeneration,
           cryptoFileId: null,
+          etag: uploadRes.md5Hex,
         });
         // Retire ONLY the previous active generation (never another concurrent writer's in-flight generation!)
         if (prevGeneration !== nextGeneration) {
@@ -511,6 +561,7 @@ export class FsService {
             noncePrefix,
             activeGeneration: nextGen,
             cryptoFileId: nodeId, // Preserve AAD/key binding to the staging fileId!
+            etag: uploadRes.md5Hex,
           });
           this.db.enqueueAndDeleteChunksForGeneration(currentExisting.id, prevGen);
           this.db.deleteNodeRow(nodeId);
@@ -534,6 +585,7 @@ export class FsService {
             mimeType,
             noncePrefix,
             activeGeneration: 1,
+            etag: uploadRes.md5Hex,
           });
         }
         this.db.recalculateUserUsage(finalOwnerId);
@@ -928,6 +980,7 @@ export class FsService {
           noncePrefix: freshStaging.noncePrefix,
           activeGeneration: nextGen,
           cryptoFileId: freshSession.stagingNodeId,
+          etag: null,
         });
         this.db.enqueueAndDeleteChunksForGeneration(currentExisting.id, prevGen);
         // Deleting the staging node cascade-deletes the upload_sessions row
@@ -1397,6 +1450,7 @@ export class FsService {
         size: copyRes.totalSize,
         chunkSize: copyRes.chunkSizeCeiling,
         totalChunks: copyRes.totalChunks,
+        etag: copyRes.md5Hex,
       });
       return this.db.getNode(newId)!;
     } catch (err) {
@@ -1486,6 +1540,440 @@ export class FsService {
       deletedMessages,
       failedMessages,
     };
+  }
+
+  // --- S3 Unified Bucket <-> Drive Operations ---
+
+  listS3Buckets(ownerId: string): NodeRecord[] {
+    return this.db
+      .listChildren(ownerId, null)
+      .filter((n) => n.type === "folder" && isValidS3BucketName(n.name))
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  }
+
+  getS3Bucket(ownerId: string, bucketName: string): NodeRecord | null {
+    if (!isValidS3BucketName(bucketName)) {
+      return null;
+    }
+    const node = this.db.findActiveChildByName(ownerId, null, bucketName);
+    return node && node.type === "folder" ? node : null;
+  }
+
+  createS3Bucket(ownerId: string, bucketName: string): NodeRecord {
+    if (!isValidS3BucketName(bucketName)) {
+      throw new FsError(400, "InvalidBucketName");
+    }
+    const existing = this.db.findActiveChildByName(ownerId, null, bucketName);
+    if (existing) {
+      throw new FsError(
+        409,
+        existing.type === "folder" ? "BucketAlreadyOwnedByYou" : "BucketAlreadyExists"
+      );
+    }
+    try {
+      return this.db.createNode({
+        ownerId,
+        parentId: null,
+        name: bucketName,
+        type: "folder",
+        status: "ready",
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (msg.includes("UNIQUE")) {
+        throw new FsError(409, "BucketAlreadyOwnedByYou");
+      }
+      throw err;
+    }
+  }
+
+  deleteS3Bucket(ownerId: string, bucketName: string): void {
+    this.db.transaction(() => {
+      const bucket = this.getS3Bucket(ownerId, bucketName);
+      if (!bucket) {
+        throw new FsError(404, "NoSuchBucket");
+      }
+      if (this.db.hasAnyActiveFilesUnderFolder(ownerId, bucket.id)) {
+        throw new FsError(409, "BucketNotEmpty");
+      }
+      // Enqueue any trashed descendant chunks (if any existed) so Discord messages are never leaked
+      this.db.enqueueSubtreeChunksForDelete(bucket.id);
+      this.db.deleteNodeRow(bucket.id);
+      this.db.recalculateUserUsage(ownerId);
+    });
+  }
+
+  ensureS3FolderPath(ownerId: string, bucketFolderId: string, folderSegments: string[]): string {
+    let currentParentId = bucketFolderId;
+    for (const seg of folderSegments) {
+      const existing = this.db.findActiveChildByName(ownerId, currentParentId, seg);
+      if (existing) {
+        if (existing.type !== "folder") {
+          throw new FsError(409, `Path segment '${seg}' conflicts with an existing file`);
+        }
+        currentParentId = existing.id;
+        continue;
+      }
+      try {
+        const created = this.db.createNode({
+          ownerId,
+          parentId: currentParentId,
+          name: seg,
+          type: "folder",
+          status: "ready",
+        });
+        currentParentId = created.id;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "";
+        if (msg.includes("UNIQUE")) {
+          const raced = this.db.findActiveChildByName(ownerId, currentParentId, seg);
+          if (raced && raced.type === "folder") {
+            currentParentId = raced.id;
+            continue;
+          }
+        }
+        throw err;
+      }
+    }
+    return currentParentId;
+  }
+
+  resolveS3Object(ownerId: string, bucketFolderId: string, key: string): NodeRecord | null {
+    let parsed: { folderSegments: string[]; fileName: string };
+    try {
+      parsed = splitAndValidateS3Key(key);
+    } catch {
+      return null;
+    }
+    let currentParentId = bucketFolderId;
+    for (const seg of parsed.folderSegments) {
+      const child = this.db.findActiveChildByName(ownerId, currentParentId, seg);
+      if (!child || child.type !== "folder") {
+        return null;
+      }
+      currentParentId = child.id;
+    }
+    const fileNode = this.db.findActiveChildByName(ownerId, currentParentId, parsed.fileName);
+    return fileNode && fileNode.type === "file" ? fileNode : null;
+  }
+
+  listS3BucketObjects(
+    ownerId: string,
+    bucketFolderId: string
+  ): Array<{ key: string; node: NodeRecord }> {
+    return this.db.listActiveFilesUnderFolder(ownerId, bucketFolderId);
+  }
+
+  async putS3ObjectStream(
+    ownerId: string,
+    bucketFolderId: string,
+    key: string,
+    mimeType: string,
+    stream: ReadableStream<Uint8Array> | null,
+    expectedMd5Hex?: string
+  ): Promise<{ node: NodeRecord; etag: string }> {
+    const cancelStream = async (): Promise<void> => {
+      await stream?.cancel().catch(() => {});
+    };
+
+    let parsed: { folderSegments: string[]; fileName: string };
+    try {
+      parsed = splitAndValidateS3Key(key);
+    } catch (err) {
+      await cancelStream();
+      throw err;
+    }
+
+    const bucket = this.db.getNode(bucketFolderId);
+    if (
+      !bucket ||
+      bucket.ownerId !== ownerId ||
+      bucket.type !== "folder" ||
+      bucket.trashedAt !== null ||
+      bucket.status !== "ready"
+    ) {
+      await cancelStream();
+      throw new FsError(404, "NoSuchBucket");
+    }
+
+    const owner = this.db.getUserById(ownerId);
+    if (!owner || owner.disabled) {
+      await cancelStream();
+      throw new FsError(403, "Owner account is unavailable");
+    }
+
+    // Read-only pre-flight traversal for path conflicts and quota reclaim calculation
+    let existingSize = 0;
+    let cursorId: string | null = bucketFolderId;
+    for (const seg of parsed.folderSegments) {
+      const child = this.db.findActiveChildByName(ownerId, cursorId, seg);
+      if (!child) {
+        cursorId = null;
+        break;
+      }
+      if (child.type !== "folder") {
+        await cancelStream();
+        throw new FsError(409, `Path segment '${seg}' conflicts with an existing file`);
+      }
+      cursorId = child.id;
+    }
+    if (cursorId !== null) {
+      const targetExisting = this.db.findActiveChildByName(ownerId, cursorId, parsed.fileName);
+      if (targetExisting) {
+        if (targetExisting.type !== "file") {
+          await cancelStream();
+          throw new FsError(409, `Cannot overwrite folder '${parsed.fileName}' with a file`);
+        }
+        existingSize = targetExisting.size;
+      }
+    }
+
+    const effectiveMime =
+      mimeType &&
+      mimeType.trim() !== "" &&
+      mimeType.trim().toLowerCase() !== "application/octet-stream"
+        ? mimeType.trim().toLowerCase()
+        : inferMimeTypeFromName(parsed.fileName);
+
+    const availableQuotaBytes = Math.max(0, owner.quotaBytes - (owner.usedBytes - existingSize));
+    const stagingNodeId = crypto.randomUUID();
+    const noncePrefixBytes = generateNoncePrefix();
+    const noncePrefix = encodeBase64Url(noncePrefixBytes);
+
+    this.db.createNode({
+      id: stagingNodeId,
+      ownerId,
+      parentId: null,
+      name: `.s3put-${stagingNodeId}`,
+      type: "file",
+      mimeType: effectiveMime,
+      size: 0,
+      chunkSize: 0,
+      totalChunks: 0,
+      noncePrefix,
+      activeGeneration: 1,
+      status: "uploading",
+    });
+
+    let uploadRes;
+    try {
+      uploadRes = await this.storage.uploadStreamToNode({
+        nodeId: stagingNodeId,
+        cryptoFileId: stagingNodeId,
+        generation: 1,
+        ownerId,
+        noncePrefix: noncePrefixBytes,
+        stream,
+        availableQuotaBytes,
+      });
+    } catch (err) {
+      this.db.deleteNodeRow(stagingNodeId);
+      throw err;
+    }
+
+    if (expectedMd5Hex !== undefined && expectedMd5Hex !== null && expectedMd5Hex.trim() !== "") {
+      const normalizedExpected = expectedMd5Hex.trim().toLowerCase();
+      if (uploadRes.md5Hex.toLowerCase() !== normalizedExpected) {
+        this.db.transaction(() => {
+          this.db.enqueueSubtreeChunksForDelete(stagingNodeId);
+          this.db.deleteNodeRow(stagingNodeId);
+        });
+        await this.storage.drainPendingDiscordDeletes();
+        throw new FsError(400, "BadDigest");
+      }
+    }
+
+    let finalNodeId: string = stagingNodeId;
+    let overwritten = false;
+    try {
+      this.db.transaction(() => {
+        const freshBucket = this.db.getNode(bucketFolderId);
+        if (
+          !freshBucket ||
+          freshBucket.ownerId !== ownerId ||
+          freshBucket.type !== "folder" ||
+          freshBucket.trashedAt !== null ||
+          freshBucket.status !== "ready"
+        ) {
+          throw new FsError(404, "NoSuchBucket");
+        }
+        const freshOwner = this.db.getUserById(ownerId);
+        if (!freshOwner || freshOwner.disabled) {
+          throw new FsError(403, "Owner account is unavailable");
+        }
+
+        const parentFolderId = this.ensureS3FolderPath(
+          ownerId,
+          bucketFolderId,
+          parsed.folderSegments
+        );
+        const currentExisting = this.db.findActiveChildByName(
+          ownerId,
+          parentFolderId,
+          parsed.fileName
+        );
+
+        if (currentExisting) {
+          if (currentExisting.type !== "file") {
+            throw new FsError(409, `Cannot overwrite folder '${parsed.fileName}' with a file`);
+          }
+          const effectiveUsed = freshOwner.usedBytes - currentExisting.size + uploadRes.totalSize;
+          if (effectiveUsed > freshOwner.quotaBytes) {
+            throw new QuotaExceededError();
+          }
+          const prevGen = currentExisting.activeGeneration;
+          const nextGen = this.db.reserveNextGenerationInTx(currentExisting.id);
+          this.db.reassignStagingChunksToNode(stagingNodeId, currentExisting.id, nextGen);
+          this.db.finalizeFileNode(currentExisting.id, {
+            size: uploadRes.totalSize,
+            chunkSize: uploadRes.chunkSizeCeiling,
+            totalChunks: uploadRes.totalChunks,
+            mimeType: effectiveMime,
+            noncePrefix,
+            activeGeneration: nextGen,
+            cryptoFileId: stagingNodeId,
+            etag: uploadRes.md5Hex,
+          });
+          this.db.enqueueAndDeleteChunksForGeneration(currentExisting.id, prevGen);
+          this.db.deleteNodeRow(stagingNodeId);
+          finalNodeId = currentExisting.id;
+          overwritten = true;
+        } else {
+          if (freshOwner.usedBytes + uploadRes.totalSize > freshOwner.quotaBytes) {
+            throw new QuotaExceededError();
+          }
+          this.db.updateNodeMetadata(stagingNodeId, {
+            parentId: parentFolderId,
+            name: parsed.fileName,
+            mimeType: effectiveMime,
+          });
+          this.db.finalizeFileNode(stagingNodeId, {
+            size: uploadRes.totalSize,
+            chunkSize: uploadRes.chunkSizeCeiling,
+            totalChunks: uploadRes.totalChunks,
+            mimeType: effectiveMime,
+            noncePrefix,
+            activeGeneration: 1,
+            etag: uploadRes.md5Hex,
+          });
+          finalNodeId = stagingNodeId;
+        }
+
+        this.db.recalculateUserUsage(ownerId);
+      });
+    } catch (err) {
+      this.db.transaction(() => {
+        this.db.enqueueSubtreeChunksForDelete(stagingNodeId);
+        this.db.deleteNodeRow(stagingNodeId);
+      });
+      await this.storage.drainPendingDiscordDeletes();
+      throw err;
+    }
+
+    if (overwritten) {
+      await this.storage.drainPendingDiscordDeletes();
+    }
+
+    const finalNode = this.db.getNode(finalNodeId)!;
+    return { node: finalNode, etag: uploadRes.md5Hex };
+  }
+
+  async copyS3Object(
+    ownerId: string,
+    srcBucketId: string,
+    srcKey: string,
+    dstBucketId: string,
+    dstKey: string,
+    options?: { mimeType?: string; metadataDirective?: "COPY" | "REPLACE" }
+  ): Promise<{ node: NodeRecord; etag: string }> {
+    const srcNode = this.resolveS3Object(ownerId, srcBucketId, srcKey);
+    if (!srcNode) {
+      throw new FsError(404, "NoSuchKey");
+    }
+
+    const dstBucket = this.db.getNode(dstBucketId);
+    if (
+      !dstBucket ||
+      dstBucket.ownerId !== ownerId ||
+      dstBucket.type !== "folder" ||
+      dstBucket.trashedAt !== null ||
+      dstBucket.status !== "ready"
+    ) {
+      throw new FsError(404, "NoSuchBucket");
+    }
+
+    splitAndValidateS3Key(dstKey);
+
+    const targetMimeType =
+      options?.metadataDirective === "REPLACE" && options.mimeType && options.mimeType.trim() !== ""
+        ? options.mimeType.trim().toLowerCase()
+        : srcNode.mimeType;
+
+    // Self-copy with MetadataDirective=REPLACE updates metadata in place without re-uploading chunks
+    if (
+      srcBucketId === dstBucketId &&
+      srcKey === dstKey &&
+      options?.metadataDirective === "REPLACE"
+    ) {
+      const updated = this.db.updateNodeMetadata(srcNode.id, { mimeType: targetMimeType })!;
+      const fallbackEtag = `${updated.id}-g${updated.activeGeneration}-${updated.size}-${Date.parse(updated.updatedAt) || 0}`;
+      return { node: updated, etag: updated.etag ?? fallbackEtag };
+    }
+
+    const streamed = this.storage.streamFileContent(srcNode, { forWebDav: true });
+    return this.putS3ObjectStream(ownerId, dstBucketId, dstKey, targetMimeType, streamed.body);
+  }
+
+  async hardDeleteS3Object(
+    ownerId: string,
+    bucketFolderId: string,
+    key: string,
+    options?: { deferDrain?: boolean }
+  ): Promise<boolean> {
+    const node = this.resolveS3Object(ownerId, bucketFolderId, key);
+    if (!node) {
+      return false;
+    }
+
+    let deleted = false;
+    this.db.transaction(() => {
+      const fresh = this.db.getNode(node.id);
+      if (!fresh || fresh.ownerId !== ownerId || fresh.trashedAt !== null || fresh.type !== "file") {
+        return;
+      }
+      const initialParentId = fresh.parentId;
+      this.db.enqueueSubtreeChunksForDelete(fresh.id);
+      this.db.deleteNodeRow(fresh.id);
+
+      // Prune empty intermediate folders inside the bucket (never crossing bucketFolderId,
+      // and never cascading folders that still hold trashed or uploading rows).
+      let cursorParentId = initialParentId;
+      while (cursorParentId && cursorParentId !== bucketFolderId) {
+        const parentNode = this.db.getNode(cursorParentId);
+        if (
+          !parentNode ||
+          parentNode.ownerId !== ownerId ||
+          parentNode.type !== "folder" ||
+          parentNode.trashedAt !== null
+        ) {
+          break;
+        }
+        if (this.db.countAllDirectChildren(parentNode.id) > 0) {
+          break;
+        }
+        const nextParentId = parentNode.parentId;
+        this.db.deleteNodeRow(parentNode.id);
+        cursorParentId = nextParentId;
+      }
+
+      this.db.recalculateUserUsage(ownerId);
+      deleted = true;
+    });
+
+    if (deleted && !options?.deferDrain) {
+      await this.storage.drainPendingDiscordDeletes();
+    }
+    return deleted;
   }
 
   private generateUniqueName(ownerId: string, parentId: string | null, originalName: string): string {

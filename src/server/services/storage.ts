@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import {
   GCM_TAG_BYTES,
   decodeBase64Url,
@@ -153,6 +154,7 @@ export interface StreamUploadResult {
   totalSize: number;
   totalChunks: number;
   chunkSizeCeiling: number;
+  md5Hex: string;
 }
 
 export interface StreamFileResult {
@@ -330,6 +332,7 @@ export class StorageService {
     const effectiveCryptoId = params.cryptoFileId ?? nodeId;
     const fileKey = deriveFileKey(this.config.masterKey, effectiveCryptoId);
     const streamLimit = this.getRecommendedConcurrency(ownerId);
+    const md5 = crypto.createHash("md5");
 
     let chunkIndex = 0;
     let totalBytesWritten = 0;
@@ -490,6 +493,7 @@ export class StorageService {
             throw new QuotaExceededError();
           }
 
+          md5.update(value);
           pendingBuffers.push(value);
           pendingLength += value.byteLength;
 
@@ -530,6 +534,7 @@ export class StorageService {
         totalSize: totalBytesWritten,
         totalChunks: chunkIndex,
         chunkSizeCeiling: this.config.chunkSizeBytes,
+        md5Hex: md5.digest("hex"),
       };
     } catch (err) {
       aborted = true;
@@ -616,19 +621,24 @@ export class StorageService {
     chunk: ChunkRecord,
     isFinal: boolean
   ): Promise<Buffer> {
-    if (!node.noncePrefix) {
+    const effectiveNoncePrefix = chunk.noncePrefix ?? node.noncePrefix;
+    if (!effectiveNoncePrefix) {
       throw new Error(`Node ${node.id} missing noncePrefix`);
     }
-    const effectiveCryptoId = node.cryptoFileId ?? node.id;
+    const effectiveCryptoId = chunk.cryptoFileId ?? node.cryptoFileId ?? node.id;
+    const effectiveChunkIndex = chunk.cryptoChunkIndex ?? chunk.chunkIndex;
+    const effectiveByteOffset = chunk.cryptoByteOffset ?? chunk.byteOffset;
+    const effectiveIsFinal = chunk.cryptoIsFinal ?? isFinal;
+
     const fileKey = deriveFileKey(this.config.masterKey, effectiveCryptoId);
-    const noncePrefix = decodeBase64Url(node.noncePrefix);
+    const noncePrefix = decodeBase64Url(effectiveNoncePrefix);
     const ciphertext = await this.fetchEncryptedChunkBytes(chunk);
     return decryptChunkBuffer(fileKey, ciphertext, {
       fileId: effectiveCryptoId,
       noncePrefix,
-      chunkIndex: chunk.chunkIndex,
-      isFinal,
-      chunkByteOffset: chunk.byteOffset,
+      chunkIndex: effectiveChunkIndex,
+      isFinal: effectiveIsFinal,
+      chunkByteOffset: effectiveByteOffset,
       plaintextSize: chunk.plaintextSize,
     });
   }
@@ -644,7 +654,9 @@ export class StorageService {
     } = {}
   ): StreamFileResult {
     const totalSize = node.size;
-    const etag = `"${node.id}-g${node.activeGeneration}-${node.size}-${Date.parse(node.updatedAt) || 0}"`;
+    const etag = node.etag
+      ? `"${node.etag}"`
+      : `"${node.id}-g${node.activeGeneration}-${node.size}-${Date.parse(node.updatedAt) || 0}"`;
     const lastModified = new Date(node.updatedAt).toUTCString();
 
     const normalizedMime = (node.mimeType || "application/octet-stream").trim().toLowerCase();
@@ -728,27 +740,29 @@ export class StorageService {
 
     const body = new ReadableStream<Uint8Array>({
       pull: async (controller) => {
-        if (cursor >= matchingChunks.length) {
-          controller.close();
-          return;
-        }
-        const chunkRecord = matchingChunks[cursor++]!;
         try {
-          const plaintext = await this.decryptSingleChunk(
-            node,
-            chunkRecord,
-            chunkRecord.chunkIndex === totalChunks - 1
-          );
-          const sliceStart = Math.max(0, rangeStart - chunkRecord.byteOffset);
-          const sliceEnd = Math.min(
-            chunkRecord.plaintextSize,
-            rangeEnd - chunkRecord.byteOffset + 1
-          );
-          const slice = plaintext.subarray(sliceStart, sliceEnd);
-          controller.enqueue(new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength));
-          if (cursor >= matchingChunks.length) {
-            controller.close();
+          while (cursor < matchingChunks.length) {
+            const chunkRecord = matchingChunks[cursor++]!;
+            const plaintext = await this.decryptSingleChunk(
+              node,
+              chunkRecord,
+              chunkRecord.chunkIndex === totalChunks - 1
+            );
+            const sliceStart = Math.max(0, rangeStart - chunkRecord.byteOffset);
+            const sliceEnd = Math.min(
+              chunkRecord.plaintextSize,
+              rangeEnd - chunkRecord.byteOffset + 1
+            );
+            if (sliceEnd > sliceStart) {
+              const slice = plaintext.subarray(sliceStart, sliceEnd);
+              controller.enqueue(new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength));
+              if (cursor >= matchingChunks.length) {
+                controller.close();
+              }
+              return;
+            }
           }
+          controller.close();
         } catch (err) {
           controller.error(err);
         }

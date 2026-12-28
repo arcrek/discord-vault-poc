@@ -9,11 +9,14 @@ import { bootstrapInitialData, requireSameOriginForCookieMutations } from "./mid
 import { createAdminRoutes } from "./routes/admin.js";
 import { createAuthRoutes } from "./routes/auth.js";
 import { createNodeRoutes } from "./routes/nodes.js";
+import { createS3Handler, isS3HostMatch } from "./routes/s3.js";
+import { createS3KeyRoutes } from "./routes/s3Keys.js";
 import { createShareRoutes } from "./routes/shares.js";
 import { createUploadRoutes } from "./routes/uploads.js";
 import { createWebDavRoutes } from "./routes/webdav.js";
 import { CleanupService } from "./services/cleanup.js";
 import { FsService } from "./services/fs.js";
+import { S3MultipartService } from "./services/s3Multipart.js";
 import { StorageService } from "./services/storage.js";
 
 export interface CreateAppOptions {
@@ -21,12 +24,14 @@ export interface CreateAppOptions {
   db: VaultDb;
   discord: DiscordClient;
   staticDir?: string;
+  s3MinPartSizeBytes?: number;
 }
 
 export interface CreatedApp {
   app: Hono;
   storage: StorageService;
   fsService: FsService;
+  s3Multipart: S3MultipartService;
   cleanup: CleanupService;
 }
 
@@ -37,6 +42,9 @@ export function createApp(options: CreateAppOptions): CreatedApp {
 
   const storage = new StorageService(db, discord, config);
   const fsService = new FsService(db, storage);
+  const s3Multipart = new S3MultipartService(db, fsService, storage, {
+    minPartSizeBytes: options.s3MinPartSizeBytes,
+  });
   const cleanup = new CleanupService(db, fsService, storage);
 
   const app = new Hono();
@@ -46,6 +54,23 @@ export function createApp(options: CreateAppOptions): CreatedApp {
       err instanceof Error ? err.message : "Internal server error"
     );
     return c.json({ error: safeMessage }, 500);
+  });
+
+  // S3 API Gateway dispatch MUST run before cookie origin guards, /api/*, /dav/*, /s/*, and static files
+  const s3Handler = createS3Handler({ db, fsService, storage, s3Multipart, config });
+  app.use("*", async (c, next) => {
+    const req = c.req.raw;
+    if (config.s3Host && isS3HostMatch(req, config.s3Host)) {
+      return s3Handler(req, null);
+    }
+    const prefix = config.s3PathPrefix;
+    if (prefix) {
+      const pathname = new URL(req.url).pathname;
+      if (pathname === prefix || pathname.startsWith(`${prefix}/`)) {
+        return s3Handler(req, prefix);
+      }
+    }
+    await next();
   });
 
   app.use("/api/*", requireSameOriginForCookieMutations());
@@ -60,6 +85,7 @@ export function createApp(options: CreateAppOptions): CreatedApp {
 
   // Mount API and WebDAV routers
   app.route("/", createAuthRoutes(db, discord, config));
+  app.route("/", createS3KeyRoutes(db, config));
   app.route("/", createNodeRoutes(db, fsService, storage));
   app.route("/", createUploadRoutes(db, fsService));
   app.route("/", createShareRoutes(db, fsService, storage, config));
@@ -81,5 +107,5 @@ export function createApp(options: CreateAppOptions): CreatedApp {
     }
   }
 
-  return { app, storage, fsService, cleanup };
+  return { app, storage, fsService, s3Multipart, cleanup };
 }

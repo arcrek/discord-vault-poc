@@ -22,6 +22,7 @@ import { AuthScreen } from "./views/AuthScreen.js";
 import { DriveView } from "./views/DriveView.js";
 import { MySharesView } from "./views/MySharesView.js";
 import { PublicSharePage } from "./views/PublicSharePage.js";
+import { S3SettingsView } from "./views/S3SettingsView.js";
 import { SharedWithMeView } from "./views/SharedWithMeView.js";
 import { TrashView } from "./views/TrashView.js";
 import { WebDavSettingsView } from "./views/WebDavSettingsView.js";
@@ -46,6 +47,7 @@ const VALID_SECTIONS = new Set<AppSection>([
   "my-shares",
   "trash",
   "webdav",
+  "s3",
   "settings",
   "admin",
 ]);
@@ -372,6 +374,10 @@ function AuthenticatedApp() {
         )}
 
         {section === "webdav" && <WebDavSettingsView user={user} onNotify={notify} />}
+
+        {section === "s3" && (
+          <S3SettingsView user={user} folderTree={folderTree} onNotify={notify} />
+        )}
 
         {section === "settings" && (
           <AccountSettingsView
