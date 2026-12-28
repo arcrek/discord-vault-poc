@@ -5,6 +5,7 @@ import CloudQueueRoundedIcon from "@mui/icons-material/CloudQueueRounded";
 import CreateNewFolderRoundedIcon from "@mui/icons-material/CreateNewFolderRounded";
 import DarkModeRoundedIcon from "@mui/icons-material/DarkModeRounded";
 import DeleteOutlineRoundedIcon from "@mui/icons-material/DeleteOutlineRounded";
+import DnsRoundedIcon from "@mui/icons-material/DnsRounded";
 import ExpandLessRoundedIcon from "@mui/icons-material/ExpandLessRounded";
 import ExpandMoreRoundedIcon from "@mui/icons-material/ExpandMoreRounded";
 import FolderOutlinedIcon from "@mui/icons-material/FolderOutlined";
@@ -54,6 +55,7 @@ export type AppSection =
   | "my-shares"
   | "trash"
   | "webdav"
+  | "s3"
   | "settings"
   | "admin";
 
@@ -196,6 +198,12 @@ export function AppShell({
       label: "WebDAV & Token",
       icon: <KeyRoundedIcon fontSize="small" aria-hidden="true" />,
       testId: "nav-webdav",
+    },
+    {
+      id: "s3",
+      label: "S3 API / Keys",
+      icon: <DnsRoundedIcon fontSize="small" aria-hidden="true" />,
+      testId: "nav-s3",
     },
     {
       id: "settings",
