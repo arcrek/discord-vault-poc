@@ -1599,6 +1599,32 @@ export class VaultDb {
     return rows.map(toNodeRecord);
   }
 
+  countAllDirectChildren(parentId: string): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS count FROM nodes WHERE parent_id = ?`)
+      .get(parentId) as { count: number };
+    return Number(row.count);
+  }
+
+  hasAnyActiveFilesUnderFolder(ownerId: string, rootFolderId: string): boolean {
+    const row = this.db
+      .prepare(
+        `WITH RECURSIVE tree AS (
+           SELECT id, type
+           FROM nodes
+           WHERE owner_id = ? AND parent_id = ? AND trashed_at IS NULL AND status = 'ready'
+           UNION ALL
+           SELECT c.id, c.type
+           FROM nodes c
+           INNER JOIN tree t ON c.parent_id = t.id
+           WHERE t.type = 'folder' AND c.owner_id = ? AND c.trashed_at IS NULL AND c.status = 'ready'
+         )
+         SELECT 1 AS found FROM tree WHERE type = 'file' LIMIT 1`
+      )
+      .get(ownerId, rootFolderId, ownerId) as { found: number } | undefined;
+    return Boolean(row);
+  }
+
   listActiveFilesUnderFolder(
     ownerId: string,
     rootFolderId: string

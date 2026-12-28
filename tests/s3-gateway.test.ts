@@ -1618,5 +1618,132 @@ describe("S3_HOST Routing Isolation", () => {
       nodes: Array<{ name: string; type: string }>;
     };
     expect(nodesJson.nodes.some((n) => n.name === "api" && n.type === "folder")).toBe(true);
+
+    // Regression: spoofed X-Forwarded-Host must NEVER trigger S3 routing on normal host
+    const spoofedMain = await fetch(`${h.baseUrl}/api/health`, {
+      headers: { "X-Forwarded-Host": "s3.data.datnd.io.vn" },
+    });
+    expect(spoofedMain.status).toBe(200);
+    expect(((await spoofedMain.json()) as { ok: boolean }).ok).toBe(true);
+
+    // Regression: spoofed X-Forwarded-Host on S3_HOST must NEVER bypass S3 isolation to expose /api/health
+    const spoofedOnS3Host = await h.app.request("http://s3.data.datnd.io.vn/api/health", {
+      headers: {
+        Host: "s3.data.datnd.io.vn",
+        "X-Forwarded-Host": "data.datnd.io.vn",
+      },
+    });
+    expect(spoofedOnS3Host.status).toBe(403);
+    expect(await spoofedOnS3Host.text()).toContain("<Code>AccessDenied</Code>");
+  });
+});
+
+describe("Security & Lifecycle Hardening Regressions", () => {
+  it("blocks presigned PutObject escalation into CopyObject via unsigned x-amz-copy-source", async () => {
+    const h = await createS3Harness();
+    const { created } = await setupAdminAndKey(h);
+    const s3 = h.createS3Client({
+      accessKeyId: created.accessKey.accessKeyId,
+      secretAccessKey: created.secretAccessKey,
+    });
+
+    await s3.send(new CreateBucketCommand({ Bucket: "secrets" }));
+    await s3.send(new CreateBucketCommand({ Bucket: "uploads" }));
+    await s3.send(
+      new PutObjectCommand({
+        Bucket: "secrets",
+        Key: "confidential.txt",
+        Body: Buffer.from("top-secret-data", "utf8"),
+      })
+    );
+
+    const presignedPutUrl = await getSignedUrl(
+      s3,
+      new PutObjectCommand({ Bucket: "uploads", Key: "avatar.txt" }),
+      { expiresIn: 300 }
+    );
+
+    const attackRes = await fetch(presignedPutUrl, {
+      method: "PUT",
+      headers: {
+        "x-amz-copy-source": "/secrets/confidential.txt",
+      },
+    });
+    expect(attackRes.status).toBe(403);
+    expect(await attackRes.text()).toContain("<Code>SignatureDoesNotMatch</Code>");
+
+    // Ensure target object was NOT created
+    await expectS3Error(
+      s3.send(new HeadObjectCommand({ Bucket: "uploads", Key: "avatar.txt" })),
+      404
+    );
+  });
+
+  it("prunes empty intermediate folders on DeleteObject so DeleteBucket and key reuse succeed", async () => {
+    const h = await createS3Harness();
+    const { created } = await setupAdminAndKey(h);
+    const s3 = h.createS3Client({
+      accessKeyId: created.accessKey.accessKeyId,
+      secretAccessKey: created.secretAccessKey,
+    });
+
+    await s3.send(new CreateBucketCommand({ Bucket: "nested-cleanup" }));
+    await s3.send(
+      new PutObjectCommand({
+        Bucket: "nested-cleanup",
+        Key: "2026/04/report.txt",
+        Body: Buffer.from("hello nested", "utf8"),
+      })
+    );
+
+    // Delete the nested object
+    await s3.send(new DeleteObjectCommand({ Bucket: "nested-cleanup", Key: "2026/04/report.txt" }));
+
+    // Reusing former folder prefix "2026" as a file key must succeed
+    await s3.send(
+      new PutObjectCommand({
+        Bucket: "nested-cleanup",
+        Key: "2026",
+        Body: Buffer.from("now-a-file", "utf8"),
+      })
+    );
+    const reused = await s3.send(new GetObjectCommand({ Bucket: "nested-cleanup", Key: "2026" }));
+    expect((await bodyToBuffer(reused.Body)).toString("utf8")).toBe("now-a-file");
+
+    // Delete "2026" and then DeleteBucket must succeed with 204
+    await s3.send(new DeleteObjectCommand({ Bucket: "nested-cleanup", Key: "2026" }));
+    await s3.send(new DeleteBucketCommand({ Bucket: "nested-cleanup" }));
+    await expectS3Error(s3.send(new HeadBucketCommand({ Bucket: "nested-cleanup" })), 404);
+  });
+
+  it("returns 400 InvalidArgument (not 500) for non-ASCII response-content-disposition override", async () => {
+    const h = await createS3Harness();
+    const { created } = await setupAdminAndKey(h);
+    const s3 = h.createS3Client({
+      accessKeyId: created.accessKey.accessKeyId,
+      secretAccessKey: created.secretAccessKey,
+    });
+
+    await s3.send(new CreateBucketCommand({ Bucket: "headers-test" }));
+    await s3.send(
+      new PutObjectCommand({
+        Bucket: "headers-test",
+        Key: "doc.txt",
+        Body: Buffer.from("abc", "utf8"),
+      })
+    );
+
+    const badUrl = await getSignedUrl(
+      s3,
+      new GetObjectCommand({
+        Bucket: "headers-test",
+        Key: "doc.txt",
+        ResponseContentDisposition: 'attachment; filename="tài-liệu.txt"',
+      }),
+      { expiresIn: 300 }
+    );
+    const res = await fetch(badUrl);
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain("<Code>InvalidArgument</Code>");
   });
 });

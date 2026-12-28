@@ -48,6 +48,8 @@ export interface S3AuthenticatedContext {
     | "aws-chunked-signed-trailer";
   expectedPayloadSha256: string | null;
   decodedContentLength: number | null;
+  signedHeaders: ReadonlySet<string>;
+  declaredTrailers: readonly string[];
 }
 
 export class S3AuthError extends Error {
@@ -230,7 +232,7 @@ function buildCanonicalHeaders(
   req: Request,
   url: URL,
   signedHeadersRaw: string
-): { canonicalHeaders: string; signedHeadersStr: string } {
+): { canonicalHeaders: string; signedHeadersStr: string; signedHeaderSet: Set<string> } {
   const signedHeaders = signedHeadersRaw
     .split(";")
     .map((h) => h.trim().toLowerCase())
@@ -264,6 +266,7 @@ function buildCanonicalHeaders(
   return {
     canonicalHeaders,
     signedHeadersStr: signedHeaders.join(";"),
+    signedHeaderSet: new Set(signedHeaders),
   };
 }
 
@@ -626,7 +629,7 @@ function verifyPresignedRequest(
 
   const canonicalUri = canonicalizeRequestPathname(url.pathname);
   const canonicalQuery = buildCanonicalQueryString(url, "x-amz-signature");
-  const { canonicalHeaders, signedHeadersStr } = buildCanonicalHeaders(
+  const { canonicalHeaders, signedHeadersStr, signedHeaderSet } = buildCanonicalHeaders(
     req,
     url,
     rawSignedHeaders
@@ -677,6 +680,8 @@ function verifyPresignedRequest(
     payloadMode: "unsigned",
     expectedPayloadSha256: null,
     decodedContentLength: null,
+    signedHeaders: signedHeaderSet,
+    declaredTrailers: [],
   };
 }
 
@@ -743,7 +748,7 @@ function verifyHeaderSignedRequest(
 
   const canonicalUri = canonicalizeRequestPathname(url.pathname);
   const canonicalQuery = buildCanonicalQueryString(url);
-  const { canonicalHeaders, signedHeadersStr } = buildCanonicalHeaders(
+  const { canonicalHeaders, signedHeadersStr, signedHeaderSet } = buildCanonicalHeaders(
     req,
     url,
     signedHeaders
@@ -779,6 +784,14 @@ function verifyHeaderSignedRequest(
     );
   }
 
+  const rawDeclaredTrailer = req.headers.get("x-amz-trailer");
+  const declaredTrailers = rawDeclaredTrailer
+    ? rawDeclaredTrailer
+        .split(",")
+        .map((t) => t.trim().toLowerCase())
+        .filter((t) => t.length > 0)
+    : [];
+
   return {
     keyId: cred.keyId,
     accessKeyId: cred.accessKeyId,
@@ -794,6 +807,8 @@ function verifyHeaderSignedRequest(
     payloadMode,
     expectedPayloadSha256,
     decodedContentLength,
+    signedHeaders: signedHeaderSet,
+    declaredTrailers,
   };
 }
 
@@ -1094,7 +1109,7 @@ function createAwsChunkedTransform(
                     trailers,
                     trailerSignature
                   );
-                } else if (trailers.length > 0) {
+                } else if (trailers.length > 0 || auth.declaredTrailers.length > 0) {
                   throw new S3AuthError(
                     403,
                     "SignatureDoesNotMatch",

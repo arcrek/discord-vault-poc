@@ -114,7 +114,7 @@ DiscordVault exposes a path-style S3-compatible API secured by **AWS Signature V
 - **Hard-Delete Semantics**: Per AWS S3 expectations, S3 `DeleteObject` and `DeleteObjects` **permanently delete** the object immediately (bypassing Trash), reclaim user quota right away, and delete the underlying Discord chunk messages. (WebDAV `DELETE` continues to soft-delete into Trash.)
 - **Endpoint Routing**:
   - **Path-prefix mode** (default): `http://<host>:3000/s3` (configured via `S3_PATH_PREFIX=/s3`).
-  - **Dedicated S3 host mode** (recommended for production): set `S3_HOST=s3.data.datnd.io.vn` so requests matching that `Host` / `X-Forwarded-Host` route directly at `/` (even buckets literally named `api`, `dav`, or `s` work without conflicting with the web app).
+  - **Dedicated S3 host mode** (recommended for production): set `S3_HOST=s3.data.datnd.io.vn` so requests matching that `Host` header (forwarded by Nginx via `proxy_set_header Host $http_host;`) route directly at `/` (even buckets literally named `api`, `dav`, or `s` work without conflicting with the web app).
 
 ### Client Examples
 

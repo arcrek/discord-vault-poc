@@ -84,7 +84,9 @@ export interface CreateS3HandlerOptions {
 export type S3RequestHandler = (req: Request, stripPrefix: string | null) => Promise<Response>;
 
 /**
- * Matches incoming `X-Forwarded-Host` (first value) or `Host` header against configured `S3_HOST`.
+ * Matches incoming `Host` header (falling back to `req.url` host only when `Host` is absent)
+ * against configured `S3_HOST`. Intentionally ignores untrusted `X-Forwarded-Host` so callers
+ * cannot spoof S3 host routing; reverse proxies (Nginx) must forward `Host` (`proxy_set_header Host $http_host;`).
  * If `configuredHost` includes a port (`host:port`), requires an exact case-insensitive match;
  * otherwise compares the hostname part (stripping `:port`).
  */
@@ -97,11 +99,14 @@ export function isS3HostMatch(req: Request, configuredHost: string | null | unde
     return false;
   }
 
-  const forwarded = req.headers.get("x-forwarded-host");
-  const rawHost =
-    forwarded && forwarded.trim().length > 0
-      ? forwarded.split(",")[0]!.trim()
-      : (req.headers.get("host")?.trim() ?? "");
+  let rawHost = req.headers.get("host")?.trim() ?? "";
+  if (!rawHost) {
+    try {
+      rawHost = new URL(req.url).host;
+    } catch {
+      return false;
+    }
+  }
 
   if (!rawHost) {
     return false;
@@ -498,7 +503,7 @@ function parseCopySourceHeader(rawHeader: string): { srcBucket: string; srcKey: 
 
 function validateResponseHeaderOverride(raw: string | null, paramName: string, maxLen: number): string | null {
   if (raw === null) return null;
-  if (raw.length === 0 || raw.length > maxLen || /[\r\n\0]/.test(raw)) {
+  if (raw.length === 0 || raw.length > maxLen || !/^[\t\x20-\x7E]+$/.test(raw)) {
     throw new S3RouteError(400, "InvalidArgument", `Invalid ${paramName} query parameter`);
   }
   return raw;
@@ -636,19 +641,34 @@ export function createS3Handler(options: CreateS3HandlerOptions): S3RequestHandl
           const deleted: Array<{ key: string }> = [];
           const errors: Array<{ key: string; code: string; message: string }> = [];
 
+          let anyDeleted = false;
           for (const obj of objects) {
             try {
-              await fsService.hardDeleteS3Object(auth.userId, bucketNode.id, obj.key);
+              const didDelete = await fsService.hardDeleteS3Object(
+                auth.userId,
+                bucketNode.id,
+                obj.key,
+                { deferDrain: true }
+              );
+              if (didDelete) {
+                anyDeleted = true;
+              }
               if (!quiet) {
                 deleted.push({ key: obj.key });
               }
             } catch (delErr) {
               errors.push({
                 key: obj.key,
-                code: delErr instanceof FsError ? "InternalError" : "InternalError",
-                message: delErr instanceof Error ? delErr.message : "Failed to delete object",
+                code: delErr instanceof FsError && delErr.status === 400 ? "InvalidKey" : "InternalError",
+                message: redactWebhookSecrets(
+                  delErr instanceof Error ? delErr.message : "Failed to delete object"
+                ),
               });
             }
+          }
+
+          if (anyDeleted) {
+            await storage.drainPendingDiscordDeletes();
           }
 
           const xml = buildDeleteResultXml({ deleted, errors });
@@ -1027,6 +1047,25 @@ export function createS3Handler(options: CreateS3HandlerOptions): S3RequestHandl
         // CopyObject: PUT /:bucket/:key with x-amz-copy-source
         const rawCopySource = req.headers.get("x-amz-copy-source");
         if (rawCopySource !== null) {
+          if (!auth.signedHeaders.has("x-amz-copy-source")) {
+            await req.body?.cancel().catch(() => {});
+            throw new S3AuthError(
+              403,
+              "SignatureDoesNotMatch",
+              "The x-amz-copy-source header must be included in SignedHeaders."
+            );
+          }
+          if (
+            req.headers.get("x-amz-metadata-directive") !== null &&
+            !auth.signedHeaders.has("x-amz-metadata-directive")
+          ) {
+            await req.body?.cancel().catch(() => {});
+            throw new S3AuthError(
+              403,
+              "SignatureDoesNotMatch",
+              "The x-amz-metadata-directive header must be included in SignedHeaders."
+            );
+          }
           const { srcBucket, srcKey } = parseCopySourceHeader(rawCopySource);
           assertS3BucketPermission(auth, srcBucket, "read");
 

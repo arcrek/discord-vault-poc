@@ -1593,8 +1593,7 @@ export class FsService {
       if (!bucket) {
         throw new FsError(404, "NoSuchBucket");
       }
-      const activeChildren = this.db.listChildren(ownerId, bucket.id);
-      if (activeChildren.length > 0) {
+      if (this.db.hasAnyActiveFilesUnderFolder(ownerId, bucket.id)) {
         throw new FsError(409, "BucketNotEmpty");
       }
       // Enqueue any trashed descendant chunks (if any existed) so Discord messages are never leaked
@@ -1928,7 +1927,8 @@ export class FsService {
   async hardDeleteS3Object(
     ownerId: string,
     bucketFolderId: string,
-    key: string
+    key: string,
+    options?: { deferDrain?: boolean }
   ): Promise<boolean> {
     const node = this.resolveS3Object(ownerId, bucketFolderId, key);
     if (!node) {
@@ -1941,13 +1941,36 @@ export class FsService {
       if (!fresh || fresh.ownerId !== ownerId || fresh.trashedAt !== null || fresh.type !== "file") {
         return;
       }
+      const initialParentId = fresh.parentId;
       this.db.enqueueSubtreeChunksForDelete(fresh.id);
       this.db.deleteNodeRow(fresh.id);
+
+      // Prune empty intermediate folders inside the bucket (never crossing bucketFolderId,
+      // and never cascading folders that still hold trashed or uploading rows).
+      let cursorParentId = initialParentId;
+      while (cursorParentId && cursorParentId !== bucketFolderId) {
+        const parentNode = this.db.getNode(cursorParentId);
+        if (
+          !parentNode ||
+          parentNode.ownerId !== ownerId ||
+          parentNode.type !== "folder" ||
+          parentNode.trashedAt !== null
+        ) {
+          break;
+        }
+        if (this.db.countAllDirectChildren(parentNode.id) > 0) {
+          break;
+        }
+        const nextParentId = parentNode.parentId;
+        this.db.deleteNodeRow(parentNode.id);
+        cursorParentId = nextParentId;
+      }
+
       this.db.recalculateUserUsage(ownerId);
       deleted = true;
     });
 
-    if (deleted) {
+    if (deleted && !options?.deferDrain) {
       await this.storage.drainPendingDiscordDeletes();
     }
     return deleted;
