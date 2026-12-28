@@ -15,6 +15,11 @@ export function validateWebhookUrl(url: string): boolean {
   return typeof url === "string" && DISCORD_WEBHOOK_URL_REGEX.test(url);
 }
 
+export function extractWebhookId(url: string): string | null {
+  const match = /\/api\/webhooks\/(\d+)\//.exec(url.trim());
+  return match ? match[1]! : null;
+}
+
 export function redactWebhookSecrets(input: string): string {
   return input.replace(WEBHOOK_SECRET_REPLACE_REGEX, "$1[REDACTED]");
 }

@@ -157,6 +157,18 @@ export interface WebhookDto {
   lastStatus: number | null;
   lastCheckedAt: string | null;
   createdAt: string;
+  chunkCount?: number;
+  totalBytes?: number;
+}
+
+export interface WebhookPoolRoutingInfo {
+  mode: "byo" | "pool" | "none";
+  enabledPoolCount: number;
+  maxConcurrentChunks: number;
+  effectiveConcurrency: number;
+  minChunkSizeBytes: number;
+  chunkSizeBytes: number;
+  byoOverrideActive: boolean;
 }
 
 export interface AuditLogDto {

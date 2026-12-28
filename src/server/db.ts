@@ -25,7 +25,7 @@ import type {
   WebhookDto,
 } from "../shared/types.js";
 import { decryptSecret, encryptSecret } from "./crypto.js";
-import { redactWebhookSecrets } from "./discord.js";
+import { extractWebhookId, redactWebhookSecrets } from "./discord.js";
 
 export interface UserRecord {
   id: string;
@@ -1300,6 +1300,13 @@ export class VaultDb {
     return Number(row.cnt);
   }
 
+  countEnabledWebhooks(): number {
+    const row = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM webhooks WHERE enabled = 1`)
+      .get() as { cnt: number };
+    return Number(row.cnt);
+  }
+
   addWebhook(label: string, webhookUrl: string, enabled = true): WebhookDto {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
@@ -1318,12 +1325,62 @@ export class VaultDb {
       lastStatus: null,
       lastCheckedAt: null,
       createdAt: now,
+      chunkCount: 0,
+      totalBytes: 0,
     };
+  }
+
+  findWebhookByUrlOrDiscordId(webhookUrl: string): WebhookDto | null {
+    const trimmed = webhookUrl.trim();
+    const targetDiscordId = extractWebhookId(trimmed);
+    const rows = this.db
+      .prepare(`SELECT * FROM webhooks ORDER BY created_at ASC`)
+      .all() as unknown as Array<Record<string, unknown>>;
+
+    for (const r of rows) {
+      let decrypted: string;
+      try {
+        decrypted = decryptSecret(this.masterKey, String(r.url_enc), WEBHOOK_SECRET_CTX).trim();
+      } catch {
+        continue;
+      }
+      const existingDiscordId = extractWebhookId(decrypted);
+      if (
+        decrypted === trimmed ||
+        (targetDiscordId !== null && existingDiscordId === targetDiscordId)
+      ) {
+        return {
+          id: String(r.id),
+          label: String(r.label),
+          maskedUrl: redactWebhookSecrets(decrypted),
+          enabled: Boolean(r.enabled),
+          lastStatus:
+            r.last_status === null || r.last_status === undefined ? null : Number(r.last_status),
+          lastCheckedAt: r.last_checked_at ? String(r.last_checked_at) : null,
+          createdAt: String(r.created_at),
+        };
+      }
+    }
+    return null;
   }
 
   listWebhooks(): WebhookDto[] {
     const rows = this.db
-      .prepare(`SELECT * FROM webhooks ORDER BY created_at ASC`)
+      .prepare(
+        `SELECT w.*,
+                COALESCE(c.chunk_count, 0) AS chunk_count,
+                COALESCE(c.total_bytes, 0) AS total_bytes
+         FROM webhooks w
+         LEFT JOIN (
+           SELECT webhook_id,
+                  COUNT(*) AS chunk_count,
+                  COALESCE(SUM(plaintext_size), 0) AS total_bytes
+           FROM chunks
+           WHERE webhook_id IS NOT NULL
+           GROUP BY webhook_id
+         ) c ON c.webhook_id = w.id
+         ORDER BY w.created_at ASC`
+      )
       .all() as unknown as Array<Record<string, unknown>>;
     return rows.map((r) => {
       let masked = "https://discord.com/api/webhooks/[ENCRYPTED]";
@@ -1342,6 +1399,8 @@ export class VaultDb {
         lastStatus: r.last_status === null || r.last_status === undefined ? null : Number(r.last_status),
         lastCheckedAt: r.last_checked_at ? String(r.last_checked_at) : null,
         createdAt: String(r.created_at),
+        chunkCount: Number(r.chunk_count ?? 0),
+        totalBytes: Number(r.total_bytes ?? 0),
       };
     });
   }

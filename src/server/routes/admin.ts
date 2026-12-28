@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import type { UserRole } from "../../shared/types.js";
+import type { UserRole, WebhookPoolRoutingInfo } from "../../shared/types.js";
 import { hashPassword } from "../crypto.js";
 import type { VaultDb } from "../db.js";
 import { toUserPublic } from "../db.js";
@@ -212,8 +212,42 @@ export function createAdminRoutes(
   });
 
   // --- Webhook Pool ---
+  const buildWebhookRoutingInfo = (userId: string): WebhookPoolRoutingInfo | undefined => {
+    if (!storage) {
+      return undefined;
+    }
+    const settings = db.getSettings();
+    const byoOverrideActive =
+      settings.allowUserByoWebhook && Boolean(db.getUserByoWebhookDecrypted(userId));
+    const enabledPoolCount = db.countEnabledWebhooks();
+    const mode: WebhookPoolRoutingInfo["mode"] = byoOverrideActive
+      ? "byo"
+      : enabledPoolCount > 0
+        ? "pool"
+        : "none";
+
+    return {
+      mode,
+      enabledPoolCount,
+      maxConcurrentChunks: storage.maxConcurrentChunks,
+      effectiveConcurrency: byoOverrideActive
+        ? 1
+        : enabledPoolCount <= 0
+          ? 1
+          : Math.max(1, Math.min(storage.maxConcurrentChunks, enabledPoolCount)),
+      minChunkSizeBytes: storage.minChunkSizeBytes,
+      chunkSizeBytes: storage.chunkSizeBytes,
+      byoOverrideActive,
+    };
+  };
+
   router.get("/api/admin/webhooks", (c) => {
-    return c.json({ webhooks: db.listWebhooks() });
+    const admin = c.get("user");
+    const routing = buildWebhookRoutingInfo(admin.id);
+    return c.json({
+      webhooks: db.listWebhooks(),
+      ...(routing ? { routing } : {}),
+    });
   });
 
   router.post("/api/admin/webhooks", async (c) => {
@@ -232,6 +266,14 @@ export function createAdminRoutes(
     }
     if (!validateWebhookUrl(url)) {
       return c.json({ error: "Invalid Discord webhook URL" }, 400);
+    }
+
+    const existing = db.findWebhookByUrlOrDiscordId(url);
+    if (existing) {
+      return c.json(
+        { error: `Discord webhook already exists in pool as "${existing.label}"` },
+        409
+      );
     }
 
     const created = db.addWebhook(label, url, enabled);
@@ -272,7 +314,11 @@ export function createAdminRoutes(
       targetId: id,
       ip: getClientIp(c),
     });
-    return c.json({ webhooks: db.listWebhooks() });
+    const routing = buildWebhookRoutingInfo(admin.id);
+    return c.json({
+      webhooks: db.listWebhooks(),
+      ...(routing ? { routing } : {}),
+    });
   });
 
   router.post("/api/admin/webhooks/:id/test", async (c) => {

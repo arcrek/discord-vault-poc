@@ -28,6 +28,8 @@ import type {
   CompleteUploadSessionResponse,
   InitUploadSessionResponse,
   UploadChunkResponse,
+  WebhookDto,
+  WebhookPoolRoutingInfo,
 } from "../src/shared/types.js";
 
 const TEST_MASTER_KEY_HEX = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
@@ -1278,5 +1280,130 @@ describe("Backward compatibility with smaller variable chunks", () => {
     const uploaded = await discord.uploadChunkSingleAttempt(WEBHOOK_1, payload, "early.enc");
     expect(uploaded.messageId).toBe("early_msg_1");
     expect(uploaded.bufferSafeToReuse).toBe(false);
+  });
+});
+
+describe("5-Webhook Pool Distribution, Duplicate Guard & Routing Telemetry", () => {
+  const WEBHOOK_4 = "https://discord.com/api/webhooks/700000000000000004/TOKEN_FOUR_SECRET_DDD";
+  const WEBHOOK_5 = "https://discord.com/api/webhooks/700000000000000005/TOKEN_FIVE_SECRET_EEE";
+
+  it("distributes chunks across all 5 admin webhooks, reports per-webhook chunk counts, rejects duplicate URLs/IDs, and exposes BYO override telemetry", async () => {
+    const h = createHarness({
+      webhookUrls: [WEBHOOK_1],
+      uploadMaxConcurrentChunks: 4,
+      minChunkSizeBytes: 2_048,
+      chunkSizeBytes: 4_096,
+    });
+    const { jar: adminJar } = await setupAdmin(h);
+
+    // Add 4 more distinct webhooks via Admin API -> total 5 enabled webhooks
+    for (const [idx, url] of [WEBHOOK_2, WEBHOOK_3, WEBHOOK_4, WEBHOOK_5].entries()) {
+      const addRes = await h.req(adminJar, "POST", "/api/admin/webhooks", {
+        json: { label: `Pool Hook #${idx + 2}`, url, enabled: true },
+      });
+      expect(addRes.status).toBe(201);
+    }
+
+    // Duplicate exact URL rejected with 409
+    const dupExact = await h.req(adminJar, "POST", "/api/admin/webhooks", {
+      json: { label: "Dup Exact", url: WEBHOOK_2, enabled: true },
+    });
+    expect(dupExact.status).toBe(409);
+
+    // Duplicate Discord webhook ID (even with different token/host) rejected with 409
+    const dupId = await h.req(adminJar, "POST", "/api/admin/webhooks", {
+      json: {
+        label: "Dup Same ID",
+        url: "https://canary.discord.com/api/webhooks/700000000000000003/DIFFERENT_TOKEN_XYZ",
+        enabled: true,
+      },
+    });
+    expect(dupId.status).toBe(409);
+
+    // Inspect routing telemetry before upload -> pool mode with 5 webhooks, effectiveConcurrency = min(4, 5) = 4
+    const listBeforeRes = await h.req(adminJar, "GET", "/api/admin/webhooks");
+    expect(listBeforeRes.status).toBe(200);
+    const listBefore = (await listBeforeRes.json()) as {
+      webhooks: WebhookDto[];
+      routing: WebhookPoolRoutingInfo;
+    };
+    expect(listBefore.webhooks).toHaveLength(5);
+    expect(listBefore.routing).toMatchObject({
+      mode: "pool",
+      enabledPoolCount: 5,
+      maxConcurrentChunks: 4,
+      effectiveConcurrency: 4,
+      byoOverrideActive: false,
+    });
+
+    // Upload a 10+ chunk file (~40 KiB) via parallel chunked upload API
+    const payload = crypto.randomBytes(40_000);
+    const initRes = await h.req(adminJar, "POST", "/api/uploads/init", {
+      json: { parentId: null, name: "five-webhooks.bin", size: payload.byteLength },
+    });
+    expect(initRes.status).toBe(201);
+    const session = (await initRes.json()) as InitUploadSessionResponse;
+    expect(session.recommendedConcurrency).toBe(4);
+    expect(session.chunks.length).toBeGreaterThanOrEqual(10);
+
+    await Promise.all(
+      session.chunks.map(async (c) => {
+        const putRes = await h.req(
+          adminJar,
+          "PUT",
+          `/api/uploads/${session.uploadId}/chunks/${c.chunkIndex}`,
+          { body: payload.subarray(c.offset, c.offset + c.size) }
+        );
+        expect(putRes.status).toBe(200);
+      })
+    );
+
+    const completeRes = await h.req(adminJar, "POST", `/api/uploads/${session.uploadId}/complete`);
+    expect(completeRes.status).toBe(201);
+
+    // All 5 webhooks received chunks on Discord!
+    const usedUrls = new Set(h.mockDiscord.uploadWebhookUrls);
+    expect(usedUrls).toEqual(new Set([WEBHOOK_1, WEBHOOK_2, WEBHOOK_3, WEBHOOK_4, WEBHOOK_5]));
+
+    // GET /api/admin/webhooks reflects per-webhook chunkCount & totalBytes across all 5 webhooks
+    const listAfterRes = await h.req(adminJar, "GET", "/api/admin/webhooks");
+    expect(listAfterRes.status).toBe(200);
+    const listAfter = (await listAfterRes.json()) as {
+      webhooks: WebhookDto[];
+      routing: WebhookPoolRoutingInfo;
+    };
+    expect(listAfter.webhooks.every((w) => (w.chunkCount ?? 0) >= 1)).toBe(true);
+    const totalCountedChunks = listAfter.webhooks.reduce((sum, w) => sum + (w.chunkCount ?? 0), 0);
+    const totalCountedBytes = listAfter.webhooks.reduce((sum, w) => sum + (w.totalBytes ?? 0), 0);
+    expect(totalCountedChunks).toBe(session.chunks.length);
+    expect(totalCountedBytes).toBe(payload.byteLength);
+
+    // Configure BYO webhook on admin -> routing immediately reports byoOverrideActive=true & mode="byo"
+    expect(
+      (await h.req(adminJar, "PUT", "/api/account/byo-webhook", { json: { webhookUrl: BYO_WEBHOOK } }))
+        .status
+    ).toBe(200);
+    const listByoRes = await h.req(adminJar, "GET", "/api/admin/webhooks");
+    const listByo = (await listByoRes.json()) as {
+      webhooks: WebhookDto[];
+      routing: WebhookPoolRoutingInfo;
+    };
+    expect(listByo.routing).toMatchObject({
+      mode: "byo",
+      enabledPoolCount: 5,
+      effectiveConcurrency: 1,
+      byoOverrideActive: true,
+    });
+
+    // Clear BYO webhook -> routing returns to pool mode
+    expect((await h.req(adminJar, "DELETE", "/api/account/byo-webhook")).status).toBe(200);
+    const listClearedRes = await h.req(adminJar, "GET", "/api/admin/webhooks");
+    const listCleared = (await listClearedRes.json()) as {
+      webhooks: WebhookDto[];
+      routing: WebhookPoolRoutingInfo;
+    };
+    expect(listCleared.routing.byoOverrideActive).toBe(false);
+    expect(listCleared.routing.mode).toBe("pool");
+    expect(listCleared.routing.effectiveConcurrency).toBe(4);
   });
 });

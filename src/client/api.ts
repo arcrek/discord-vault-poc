@@ -26,6 +26,7 @@ import type {
   UserPublic,
   UserRole,
   WebhookDto,
+  WebhookPoolRoutingInfo,
 } from "../shared/types.js";
 
 export class ApiError extends Error {
@@ -974,7 +975,10 @@ export function deleteAdminUser(id: string): Promise<{
   });
 }
 
-export function listWebhooks(): Promise<{ webhooks: WebhookDto[] }> {
+export function listWebhooks(): Promise<{
+  webhooks: WebhookDto[];
+  routing?: WebhookPoolRoutingInfo;
+}> {
   return requestJson("/api/admin/webhooks");
 }
 
@@ -992,7 +996,7 @@ export function addWebhook(payload: {
 export function updateWebhook(
   id: string,
   patch: { label?: string; enabled?: boolean }
-): Promise<{ webhooks: WebhookDto[] }> {
+): Promise<{ webhooks: WebhookDto[]; routing?: WebhookPoolRoutingInfo }> {
   return requestJson(`/api/admin/webhooks/${encodeURIComponent(id)}`, {
     method: "PATCH",
     body: JSON.stringify(patch),

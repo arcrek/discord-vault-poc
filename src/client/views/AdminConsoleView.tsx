@@ -51,6 +51,7 @@ import type {
   UserPublic,
   UserRole,
   WebhookDto,
+  WebhookPoolRoutingInfo,
 } from "../../shared/types.js";
 import {
   addWebhook,
@@ -98,6 +99,7 @@ export default function AdminConsoleView({
   const [users, setUsers] = useState<UserPublic[]>([]);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [webhooks, setWebhooks] = useState<WebhookDto[]>([]);
+  const [webhookRouting, setWebhookRouting] = useState<WebhookPoolRoutingInfo | null>(null);
   const [auditLogs, setAuditLogs] = useState<AuditLogDto[]>([]);
 
   // Settings form state
@@ -156,6 +158,7 @@ export default function AdminConsoleView({
       setTrashRetentionDays(String(settingsRes.settings.trashRetentionDays));
       setOrphanUploadHours(String(settingsRes.settings.orphanUploadHours));
       setWebhooks(webhooksRes.webhooks);
+      setWebhookRouting(webhooksRes.routing ?? null);
       setAuditLogs(auditRes.logs);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Không thể tải dữ liệu quản trị");
@@ -313,6 +316,7 @@ export default function AdminConsoleView({
       try {
         const res = await updateWebhook(wh.id, { enabled: !wh.enabled });
         setWebhooks(res.webhooks);
+        if (res.routing) setWebhookRouting(res.routing);
         onNotify(
           `Đã ${!wh.enabled ? "bật" : "tắt"} webhook "${wh.label}"`,
           "info"
@@ -337,6 +341,7 @@ export default function AdminConsoleView({
         );
         const refreshed = await listWebhooks();
         setWebhooks(refreshed.webhooks);
+        if (refreshed.routing) setWebhookRouting(refreshed.routing);
       } catch (err) {
         onNotify(err instanceof Error ? err.message : "Kiểm tra webhook thất bại", "error");
       } finally {
@@ -350,7 +355,9 @@ export default function AdminConsoleView({
     async (wh: WebhookDto) => {
       try {
         await deleteWebhook(wh.id);
-        setWebhooks((prev) => prev.filter((item) => item.id !== wh.id));
+        const refreshed = await listWebhooks();
+        setWebhooks(refreshed.webhooks);
+        setWebhookRouting(refreshed.routing ?? null);
         onNotify(`Đã xóa webhook "${wh.label}"`, "info");
       } catch (err) {
         onNotify(err instanceof Error ? err.message : "Không thể xóa webhook", "error");
@@ -466,6 +473,26 @@ export default function AdminConsoleView({
             {params.row.maskedUrl}
           </Typography>
         ),
+      },
+      {
+        field: "chunkCount",
+        headerName: "Chunks đã lưu",
+        width: 155,
+        align: "right",
+        headerAlign: "right",
+        renderCell: (params) => {
+          const count = params.row.chunkCount ?? 0;
+          const bytes = params.row.totalBytes ?? 0;
+          return (
+            <Typography
+              variant="body2"
+              noWrap
+              sx={{ fontVariantNumeric: "tabular-nums" }}
+            >
+              {count} ({formatBytes(bytes)})
+            </Typography>
+          );
+        },
       },
       {
         field: "lastStatus",
@@ -1012,6 +1039,26 @@ export default function AdminConsoleView({
                   Thêm Webhook
                 </Button>
               </Stack>
+
+              {webhookRouting?.byoOverrideActive && (
+                <Alert severity="warning" sx={{ mb: 2, borderRadius: 3 }} data-testid="admin-webhook-byo-warning">
+                  Tài khoản hiện tại của bạn đang cấu hình <strong>Discord Webhook riêng (BYO)</strong>, nên toàn bộ tệp bạn tải lên đang đi qua 1 webhook riêng (1 luồng) thay vì chia qua Pool hệ thống. Hãy gỡ BYO Webhook trong <em>Cài đặt tài khoản</em> hoặc tắt tùy chọn cho phép BYO ở tab <em>Người dùng &amp; Quota</em> để dùng Pool.
+                </Alert>
+              )}
+
+              {webhookRouting && !webhookRouting.byoOverrideActive && webhookRouting.enabledPoolCount > 0 && (
+                <Alert severity="info" sx={{ mb: 2, borderRadius: 3 }} data-testid="admin-webhook-pool-status">
+                  Đang dùng <strong>{webhookRouting.enabledPoolCount} webhook</strong> trong Pool · Tối đa{" "}
+                  <strong>
+                    {webhookRouting.effectiveConcurrency}/{webhookRouting.maxConcurrentChunks}
+                  </strong>{" "}
+                  phần tải lên đồng thời · Kích thước mỗi phần:{" "}
+                  <strong>
+                    {formatBytes(webhookRouting.minChunkSizeBytes)} – {formatBytes(webhookRouting.chunkSizeBytes)}
+                  </strong>{" "}
+                  (tệp nhỏ hơn {formatBytes(webhookRouting.chunkSizeBytes)} chỉ có 1 phần nên sẽ vào 1 webhook).
+                </Alert>
+              )}
 
               {webhooks.length === 0 ? (
                 <Alert severity="warning" sx={{ borderRadius: 3 }}>
