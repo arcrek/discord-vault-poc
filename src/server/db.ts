@@ -11,11 +11,14 @@ import type {
   AppPasswordScope,
   AppSettings,
   AuditLogDto,
+  CreateS3AccessKeyResponse,
   InternalShareDto,
   NodeDto,
   NodeStatus,
   NodeType,
   PublicLinkDto,
+  S3AccessKeyDto,
+  S3AccessKeyScope,
   SharePermission,
   UserPublic,
   UserRole,
@@ -82,6 +85,7 @@ export interface NodeRecord {
   activeGeneration: number;
   nextGeneration: number;
   cryptoFileId: string | null;
+  etag: string | null;
   status: NodeStatus;
   trashedAt: string | null;
   trashBatchId: string | null;
@@ -101,6 +105,42 @@ export interface ChunkRecord {
   ciphertextSize: number;
   cdnUrl: string | null;
   cdnExpiresAt: number | null;
+  cryptoFileId: string | null;
+  noncePrefix: string | null;
+  cryptoChunkIndex: number | null;
+  cryptoByteOffset: number | null;
+  cryptoIsFinal: boolean | null;
+}
+
+export interface S3AccessKeyRecord {
+  id: string;
+  userId: string;
+  label: string;
+  accessKeyId: string;
+  secretAccessKeyEnc: string;
+  scope: S3AccessKeyScope;
+  allowedBuckets: string[] | null;
+  lastUsedAt: string | null;
+  createdAt: string;
+}
+
+export interface S3MultipartUploadRecord {
+  id: string;
+  userId: string;
+  bucketName: string;
+  objectKey: string;
+  mimeType: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface S3MultipartPartRecord {
+  uploadId: string;
+  partNumber: number;
+  stagingNodeId: string;
+  size: number;
+  etagMd5: string;
+  createdAt: string;
 }
 
 export interface PendingDiscordDeleteRecord {
@@ -169,6 +209,7 @@ export interface UploadSessionRecord {
 const WEBHOOK_SECRET_CTX = "webhook_url";
 const BYO_WEBHOOK_SECRET_CTX = "user_byo_webhook";
 const CHUNK_WEBHOOK_SECRET_CTX = "chunk_webhook_url";
+const S3_SECRET_KEY_CTX = "s3_secret_key";
 
 function toUserRecord(row: Record<string, unknown>): UserRecord {
   return {
@@ -213,6 +254,7 @@ function toNodeRecord(row: Record<string, unknown>): NodeRecord {
     activeGeneration: Number(row.active_generation ?? 1),
     nextGeneration: Number(row.next_generation ?? row.active_generation ?? 1),
     cryptoFileId: row.crypto_file_id ? String(row.crypto_file_id) : null,
+    etag: row.etag ? String(row.etag) : null,
     status: row.status as NodeStatus,
     trashedAt: row.trashed_at ? String(row.trashed_at) : null,
     trashBatchId: row.trash_batch_id ? String(row.trash_batch_id) : null,
@@ -255,6 +297,80 @@ function toChunkRecord(row: Record<string, unknown>): ChunkRecord {
       row.cdn_expires_at === null || row.cdn_expires_at === undefined
         ? null
         : Number(row.cdn_expires_at),
+    cryptoFileId: row.crypto_file_id ? String(row.crypto_file_id) : null,
+    noncePrefix: row.nonce_prefix ? String(row.nonce_prefix) : null,
+    cryptoChunkIndex:
+      row.crypto_chunk_index === null || row.crypto_chunk_index === undefined
+        ? null
+        : Number(row.crypto_chunk_index),
+    cryptoByteOffset:
+      row.crypto_byte_offset === null || row.crypto_byte_offset === undefined
+        ? null
+        : Number(row.crypto_byte_offset),
+    cryptoIsFinal:
+      row.crypto_is_final === null || row.crypto_is_final === undefined
+        ? null
+        : Boolean(row.crypto_is_final),
+  };
+}
+
+function toS3AccessKeyRecord(row: Record<string, unknown>): S3AccessKeyRecord {
+  let allowedBuckets: string[] | null = null;
+  if (row.allowed_buckets_json !== null && row.allowed_buckets_json !== undefined) {
+    try {
+      const parsed = JSON.parse(String(row.allowed_buckets_json));
+      if (Array.isArray(parsed)) {
+        allowedBuckets = parsed.map((v) => String(v));
+      }
+    } catch {
+      allowedBuckets = null;
+    }
+  }
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    label: String(row.label),
+    accessKeyId: String(row.access_key_id),
+    secretAccessKeyEnc: String(row.secret_access_key_enc),
+    scope: row.scope as S3AccessKeyScope,
+    allowedBuckets,
+    lastUsedAt: row.last_used_at ? String(row.last_used_at) : null,
+    createdAt: String(row.created_at),
+  };
+}
+
+export function toS3AccessKeyDto(record: S3AccessKeyRecord): S3AccessKeyDto {
+  return {
+    id: record.id,
+    label: record.label,
+    accessKeyId: record.accessKeyId,
+    scope: record.scope,
+    allowedBuckets: record.allowedBuckets,
+    lastUsedAt: record.lastUsedAt,
+    createdAt: record.createdAt,
+  };
+}
+
+function toS3MultipartUploadRecord(row: Record<string, unknown>): S3MultipartUploadRecord {
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    bucketName: String(row.bucket_name),
+    objectKey: String(row.object_key),
+    mimeType: String(row.mime_type),
+    createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at),
+  };
+}
+
+function toS3MultipartPartRecord(row: Record<string, unknown>): S3MultipartPartRecord {
+  return {
+    uploadId: String(row.upload_id),
+    partNumber: Number(row.part_number),
+    stagingNodeId: String(row.staging_node_id),
+    size: Number(row.size),
+    etagMd5: String(row.etag_md5),
+    createdAt: String(row.created_at),
   };
 }
 
@@ -422,6 +538,7 @@ export class VaultDb {
         active_generation INTEGER NOT NULL DEFAULT 1,
         next_generation INTEGER NOT NULL DEFAULT 1,
         crypto_file_id TEXT,
+        etag TEXT,
         status TEXT NOT NULL DEFAULT 'ready' CHECK(status IN ('uploading', 'ready')),
         trashed_at TEXT,
         trash_batch_id TEXT,
@@ -447,7 +564,47 @@ export class VaultDb {
         ciphertext_size INTEGER NOT NULL,
         cdn_url TEXT,
         cdn_expires_at INTEGER,
+        crypto_file_id TEXT,
+        nonce_prefix TEXT,
+        crypto_chunk_index INTEGER,
+        crypto_byte_offset INTEGER,
+        crypto_is_final INTEGER,
         PRIMARY KEY (node_id, generation, chunk_index)
+      );
+
+      CREATE TABLE IF NOT EXISTS s3_access_keys (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        label TEXT NOT NULL,
+        access_key_id TEXT NOT NULL UNIQUE,
+        secret_access_key_enc TEXT NOT NULL,
+        scope TEXT NOT NULL CHECK(scope IN ('read', 'write')),
+        allowed_buckets_json TEXT,
+        last_used_at TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_s3_access_keys_user ON s3_access_keys(user_id);
+
+      CREATE TABLE IF NOT EXISTS s3_multipart_uploads (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        bucket_name TEXT NOT NULL,
+        object_key TEXT NOT NULL,
+        mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_s3_multipart_uploads_user_bucket ON s3_multipart_uploads(user_id, bucket_name);
+      CREATE INDEX IF NOT EXISTS idx_s3_multipart_uploads_updated ON s3_multipart_uploads(updated_at);
+
+      CREATE TABLE IF NOT EXISTS s3_multipart_parts (
+        upload_id TEXT NOT NULL REFERENCES s3_multipart_uploads(id) ON DELETE CASCADE,
+        part_number INTEGER NOT NULL CHECK(part_number >= 1 AND part_number <= 10000),
+        staging_node_id TEXT NOT NULL UNIQUE REFERENCES nodes(id) ON DELETE CASCADE,
+        size INTEGER NOT NULL,
+        etag_md5 TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (upload_id, part_number)
       );
 
       CREATE TABLE IF NOT EXISTS pending_discord_deletes (
@@ -546,7 +703,7 @@ export class VaultDb {
     `);
 
     this.db
-      .prepare(`INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', '3')`)
+      .prepare(`INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('version', '4')`)
       .run();
 
     const defaultSettings: Record<string, string> = {
@@ -581,9 +738,15 @@ export class VaultDb {
       !nodeCols.has("active_generation") ||
       !nodeCols.has("next_generation") ||
       !nodeCols.has("crypto_file_id") ||
+      !nodeCols.has("etag") ||
       !nodeCols.has("trash_batch_id") ||
       !chunkCols.has("generation") ||
       !chunkCols.has("byte_offset") ||
+      !chunkCols.has("crypto_file_id") ||
+      !chunkCols.has("nonce_prefix") ||
+      !chunkCols.has("crypto_chunk_index") ||
+      !chunkCols.has("crypto_byte_offset") ||
+      !chunkCols.has("crypto_is_final") ||
       !lockCols.has("canonical_key") ||
       !propCols.has("ns_map_json");
 
@@ -601,6 +764,9 @@ export class VaultDb {
       }
       if (!nodeCols.has("crypto_file_id")) {
         this.db.exec(`ALTER TABLE nodes ADD COLUMN crypto_file_id TEXT;`);
+      }
+      if (!nodeCols.has("etag")) {
+        this.db.exec(`ALTER TABLE nodes ADD COLUMN etag TEXT;`);
       }
       if (!nodeCols.has("trash_batch_id")) {
         this.db.exec(`ALTER TABLE nodes ADD COLUMN trash_batch_id TEXT;`);
@@ -620,6 +786,11 @@ export class VaultDb {
             ciphertext_size INTEGER NOT NULL,
             cdn_url TEXT,
             cdn_expires_at INTEGER,
+            crypto_file_id TEXT,
+            nonce_prefix TEXT,
+            crypto_chunk_index INTEGER,
+            crypto_byte_offset INTEGER,
+            crypto_is_final INTEGER,
             PRIMARY KEY (node_id, generation, chunk_index)
           );
           INSERT INTO chunks_v3 (
@@ -649,6 +820,22 @@ export class VaultDb {
           DROP TABLE chunks;
           ALTER TABLE chunks_v3 RENAME TO chunks;
         `);
+      } else {
+        if (!chunkCols.has("crypto_file_id")) {
+          this.db.exec(`ALTER TABLE chunks ADD COLUMN crypto_file_id TEXT;`);
+        }
+        if (!chunkCols.has("nonce_prefix")) {
+          this.db.exec(`ALTER TABLE chunks ADD COLUMN nonce_prefix TEXT;`);
+        }
+        if (!chunkCols.has("crypto_chunk_index")) {
+          this.db.exec(`ALTER TABLE chunks ADD COLUMN crypto_chunk_index INTEGER;`);
+        }
+        if (!chunkCols.has("crypto_byte_offset")) {
+          this.db.exec(`ALTER TABLE chunks ADD COLUMN crypto_byte_offset INTEGER;`);
+        }
+        if (!chunkCols.has("crypto_is_final")) {
+          this.db.exec(`ALTER TABLE chunks ADD COLUMN crypto_is_final INTEGER;`);
+        }
       }
 
       if (!lockCols.has("canonical_key")) {
@@ -1243,6 +1430,7 @@ export class VaultDb {
     totalChunks?: number;
     noncePrefix?: string | null;
     activeGeneration?: number;
+    etag?: string | null;
     status?: NodeStatus;
   }): NodeRecord {
     const id = input.id ?? crypto.randomUUID();
@@ -1251,8 +1439,8 @@ export class VaultDb {
       .prepare(
         `INSERT INTO nodes (
           id, owner_id, parent_id, name, type, mime_type, size,
-          chunk_size, total_chunks, nonce_prefix, active_generation, status, trashed_at, trash_batch_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`
+          chunk_size, total_chunks, nonce_prefix, active_generation, etag, status, trashed_at, trash_batch_id, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`
       )
       .run(
         id,
@@ -1266,6 +1454,7 @@ export class VaultDb {
         input.totalChunks ?? 0,
         input.noncePrefix ?? null,
         input.activeGeneration ?? 1,
+        input.etag ?? null,
         input.status ?? "ready",
         now,
         now
@@ -1410,6 +1599,34 @@ export class VaultDb {
     return rows.map(toNodeRecord);
   }
 
+  listActiveFilesUnderFolder(
+    ownerId: string,
+    rootFolderId: string
+  ): Array<{ key: string; node: NodeRecord }> {
+    const rows = this.db
+      .prepare(
+        `WITH RECURSIVE tree AS (
+           SELECT n.*, n.name AS rel_key
+           FROM nodes n
+           WHERE n.owner_id = ? AND n.parent_id = ? AND n.trashed_at IS NULL AND n.status = 'ready'
+           UNION ALL
+           SELECT c.*, t.rel_key || '/' || c.name AS rel_key
+           FROM nodes c
+           INNER JOIN tree t ON c.parent_id = t.id
+           WHERE t.type = 'folder' AND c.owner_id = ? AND c.trashed_at IS NULL AND c.status = 'ready'
+         )
+         SELECT * FROM tree WHERE type = 'file'`
+      )
+      .all(ownerId, rootFolderId, ownerId) as unknown as Array<Record<string, unknown>>;
+
+    return rows
+      .map((r) => ({
+        key: String(r.rel_key),
+        node: toNodeRecord(r),
+      }))
+      .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  }
+
   finalizeFileNode(
     nodeId: string,
     update: {
@@ -1420,6 +1637,7 @@ export class VaultDb {
       noncePrefix?: string;
       activeGeneration?: number;
       cryptoFileId?: string | null;
+      etag?: string | null;
     }
   ): NodeRecord | null {
     const existing = this.getNode(nodeId);
@@ -1427,11 +1645,12 @@ export class VaultDb {
     const now = new Date().toISOString();
     const nextCryptoFileId =
       update.cryptoFileId !== undefined ? update.cryptoFileId : existing.cryptoFileId;
+    const nextEtag = update.etag !== undefined ? update.etag : existing.etag;
     this.db
       .prepare(
         `UPDATE nodes
          SET size = ?, chunk_size = ?, total_chunks = ?, mime_type = ?,
-             nonce_prefix = ?, active_generation = ?, crypto_file_id = ?, status = 'ready', updated_at = ?
+             nonce_prefix = ?, active_generation = ?, crypto_file_id = ?, etag = ?, status = 'ready', updated_at = ?
          WHERE id = ?`
       )
       .run(
@@ -1442,6 +1661,7 @@ export class VaultDb {
         update.noncePrefix ?? existing.noncePrefix,
         update.activeGeneration ?? existing.activeGeneration,
         nextCryptoFileId,
+        nextEtag,
         now,
         nodeId
       );
@@ -1484,9 +1704,17 @@ export class VaultDb {
 
   updateStagingFileMetadata(
     nodeId: string,
-    update: { size: number; chunkSize: number; totalChunks: number }
+    update: { size: number; chunkSize: number; totalChunks: number; etag?: string | null }
   ): void {
     const now = new Date().toISOString();
+    if (update.etag !== undefined) {
+      this.db
+        .prepare(
+          `UPDATE nodes SET size = ?, chunk_size = ?, total_chunks = ?, etag = ?, updated_at = ? WHERE id = ?`
+        )
+        .run(update.size, update.chunkSize, update.totalChunks, update.etag, now, nodeId);
+      return;
+    }
     this.db
       .prepare(
         `UPDATE nodes SET size = ?, chunk_size = ?, total_chunks = ?, updated_at = ? WHERE id = ?`
@@ -1578,13 +1806,15 @@ export class VaultDb {
   }
 
   listOrphanUploadingNodes(olderThanIso: string): NodeRecord[] {
-    // Only top-level uploading roots so deleting cascades cleanly
+    // Only top-level uploading roots so deleting cascades cleanly; exclude active S3 multipart part staging nodes
     const rows = this.db
       .prepare(
         `SELECT n.* FROM nodes n
          LEFT JOIN nodes p ON n.parent_id = p.id
+         LEFT JOIN s3_multipart_parts smp ON smp.staging_node_id = n.id
          WHERE n.status = 'uploading' AND n.updated_at <= ?
-           AND (n.parent_id IS NULL OR p.status != 'uploading')`
+           AND (n.parent_id IS NULL OR p.status != 'uploading')
+           AND smp.staging_node_id IS NULL`
       )
       .all(olderThanIso) as unknown as Array<Record<string, unknown>>;
     return rows.map(toNodeRecord);
@@ -1619,14 +1849,26 @@ export class VaultDb {
     ciphertextSize: number;
     cdnUrl: string | null;
     cdnExpiresAt: number | null;
+    cryptoFileId?: string | null;
+    noncePrefix?: string | null;
+    cryptoChunkIndex?: number | null;
+    cryptoByteOffset?: number | null;
+    cryptoIsFinal?: boolean | null;
   }): void {
     const urlEnc = encryptSecret(this.masterKey, input.webhookUrl, CHUNK_WEBHOOK_SECRET_CTX);
+    const cryptoIsFinalInt =
+      input.cryptoIsFinal === null || input.cryptoIsFinal === undefined
+        ? null
+        : input.cryptoIsFinal
+          ? 1
+          : 0;
     this.db
       .prepare(
         `INSERT INTO chunks (
           node_id, generation, chunk_index, byte_offset, message_id, webhook_id, webhook_url_enc,
-          plaintext_size, ciphertext_size, cdn_url, cdn_expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          plaintext_size, ciphertext_size, cdn_url, cdn_expires_at,
+          crypto_file_id, nonce_prefix, crypto_chunk_index, crypto_byte_offset, crypto_is_final
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(node_id, generation, chunk_index) DO UPDATE SET
           byte_offset = excluded.byte_offset,
           message_id = excluded.message_id,
@@ -1635,7 +1877,12 @@ export class VaultDb {
           plaintext_size = excluded.plaintext_size,
           ciphertext_size = excluded.ciphertext_size,
           cdn_url = excluded.cdn_url,
-          cdn_expires_at = excluded.cdn_expires_at`
+          cdn_expires_at = excluded.cdn_expires_at,
+          crypto_file_id = excluded.crypto_file_id,
+          nonce_prefix = excluded.nonce_prefix,
+          crypto_chunk_index = excluded.crypto_chunk_index,
+          crypto_byte_offset = excluded.crypto_byte_offset,
+          crypto_is_final = excluded.crypto_is_final`
       )
       .run(
         input.nodeId,
@@ -1648,7 +1895,12 @@ export class VaultDb {
         input.plaintextSize,
         input.ciphertextSize,
         input.cdnUrl,
-        input.cdnExpiresAt
+        input.cdnExpiresAt,
+        input.cryptoFileId ?? null,
+        input.noncePrefix ?? null,
+        input.cryptoChunkIndex ?? null,
+        input.cryptoByteOffset ?? null,
+        cryptoIsFinalInt
       );
   }
 
@@ -1788,7 +2040,7 @@ export class VaultDb {
         `SELECT * FROM chunks
          WHERE node_id = ? AND generation = ?
            AND byte_offset >= ? AND byte_offset <= ?
-         ORDER BY byte_offset ASC`
+         ORDER BY byte_offset ASC, chunk_index ASC`
       )
       .all(nodeId, generation, Number(firstRow.byte_offset), rangeEndInclusive) as unknown as Array<
       Record<string, unknown>
@@ -2350,6 +2602,308 @@ export class VaultDb {
     this.db
       .prepare(`DELETE FROM webdav_properties WHERE node_id = ? AND namespace = ? AND name = ?`)
       .run(nodeId, namespace, name);
+  }
+
+  // --- S3 Access Keys ---
+  createS3AccessKey(input: {
+    userId: string;
+    label: string;
+    scope: S3AccessKeyScope;
+    allowedBuckets?: string[] | null;
+  }): CreateS3AccessKeyResponse {
+    const id = crypto.randomUUID();
+    const accessKeyId = `DVAK${crypto.randomBytes(8).toString("hex").toUpperCase()}`;
+    const secretAccessKey = crypto.randomBytes(32).toString("base64url");
+    const secretAccessKeyEnc = encryptSecret(this.masterKey, secretAccessKey, S3_SECRET_KEY_CTX);
+    const normalizedBuckets =
+      input.allowedBuckets === undefined || input.allowedBuckets === null
+        ? null
+        : Array.from(new Set(input.allowedBuckets.map((b) => b.trim()).filter((b) => b.length > 0)));
+    const allowedBucketsJson = normalizedBuckets === null ? null : JSON.stringify(normalizedBuckets);
+    const now = new Date().toISOString();
+    const label = input.label.trim();
+
+    this.db
+      .prepare(
+        `INSERT INTO s3_access_keys (
+          id, user_id, label, access_key_id, secret_access_key_enc, scope, allowed_buckets_json, last_used_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`
+      )
+      .run(id, input.userId, label, accessKeyId, secretAccessKeyEnc, input.scope, allowedBucketsJson, now);
+
+    return {
+      accessKey: {
+        id,
+        label,
+        accessKeyId,
+        scope: input.scope,
+        allowedBuckets: normalizedBuckets,
+        lastUsedAt: null,
+        createdAt: now,
+      },
+      secretAccessKey,
+    };
+  }
+
+  listS3AccessKeysForUser(userId: string): S3AccessKeyDto[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM s3_access_keys WHERE user_id = ? ORDER BY created_at DESC`)
+      .all(userId) as unknown as Array<Record<string, unknown>>;
+    return rows.map((r) => toS3AccessKeyDto(toS3AccessKeyRecord(r)));
+  }
+
+  getS3AccessKeyByAccessKeyId(accessKeyId: string): S3AccessKeyRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM s3_access_keys WHERE access_key_id = ?`)
+      .get(accessKeyId) as Record<string, unknown> | undefined;
+    return row ? toS3AccessKeyRecord(row) : null;
+  }
+
+  decryptS3AccessKeySecret(record: S3AccessKeyRecord): string {
+    return decryptSecret(this.masterKey, record.secretAccessKeyEnc, S3_SECRET_KEY_CTX);
+  }
+
+  updateS3AccessKey(
+    userId: string,
+    id: string,
+    patch: {
+      label?: string;
+      scope?: S3AccessKeyScope;
+      allowedBuckets?: string[] | null;
+    }
+  ): S3AccessKeyDto | null {
+    const row = this.db
+      .prepare(`SELECT * FROM s3_access_keys WHERE id = ? AND user_id = ?`)
+      .get(id, userId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const existing = toS3AccessKeyRecord(row);
+    const nextLabel = patch.label !== undefined ? patch.label.trim() : existing.label;
+    const nextScope = patch.scope !== undefined ? patch.scope : existing.scope;
+    let nextBuckets: string[] | null = existing.allowedBuckets;
+    if (patch.allowedBuckets !== undefined) {
+      nextBuckets =
+        patch.allowedBuckets === null
+          ? null
+          : Array.from(
+              new Set(patch.allowedBuckets.map((b) => b.trim()).filter((b) => b.length > 0))
+            );
+    }
+    const nextBucketsJson = nextBuckets === null ? null : JSON.stringify(nextBuckets);
+    this.db
+      .prepare(
+        `UPDATE s3_access_keys SET label = ?, scope = ?, allowed_buckets_json = ? WHERE id = ? AND user_id = ?`
+      )
+      .run(nextLabel, nextScope, nextBucketsJson, id, userId);
+
+    const updated = this.db
+      .prepare(`SELECT * FROM s3_access_keys WHERE id = ? AND user_id = ?`)
+      .get(id, userId) as Record<string, unknown> | undefined;
+    return updated ? toS3AccessKeyDto(toS3AccessKeyRecord(updated)) : null;
+  }
+
+  revokeS3AccessKey(userId: string, id: string): boolean {
+    const res = this.db
+      .prepare(`DELETE FROM s3_access_keys WHERE id = ? AND user_id = ?`)
+      .run(id, userId);
+    return Number(res.changes) > 0;
+  }
+
+  touchS3AccessKey(id: string): void {
+    this.db
+      .prepare(`UPDATE s3_access_keys SET last_used_at = ? WHERE id = ?`)
+      .run(new Date().toISOString(), id);
+  }
+
+  // --- S3 Multipart Uploads ---
+  createS3MultipartUpload(input: {
+    id?: string;
+    userId: string;
+    bucketName: string;
+    objectKey: string;
+    mimeType?: string;
+  }): S3MultipartUploadRecord {
+    const id = input.id ?? crypto.randomUUID();
+    const now = new Date().toISOString();
+    const mimeType = input.mimeType?.trim() || "application/octet-stream";
+    this.db
+      .prepare(
+        `INSERT INTO s3_multipart_uploads (
+          id, user_id, bucket_name, object_key, mime_type, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(id, input.userId, input.bucketName, input.objectKey, mimeType, now, now);
+    return this.getS3MultipartUpload(id)!;
+  }
+
+  getS3MultipartUpload(id: string): S3MultipartUploadRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM s3_multipart_uploads WHERE id = ?`)
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? toS3MultipartUploadRecord(row) : null;
+  }
+
+  listS3MultipartUploads(
+    userId: string,
+    bucketName: string,
+    prefix?: string
+  ): S3MultipartUploadRecord[] {
+    const rows = (
+      prefix && prefix.length > 0
+        ? this.db
+            .prepare(
+              `SELECT * FROM s3_multipart_uploads
+               WHERE user_id = ? AND bucket_name = ? AND substr(object_key, 1, length(?)) = ?
+               ORDER BY object_key ASC, created_at ASC`
+            )
+            .all(userId, bucketName, prefix, prefix)
+        : this.db
+            .prepare(
+              `SELECT * FROM s3_multipart_uploads
+               WHERE user_id = ? AND bucket_name = ?
+               ORDER BY object_key ASC, created_at ASC`
+            )
+            .all(userId, bucketName)
+    ) as unknown as Array<Record<string, unknown>>;
+    return rows.map(toS3MultipartUploadRecord);
+  }
+
+  upsertS3MultipartPartInTx(input: {
+    uploadId: string;
+    partNumber: number;
+    stagingNodeId: string;
+    size: number;
+    etagMd5: string;
+  }): S3MultipartPartRecord {
+    const existing = this.db
+      .prepare(`SELECT staging_node_id FROM s3_multipart_parts WHERE upload_id = ? AND part_number = ?`)
+      .get(input.uploadId, input.partNumber) as { staging_node_id: string } | undefined;
+
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO s3_multipart_parts (
+          upload_id, part_number, staging_node_id, size, etag_md5, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(upload_id, part_number) DO UPDATE SET
+          staging_node_id = excluded.staging_node_id,
+          size = excluded.size,
+          etag_md5 = excluded.etag_md5,
+          created_at = excluded.created_at`
+      )
+      .run(input.uploadId, input.partNumber, input.stagingNodeId, input.size, input.etagMd5, now);
+
+    if (existing && existing.staging_node_id !== input.stagingNodeId) {
+      this.enqueueSubtreeChunksForDelete(existing.staging_node_id);
+      this.deleteNodeRow(existing.staging_node_id);
+    }
+
+    this.db
+      .prepare(`UPDATE s3_multipart_uploads SET updated_at = ? WHERE id = ?`)
+      .run(now, input.uploadId);
+
+    const row = this.db
+      .prepare(`SELECT * FROM s3_multipart_parts WHERE upload_id = ? AND part_number = ?`)
+      .get(input.uploadId, input.partNumber) as Record<string, unknown>;
+    return toS3MultipartPartRecord(row);
+  }
+
+  upsertS3MultipartPart(input: {
+    uploadId: string;
+    partNumber: number;
+    stagingNodeId: string;
+    size: number;
+    etagMd5: string;
+  }): S3MultipartPartRecord {
+    return this.transaction(() => this.upsertS3MultipartPartInTx(input));
+  }
+
+  listS3MultipartParts(uploadId: string): S3MultipartPartRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM s3_multipart_parts WHERE upload_id = ? ORDER BY part_number ASC`)
+      .all(uploadId) as unknown as Array<Record<string, unknown>>;
+    return rows.map(toS3MultipartPartRecord);
+  }
+
+  deleteS3MultipartUploadRow(uploadId: string): boolean {
+    const res = this.db.prepare(`DELETE FROM s3_multipart_uploads WHERE id = ?`).run(uploadId);
+    return Number(res.changes) > 0;
+  }
+
+  listExpiredS3MultipartUploads(cutoffIso: string): S3MultipartUploadRecord[] {
+    const rows = this.db
+      .prepare(`SELECT * FROM s3_multipart_uploads WHERE updated_at <= ? ORDER BY updated_at ASC`)
+      .all(cutoffIso) as unknown as Array<Record<string, unknown>>;
+    return rows.map(toS3MultipartUploadRecord);
+  }
+
+  /**
+   * Zero-reupload S3 Multipart completion primitive:
+   * Copies each staged part's chunk rows onto (targetNodeId, targetGeneration) with contiguous
+   * global chunk_index and byte_offset while preserving per-chunk DV3 crypto parameters
+   * (crypto_file_id, nonce_prefix, crypto_chunk_index, crypto_byte_offset, crypto_is_final),
+   * then deletes the staging node rows WITHOUT enqueuing their reassigned Discord messages for delete.
+   */
+  reassignMultipartPartsToNodeInTx(
+    targetNodeId: string,
+    targetGeneration: number,
+    parts: Array<{
+      stagingNodeId: string;
+      stagingNoncePrefix: string;
+      stagingCryptoFileId: string;
+    }>
+  ): { totalChunks: number; totalSize: number } {
+    let globalChunkIndex = 0;
+    let globalByteOffset = 0;
+
+    const insertChunkStmt = this.db.prepare(
+      `INSERT INTO chunks (
+        node_id, generation, chunk_index, byte_offset, message_id, webhook_id, webhook_url_enc,
+        plaintext_size, ciphertext_size, cdn_url, cdn_expires_at,
+        crypto_file_id, nonce_prefix, crypto_chunk_index, crypto_byte_offset, crypto_is_final
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    for (const part of parts) {
+      const partChunks = this.listChunks(part.stagingNodeId, 1);
+      for (let i = 0; i < partChunks.length; i++) {
+        const c = partChunks[i]!;
+        const isPartFinal =
+          c.cryptoIsFinal !== null ? c.cryptoIsFinal : i === partChunks.length - 1;
+        const effCryptoFileId = c.cryptoFileId ?? part.stagingCryptoFileId;
+        const effNoncePrefix = c.noncePrefix ?? part.stagingNoncePrefix;
+        const effCryptoChunkIndex = c.cryptoChunkIndex ?? c.chunkIndex;
+        const effCryptoByteOffset = c.cryptoByteOffset ?? c.byteOffset;
+
+        insertChunkStmt.run(
+          targetNodeId,
+          targetGeneration,
+          globalChunkIndex,
+          globalByteOffset,
+          c.messageId,
+          c.webhookId,
+          c.webhookUrlEnc,
+          c.plaintextSize,
+          c.ciphertextSize,
+          c.cdnUrl,
+          c.cdnExpiresAt,
+          effCryptoFileId,
+          effNoncePrefix,
+          effCryptoChunkIndex,
+          effCryptoByteOffset,
+          isPartFinal ? 1 : 0
+        );
+
+        globalChunkIndex += 1;
+        globalByteOffset += c.plaintextSize;
+      }
+
+      this.deleteNodeRow(part.stagingNodeId);
+    }
+
+    return {
+      totalChunks: globalChunkIndex,
+      totalSize: globalByteOffset,
+    };
   }
 
   // --- Audit Logs ---

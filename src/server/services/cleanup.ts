@@ -1,6 +1,7 @@
 import type { CleanupResult } from "../../shared/types.js";
 import type { VaultDb } from "../db.js";
 import type { FsService } from "./fs.js";
+import { S3MultipartService } from "./s3Multipart.js";
 import type { StorageService } from "./storage.js";
 
 export class CleanupService {
@@ -21,6 +22,7 @@ export class CleanupService {
       return {
         purgedOrphans: 0,
         purgedTrashed: 0,
+        purgedS3MultipartUploads: 0,
         deletedDiscordMessages: 0,
         failedDiscordMessages: 0,
       };
@@ -56,21 +58,32 @@ export class CleanupService {
         failedDiscordMessages += res.failedMessages;
       }
 
+      const s3Multipart = new S3MultipartService(this.db, this.fs, this.storage);
+      const s3Purge = await s3Multipart.purgeExpiredUploads(orphanCutoff);
+      deletedDiscordMessages += s3Purge.deletedMessages;
+      failedDiscordMessages += s3Purge.failedMessages;
+
       // Retry any previously failed remote Discord deletions persisted in pending_discord_deletes
       const retried = await this.storage.drainPendingDiscordDeletes();
       deletedDiscordMessages += retried.deleted;
       failedDiscordMessages += retried.failed;
 
-      if (orphans.length > 0 || expiredTrashed.length > 0 || retried.deleted > 0) {
+      if (
+        orphans.length > 0 ||
+        expiredTrashed.length > 0 ||
+        s3Purge.purgedUploads > 0 ||
+        retried.deleted > 0
+      ) {
         this.db.addAuditLog({
           action: "system.cleanup",
-          detail: `purgedOrphans=${orphans.length}, purgedTrashed=${expiredTrashed.length}, deletedDiscord=${deletedDiscordMessages}, failedDiscord=${failedDiscordMessages}`,
+          detail: `purgedOrphans=${orphans.length}, purgedTrashed=${expiredTrashed.length}, purgedS3MultipartUploads=${s3Purge.purgedUploads}, deletedDiscord=${deletedDiscordMessages}, failedDiscord=${failedDiscordMessages}`,
         });
       }
 
       return {
         purgedOrphans: orphans.length,
         purgedTrashed: expiredTrashed.length,
+        purgedS3MultipartUploads: s3Purge.purgedUploads,
         deletedDiscordMessages,
         failedDiscordMessages,
       };
