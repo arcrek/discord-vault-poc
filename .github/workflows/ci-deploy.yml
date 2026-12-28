@@ -146,8 +146,11 @@ jobs:
             exit 1
           fi
 
-          # Verify reverse proxy routing for data.datnd.io.vn
-          curl -fsS -H "Host: data.datnd.io.vn" http://127.0.0.1/api/health | grep -q '"ok":true'
+          # Verify reverse proxy routing for data.datnd.io.vn (handles HTTP or HTTP->HTTPS 301)
+          curl -fsSL \
+            --resolve data.datnd.io.vn:80:127.0.0.1 \
+            --resolve data.datnd.io.vn:443:127.0.0.1 \
+            http://data.datnd.io.vn/api/health | grep -q '"ok":true'
 
           # Prune old releases, keeping the 3 most recent
           ls -1dt "${BASE_DIR}"/releases/* 2>/dev/null | tail -n +4 | while read -r old_rel; do
