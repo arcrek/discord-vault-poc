@@ -4,6 +4,29 @@ export type NodeStatus = "uploading" | "ready";
 export type SharePermission = "read" | "write";
 export type EffectivePermission = "owner" | "write" | "read";
 export type AppPasswordScope = "read" | "write";
+export type S3AccessKeyScope = "read" | "write";
+
+export interface S3AccessKeyDto {
+  id: string;
+  label: string;
+  accessKeyId: string;
+  scope: S3AccessKeyScope;
+  allowedBuckets: string[] | null;
+  lastUsedAt: string | null;
+  createdAt: string;
+}
+
+export interface CreateS3AccessKeyResponse {
+  accessKey: S3AccessKeyDto;
+  secretAccessKey: string;
+}
+
+export interface S3ConfigInfo {
+  enabled: boolean;
+  host: string | null;
+  region: string;
+  pathPrefix: string | null;
+}
 
 export interface UserPublic {
   id: string;
@@ -180,6 +203,7 @@ export interface AdminStatsResponse {
 export interface CleanupResult {
   purgedOrphans: number;
   purgedTrashed: number;
+  purgedS3MultipartUploads?: number;
   deletedDiscordMessages: number;
   failedDiscordMessages: number;
 }

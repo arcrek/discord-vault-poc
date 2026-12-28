@@ -20,6 +20,8 @@ export const DEFAULT_SESSION_TTL_DAYS = 7;
 export const DEFAULT_TRASH_RETENTION_DAYS = 30;
 export const DEFAULT_ORPHAN_UPLOAD_HOURS = 6;
 export const DEFAULT_CLEANUP_INTERVAL_MS = 15 * 60 * 1000;
+export const DEFAULT_S3_REGION = "us-east-1";
+export const DEFAULT_S3_PATH_PREFIX = "/s3";
 
 export interface ServerConfig {
   port: number;
@@ -39,6 +41,9 @@ export interface ServerConfig {
   cookieSecure: "auto" | "true" | "false";
   adminUsername: string | null;
   adminPassword: string | null;
+  s3Host?: string | null;
+  s3Region?: string;
+  s3PathPrefix?: string | null;
 }
 
 export interface LoadConfigOptions {
@@ -102,9 +107,100 @@ function parseStrictInt(raw: string, name: string): number {
   return value;
 }
 
+function parseS3Host(raw: string | undefined): string | null {
+  if (!raw) {
+    return null;
+  }
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) {
+    return null;
+  }
+  if (
+    trimmed.includes("://") ||
+    trimmed.includes("/") ||
+    trimmed.includes("?") ||
+    trimmed.includes("#") ||
+    trimmed.includes("@") ||
+    /\s/.test(trimmed)
+  ) {
+    throw new Error("Invalid S3_HOST: must be a bare hostname with optional :port (no scheme or path)");
+  }
+  const colonIdx = trimmed.indexOf(":");
+  let hostname = trimmed;
+  if (colonIdx !== -1) {
+    if (trimmed.indexOf(":", colonIdx + 1) !== -1) {
+      throw new Error("Invalid S3_HOST: invalid host:port format");
+    }
+    hostname = trimmed.slice(0, colonIdx);
+    const portStr = trimmed.slice(colonIdx + 1);
+    if (!/^\d+$/.test(portStr)) {
+      throw new Error("Invalid S3_HOST: invalid port");
+    }
+    const portNum = Number.parseInt(portStr, 10);
+    if (!Number.isSafeInteger(portNum) || portNum < 1 || portNum > 65535) {
+      throw new Error("Invalid S3_HOST: port must be between 1 and 65535");
+    }
+  }
+  if (
+    !hostname ||
+    hostname.startsWith(".") ||
+    hostname.endsWith(".") ||
+    hostname.startsWith("-") ||
+    hostname.endsWith("-") ||
+    hostname.includes("..") ||
+    !/^[a-z0-9.-]+$/.test(hostname)
+  ) {
+    throw new Error("Invalid S3_HOST: invalid hostname");
+  }
+  return trimmed;
+}
+
+function parseS3Region(raw: string | undefined): string {
+  const trimmed = raw?.trim().toLowerCase() ?? "";
+  const region = trimmed === "" ? DEFAULT_S3_REGION : trimmed;
+  if (!/^[a-z0-9-]+$/.test(region)) {
+    throw new Error("Invalid S3_REGION: must match /^[a-z0-9-]+$/");
+  }
+  return region;
+}
+
+function parseS3PathPrefix(raw: string | undefined): string | null {
+  if (raw === undefined) {
+    return DEFAULT_S3_PATH_PREFIX;
+  }
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (trimmed === "" || lower === "none" || lower === "false") {
+    return null;
+  }
+  if (/\s/.test(trimmed) || trimmed.includes("?") || trimmed.includes("#")) {
+    throw new Error("Invalid S3_PATH_PREFIX");
+  }
+  let normalized = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  normalized = normalized.replace(/\/+$/, "");
+  if (normalized === "" || normalized === "/") {
+    throw new Error("Invalid S3_PATH_PREFIX: cannot be '/'");
+  }
+  if (normalized.includes("//")) {
+    throw new Error("Invalid S3_PATH_PREFIX: cannot contain empty segments");
+  }
+  const lowerNorm = normalized.toLowerCase();
+  for (const reserved of ["/api", "/dav", "/s"]) {
+    if (lowerNorm === reserved || lowerNorm.startsWith(`${reserved}/`)) {
+      throw new Error(`Invalid S3_PATH_PREFIX: conflicts with reserved route '${reserved}'`);
+    }
+  }
+  return normalized;
+}
+
 export function loadConfig(
   options: LoadConfigOptions = {}
-): ServerConfig & { uploadMaxConcurrentChunks: number } {
+): ServerConfig & {
+  uploadMaxConcurrentChunks: number;
+  s3Host: string | null;
+  s3Region: string;
+  s3PathPrefix: string | null;
+} {
   const cwd = options.cwd ?? process.cwd();
   const sourceEnv = options.env ?? process.env;
   const dotEnv = readDotEnvFile(cwd);
@@ -214,6 +310,10 @@ export function loadConfig(
   const adminUsername = merged.ADMIN_USERNAME?.trim() || null;
   const adminPassword = merged.ADMIN_PASSWORD?.trim() || null;
 
+  const s3Host = parseS3Host(merged.S3_HOST);
+  const s3Region = parseS3Region(merged.S3_REGION);
+  const s3PathPrefix = parseS3PathPrefix(merged.S3_PATH_PREFIX);
+
   return {
     port,
     host,
@@ -232,5 +332,8 @@ export function loadConfig(
     cookieSecure,
     adminUsername,
     adminPassword,
+    s3Host,
+    s3Region,
+    s3PathPrefix,
   };
 }
