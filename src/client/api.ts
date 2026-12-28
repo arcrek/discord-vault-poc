@@ -8,6 +8,7 @@ import type {
   CleanupResult,
   CompleteUploadSessionResponse,
   CreateAppPasswordResponse,
+  CreateS3AccessKeyResponse,
   FolderTreeItem,
   InitUploadSessionRequest,
   InitUploadSessionResponse,
@@ -16,6 +17,9 @@ import type {
   NodeDto,
   PublicLinkDto,
   PublicLinkInfoResponse,
+  S3AccessKeyDto,
+  S3AccessKeyScope,
+  S3ConfigInfo,
   SharePermission,
   UploadChunkPlanItem,
   UploadChunkResponse,
@@ -133,6 +137,46 @@ export function createWebDavPassword(
 
 export function revokeWebDavPassword(id: string): Promise<{ ok: true }> {
   return requestJson(`/api/account/webdav-passwords/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+// --- S3 Access Keys ---
+export function getS3ConfigInfo(): Promise<S3ConfigInfo> {
+  return requestJson("/api/account/s3-config");
+}
+
+export function listS3AccessKeys(): Promise<{ accessKeys: S3AccessKeyDto[] }> {
+  return requestJson("/api/account/s3-keys");
+}
+
+export function createS3AccessKey(payload: {
+  label: string;
+  scope: S3AccessKeyScope;
+  allowedBuckets: string[] | null;
+}): Promise<CreateS3AccessKeyResponse> {
+  return requestJson("/api/account/s3-keys", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updateS3AccessKey(
+  id: string,
+  patch: {
+    label?: string;
+    scope?: S3AccessKeyScope;
+    allowedBuckets?: string[] | null;
+  }
+): Promise<{ accessKey: S3AccessKeyDto }> {
+  return requestJson(`/api/account/s3-keys/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+}
+
+export function revokeS3AccessKey(id: string): Promise<{ ok: boolean }> {
+  return requestJson(`/api/account/s3-keys/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
 }
