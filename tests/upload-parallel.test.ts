@@ -3173,6 +3173,41 @@ describe("Server Review Regression Suite: Strict Caps, Cooldowns, Transport Hard
     expect(zeroRes.messageId).toBe("msg-zero-delay");
     expect(zeroDelaySleeps).toEqual([0, 0]);
 
+    // Fractional maxRetries: 0.5 normalizes to 1 (allows 1 retry) and uploadTimeoutMs: 0 preserves immediate 0ms timeout
+    let fracAttempt = 0;
+    const fracRetriesClient = new DiscordClient({
+      maxRetries: 0.5,
+      maxRetryDelayMs: 0,
+      sleepImpl: async () => {},
+      fetchImpl: async () => {
+        fracAttempt += 1;
+        if (fracAttempt === 1) {
+          return new Response("{}", { status: 429, headers: { "Retry-After": "1" } });
+        }
+        return new Response(
+          JSON.stringify({
+            id: "msg-frac-retry",
+            attachments: [{ url: "https://cdn.discordapp.com/attachments/1/msg-frac-retry/x.enc" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      },
+    });
+    expect(fracRetriesClient.getMaxRetries()).toBe(1);
+    const fracRes = await fracRetriesClient.uploadChunk(WEBHOOK_1, Buffer.from("f"), "f.enc");
+    expect(fracRes.messageId).toBe("msg-frac-retry");
+
+    const zeroTimeoutClient = new DiscordClient({
+      uploadTimeoutMs: 0,
+      fetchImpl: async () => {
+        await new Promise((r) => setTimeout(r, 20));
+        return new Response("{}", { status: 200 });
+      },
+    });
+    await expect(
+      zeroTimeoutClient.uploadChunkSingleAttempt(WEBHOOK_1, Buffer.from("t"), "t.enc")
+    ).rejects.toThrow(/timed out after 0ms/);
+
     // 3. Stalled 429 with ONLY X-RateLimit-Reset-After: 5 immediately sets per-webhook cooldown & maxRetryDelayMs=0 does not 1ms-poll scheduler
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dv-round4-edge-"));
     const db = new VaultDb(path.join(tmpDir, "vault.sqlite"), parseMasterKey(TEST_MASTER_KEY_HEX));

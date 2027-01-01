@@ -292,11 +292,13 @@ export class StorageService {
         sleepImpl: (ms, sig) => this.discord.sleep(ms, sig),
         maxWaitChunkMs: maxRetryDelayMs > 0 ? maxRetryDelayMs : undefined,
       });
+      let rateLimitHeadersPublished = false;
+      let published429DelayMs: number | null = null;
+      let published429IsGlobal = false;
       try {
         if (signal?.aborted) {
           throw createAbortError(signal);
         }
-        let rateLimitHeadersPublished = false;
         const uploaded = await this.discord.uploadChunkSingleAttempt(
           lease.url,
           ciphertext,
@@ -312,6 +314,10 @@ export class StorageService {
                 (isRateLimitResponse || retryAfterHeaderMs !== null || info.isGlobal)
               ) {
                 this.webhookScheduler.reportRateLimit(lease.url, headerDelayMs, info.isGlobal);
+                if (isRateLimitResponse) {
+                  published429DelayMs = Math.max(published429DelayMs ?? 0, headerDelayMs);
+                  published429IsGlobal = published429IsGlobal || info.isGlobal;
+                }
               }
             },
             onLateUploadedMessage: (lateUploaded) => {
@@ -348,7 +354,13 @@ export class StorageService {
             err.retryAfterMs >= 0
               ? err.retryAfterMs
               : fallbackDelayMs;
-          this.webhookScheduler.reportRateLimit(lease.url, retryMs, err.isGlobal);
+          const needsReport =
+            published429DelayMs === null ||
+            retryMs > published429DelayMs ||
+            (err.isGlobal && !published429IsGlobal);
+          if (needsReport) {
+            this.webhookScheduler.reportRateLimit(lease.url, retryMs, err.isGlobal);
+          }
           if (!err.isGlobal) {
             excludeUrls.add(lease.url);
           }

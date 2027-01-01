@@ -493,30 +493,24 @@ export class DiscordClient {
   private readonly useStreamingMultipart: boolean;
 
   constructor(options: DiscordClientOptions = {}) {
+    const normalizeNonNegativeOption = (value: number | undefined, fallback: number): number => {
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+        return value === 0 ? 0 : Math.max(1, Math.floor(value));
+      }
+      return fallback;
+    };
+
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.sleepImpl = options.sleepImpl ?? defaultSleep;
-    this.maxRetries =
-      typeof options.maxRetries === "number" &&
-      Number.isFinite(options.maxRetries) &&
-      options.maxRetries >= 0
-        ? Math.floor(options.maxRetries)
-        : DEFAULT_MAX_RETRIES;
-    if (
-      typeof options.maxRetryDelayMs === "number" &&
-      Number.isFinite(options.maxRetryDelayMs) &&
-      options.maxRetryDelayMs >= 0
-    ) {
-      this.maxRetryDelayMs =
-        options.maxRetryDelayMs === 0 ? 0 : Math.max(1, Math.floor(options.maxRetryDelayMs));
-    } else {
-      this.maxRetryDelayMs = DEFAULT_MAX_RETRY_DELAY_MS;
-    }
-    this.uploadTimeoutMs =
-      typeof options.uploadTimeoutMs === "number" &&
-      Number.isFinite(options.uploadTimeoutMs) &&
-      options.uploadTimeoutMs > 0
-        ? Math.max(1, Math.floor(options.uploadTimeoutMs))
-        : DEFAULT_UPLOAD_TIMEOUT_MS;
+    this.maxRetries = normalizeNonNegativeOption(options.maxRetries, DEFAULT_MAX_RETRIES);
+    this.maxRetryDelayMs = normalizeNonNegativeOption(
+      options.maxRetryDelayMs,
+      DEFAULT_MAX_RETRY_DELAY_MS
+    );
+    this.uploadTimeoutMs = normalizeNonNegativeOption(
+      options.uploadTimeoutMs,
+      DEFAULT_UPLOAD_TIMEOUT_MS
+    );
     this.useStreamingMultipart = options.useStreamingMultipart ?? options.fetchImpl === undefined;
   }
 
