@@ -3114,4 +3114,199 @@ describe("Server Review Regression Suite: Strict Caps, Cooldowns, Transport Hard
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("publishes stalled 429 with only X-RateLimit-Reset-After immediately, recovers empty-attachment orphans, prevents maxRetryDelayMs=0 spin, and parses strict UTC HTTP-dates", async () => {
+    // 1. Strict UTC HTTP-date parser: impossible dates rejected, leap day accepted, RFC 850 & UTC asctime parsed accurately
+    expect(parseRetryAfterHeaderMs("Wed, 31 Feb 2027 00:00:00 GMT")).toBeNull();
+    expect(parseRetryAfterHeaderMs("Thu, 29 Feb 2027 00:00:00 GMT")).toBeNull();
+    expect(parseRetryAfterHeaderMs("Sun, 00 Jan 2027 00:00:00 GMT")).toBeNull();
+    expect(parseRetryAfterHeaderMs("Wed, 01 Jan 2027 24:00:00 GMT")).toBeNull();
+    expect(parseRetryAfterHeaderMs("Wed, 01 Jan 2027 23:59:60 GMT")).toBeNull();
+    expect(parseRetryAfterHeaderMs("Tue, 29 Feb 2028 00:00:00 GMT")).toBe(
+      MAX_PARSED_RATE_LIMIT_DELAY_MS
+    );
+    expect(parseRetryAfterHeaderMs("Sun Nov  6 08:49:37 1994")).toBe(0);
+    expect(parseRetryAfterHeaderMs("Sunday, 06-Nov-94 08:49:37 GMT")).toBe(0);
+    // Future UTC asctime ~5 seconds ahead must parse in UTC regardless of host TZ
+    const futureUtc = new Date(Date.now() + 5_000);
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const dayStr = String(futureUtc.getUTCDate()).padStart(2, " ");
+    const hh = String(futureUtc.getUTCHours()).padStart(2, "0");
+    const mm = String(futureUtc.getUTCMinutes()).padStart(2, "0");
+    const ss = String(futureUtc.getUTCSeconds()).padStart(2, "0");
+    const futureAsctime = `${days[futureUtc.getUTCDay()]} ${months[futureUtc.getUTCMonth()]} ${dayStr} ${hh}:${mm}:${ss} ${futureUtc.getUTCFullYear()}`;
+    const parsedAsctimeMs = parseRetryAfterHeaderMs(futureAsctime);
+    expect(parsedAsctimeMs).not.toBeNull();
+    expect(parsedAsctimeMs!).toBeGreaterThanOrEqual(2_500);
+    expect(parsedAsctimeMs!).toBeLessThanOrEqual(7_500);
+
+    // 2. maxRetryDelayMs: 0 does NOT spin infinitely in uploadChunk() (both with Retry-After: 60 and without Retry-After)
+    const zeroDelaySleeps: number[] = [];
+    let zeroAttempt = 0;
+    const zeroClient = new DiscordClient({
+      maxRetryDelayMs: 0,
+      sleepImpl: async (ms) => {
+        zeroDelaySleeps.push(ms);
+      },
+      fetchImpl: async () => {
+        zeroAttempt += 1;
+        if (zeroAttempt === 1) {
+          return new Response(JSON.stringify({ retry_after: 60 }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "60" },
+          });
+        }
+        if (zeroAttempt === 2) {
+          return new Response("{}", { status: 429 });
+        }
+        return new Response(
+          JSON.stringify({
+            id: "msg-zero-delay",
+            attachments: [{ url: "https://cdn.discordapp.com/attachments/1/msg-zero-delay/x.enc" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      },
+    });
+    const zeroRes = await zeroClient.uploadChunk(WEBHOOK_1, Buffer.from("z"), "z.enc");
+    expect(zeroRes.messageId).toBe("msg-zero-delay");
+    expect(zeroDelaySleeps).toEqual([0, 0]);
+
+    // 3. Stalled 429 with ONLY X-RateLimit-Reset-After: 5 immediately sets per-webhook cooldown & maxRetryDelayMs=0 does not 1ms-poll scheduler
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dv-round4-edge-"));
+    const db = new VaultDb(path.join(tmpDir, "vault.sqlite"), parseMasterKey(TEST_MASTER_KEY_HEX));
+    try {
+      db.addWebhook("Hook 1", WEBHOOK_1, true);
+      const admin = db.createUser({
+        username: "admin",
+        passwordHash: "hash",
+        role: "admin",
+        quotaBytes: 1024 * 1024,
+      });
+
+      let fakeNow = 1_200_000;
+      const schedSleeps: number[] = [];
+      let release429Body!: () => void;
+      const body429Gate = new Promise<void>((resolve) => {
+        release429Body = resolve;
+      });
+      let reqNum = 0;
+
+      const edgeDiscord = new DiscordClient({
+        maxRetryDelayMs: 0,
+        uploadTimeoutMs: 5_000,
+        sleepImpl: async (ms, signal) => {
+          if (signal?.aborted) throw new Error("Aborted");
+          schedSleeps.push(ms);
+          fakeNow += ms;
+        },
+        fetchImpl: async () => {
+          reqNum += 1;
+          if (reqNum === 1) {
+            // Stalled 429 with ONLY X-RateLimit-Reset-After: 5
+            const res = new Response(null, {
+              status: 429,
+              headers: { "X-RateLimit-Reset-After": "5" },
+            });
+            Object.defineProperty(res, "text", {
+              value: async () => {
+                await body429Gate;
+                return "{}";
+              },
+            });
+            return res;
+          }
+          if (reqNum === 2) {
+            // Normal 200 OK with valid messageId and empty attachments -> orphan must be enqueued before throwing
+            return new Response(JSON.stringify({ id: "orphan-normal-200", attachments: [] }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          // Late 200 OK after abort with empty attachments -> orphan must be enqueued, invalid id ignored
+          const res = new Response(null, { status: 200 });
+          Object.defineProperty(res, "text", {
+            value: async () =>
+              new Promise<string>((resolve) =>
+                setTimeout(
+                  () =>
+                    resolve(
+                      JSON.stringify({
+                        id: reqNum === 3 ? "orphan-late-empty-att" : "../bad-id",
+                        attachments: [],
+                      })
+                    ),
+                  15
+                )
+              ),
+          });
+          return res;
+        },
+      });
+
+      const config: ServerConfig = {
+        port: 0,
+        host: "127.0.0.1",
+        chunkSizeBytes: 4_096,
+        minChunkSizeBytes: 2_048,
+        maxChunkSizeBytes: 4_096,
+        uploadMaxConcurrentChunks: 4,
+        uploadMaxConcurrentPerWebhook: 2,
+        dbPath: path.join(tmpDir, "vault.sqlite"),
+        masterKey: parseMasterKey(TEST_MASTER_KEY_HEX),
+        webhookUrls: [],
+        defaultQuotaBytes: 1024 * 1024,
+        sessionTtlDays: 7,
+        trashRetentionDays: 30,
+        orphanUploadHours: 6,
+        cleanupIntervalMs: 60_000,
+        cookieSecure: "false",
+        adminUsername: null,
+        adminPassword: null,
+      };
+
+      const storage = new StorageService(db, edgeDiscord, config, { nowImpl: () => fakeNow });
+
+      // Start req #1 (stalled 429 with ONLY X-RateLimit-Reset-After: 5)
+      const ac1 = new AbortController();
+      const p1 = storage.uploadCiphertextWithFailover(admin.id, Buffer.from("a"), "a.enc", ac1.signal);
+      await new Promise((r) => setTimeout(r, 15));
+      expect(storage.webhookScheduler.getCooldownRemainingMs(WEBHOOK_1)).toBe(5_000);
+      ac1.abort();
+      await expect(p1).rejects.toThrow();
+      expect(storage.webhookScheduler.getCooldownRemainingMs(WEBHOOK_1)).toBe(5_000);
+      release429Body();
+
+      // Req #2 waits a SINGLE 5000ms chunk (NOT 5000x 1ms sleeps despite maxRetryDelayMs=0!) and then fails on missing attachment while enqueuing orphan-normal-200
+      await expect(
+        storage.uploadCiphertextWithFailover(admin.id, Buffer.from("b"), "b.enc")
+      ).rejects.toThrow(/missing message id or attachment URL/);
+      expect(schedSleeps).toEqual([5_000]);
+
+      // Req #3: late 200 after abort with empty attachments enqueues orphan-late-empty-att
+      const ac3 = new AbortController();
+      const p3 = storage.uploadCiphertextWithFailover(admin.id, Buffer.from("c"), "c.enc", ac3.signal);
+      await new Promise((r) => setTimeout(r, 5));
+      ac3.abort();
+      await expect(p3).rejects.toThrow();
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Req #4: late 200 after abort with invalid message id "../bad-id" is NOT enqueued
+      const ac4 = new AbortController();
+      const p4 = storage.uploadCiphertextWithFailover(admin.id, Buffer.from("d"), "d.enc", ac4.signal);
+      await new Promise((r) => setTimeout(r, 5));
+      ac4.abort();
+      await expect(p4).rejects.toThrow();
+      await new Promise((r) => setTimeout(r, 30));
+
+      const pendingIds = db.listPendingDiscordDeletes(50).map((p) => p.messageId);
+      expect(pendingIds).toContain("orphan-normal-200");
+      expect(pendingIds).toContain("orphan-late-empty-att");
+      expect(pendingIds).not.toContain("../bad-id");
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

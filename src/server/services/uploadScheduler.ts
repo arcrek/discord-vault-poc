@@ -154,7 +154,7 @@ function defaultSchedulerSleep(ms: number, signal?: AbortSignal): Promise<void> 
   if (signal?.aborted) {
     return Promise.reject(createSchedulerAbortError(signal));
   }
-  const safeMs = Math.max(0, ms);
+  const safeMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
   return new Promise<void>((resolve, reject) => {
     const onAbort = () => {
       clearTimeout(timer);
@@ -836,10 +836,12 @@ export class WebhookScheduler {
   ): Promise<WebhookLease> {
     const { excludeUrls, signal } = options;
     const sleepImpl = options.sleepImpl ?? defaultSchedulerSleep;
-    const maxWaitChunkMs = Math.max(
-      1,
-      Math.floor(options.maxWaitChunkMs ?? DEFAULT_MAX_WAIT_CHUNK_MS)
-    );
+    const maxWaitChunkMs =
+      typeof options.maxWaitChunkMs === "number" &&
+      Number.isFinite(options.maxWaitChunkMs) &&
+      options.maxWaitChunkMs > 0
+        ? Math.max(1, Math.floor(options.maxWaitChunkMs))
+        : DEFAULT_MAX_WAIT_CHUNK_MS;
 
     while (true) {
       if (signal?.aborted) {

@@ -190,17 +190,35 @@ export class DiscordTransientError extends Error {
 }
 
 export interface UploadChunkAttemptOptions {
-  onRateLimitHeaders?: (info: DiscordRateLimitInfo, retryAfterHeaderMs: number | null) => void;
+  onRateLimitHeaders?: (
+    info: DiscordRateLimitInfo,
+    retryAfterHeaderMs: number | null,
+    isRateLimitResponse: boolean
+  ) => void;
   onLateUploadedMessage?: (uploaded: UploadedChunkResult) => void;
 }
 
 const LATE_CLEANUP_TIMEOUT_MS = 5_000;
+const HTTP_DATE_MONTHS = new Map<string, number>([
+  ["Jan", 0],
+  ["Feb", 1],
+  ["Mar", 2],
+  ["Apr", 3],
+  ["May", 4],
+  ["Jun", 5],
+  ["Jul", 6],
+  ["Aug", 7],
+  ["Sep", 8],
+  ["Oct", 9],
+  ["Nov", 10],
+  ["Dec", 11],
+]);
 const IMF_FIXDATE_REGEX =
-  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
 const RFC850_DATE_REGEX =
-  /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2} \d{2}:\d{2}:\d{2} GMT$/;
+  /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/;
 const ASCTIME_DATE_REGEX =
-  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?: \d|\d{2}) \d{2}:\d{2}:\d{2} \d{4}$/;
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ( \d|\d{2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/;
 
 export interface DiscordClientOptions {
   fetchImpl?: typeof globalThis.fetch;
@@ -252,7 +270,7 @@ function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
     return Promise.reject(createAbortError(signal));
   }
-  const safeMs = Math.max(0, ms);
+  const safeMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
   return new Promise<void>((resolve, reject) => {
     const onAbort = () => {
       clearTimeout(timer);
@@ -300,6 +318,85 @@ export function parseSecondsHeaderMs(headerValue: string | null): number | null 
   return Math.min(MAX_PARSED_RATE_LIMIT_DELAY_MS, ms);
 }
 
+function parseStrictUtcHttpDateMs(trimmed: string, nowMs: number): number | null {
+  let year: number;
+  let monthName: string;
+  let day: number;
+  let hour: number;
+  let minute: number;
+  let second: number;
+
+  const imf = IMF_FIXDATE_REGEX.exec(trimmed);
+  if (imf) {
+    day = Number.parseInt(imf[1]!, 10);
+    monthName = imf[2]!;
+    year = Number.parseInt(imf[3]!, 10);
+    hour = Number.parseInt(imf[4]!, 10);
+    minute = Number.parseInt(imf[5]!, 10);
+    second = Number.parseInt(imf[6]!, 10);
+  } else {
+    const rfc850 = RFC850_DATE_REGEX.exec(trimmed);
+    if (rfc850) {
+      day = Number.parseInt(rfc850[1]!, 10);
+      monthName = rfc850[2]!;
+      const yy = Number.parseInt(rfc850[3]!, 10);
+      const currentYear = new Date(nowMs).getUTCFullYear();
+      year = Math.floor(currentYear / 100) * 100 + yy;
+      if (year > currentYear + 50) {
+        year -= 100;
+      } else if (year <= currentYear - 50) {
+        year += 100;
+      }
+      hour = Number.parseInt(rfc850[4]!, 10);
+      minute = Number.parseInt(rfc850[5]!, 10);
+      second = Number.parseInt(rfc850[6]!, 10);
+    } else {
+      const asctime = ASCTIME_DATE_REGEX.exec(trimmed);
+      if (!asctime) {
+        return null;
+      }
+      monthName = asctime[1]!;
+      day = Number.parseInt(asctime[2]!.trim(), 10);
+      hour = Number.parseInt(asctime[3]!, 10);
+      minute = Number.parseInt(asctime[4]!, 10);
+      second = Number.parseInt(asctime[5]!, 10);
+      year = Number.parseInt(asctime[6]!, 10);
+    }
+  }
+
+  const month = HTTP_DATE_MONTHS.get(monthName);
+  if (
+    month === undefined ||
+    day < 1 ||
+    day > 31 ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59
+  ) {
+    return null;
+  }
+
+  const date = new Date(0);
+  date.setUTCFullYear(year, month, day);
+  date.setUTCHours(hour, minute, second, 0);
+  const ts = date.getTime();
+  if (
+    !Number.isFinite(ts) ||
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month ||
+    date.getUTCDate() !== day ||
+    date.getUTCHours() !== hour ||
+    date.getUTCMinutes() !== minute ||
+    date.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
+  return ts;
+}
+
 export function parseRetryAfterHeaderMs(headerValue: string | null): number | null {
   if (!headerValue) {
     return null;
@@ -312,19 +409,12 @@ export function parseRetryAfterHeaderMs(headerValue: string | null): number | nu
   if (secondsMs !== null) {
     return secondsMs;
   }
-  // Accept only valid RFC 9110 HTTP-date formats (IMF-fixdate, obsolete RFC 850, or asctime)
-  if (
-    !IMF_FIXDATE_REGEX.test(trimmed) &&
-    !RFC850_DATE_REGEX.test(trimmed) &&
-    !ASCTIME_DATE_REGEX.test(trimmed)
-  ) {
+  const nowMs = Date.now();
+  const dateMs = parseStrictUtcHttpDateMs(trimmed, nowMs);
+  if (dateMs === null) {
     return null;
   }
-  const dateMs = Date.parse(trimmed);
-  if (!Number.isFinite(dateMs)) {
-    return null;
-  }
-  const delta = Math.ceil(dateMs - Date.now());
+  const delta = Math.ceil(dateMs - nowMs);
   return Math.min(MAX_PARSED_RATE_LIMIT_DELAY_MS, Math.max(0, delta));
 }
 
@@ -405,12 +495,28 @@ export class DiscordClient {
   constructor(options: DiscordClientOptions = {}) {
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.sleepImpl = options.sleepImpl ?? defaultSleep;
-    this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
-    this.maxRetryDelayMs = options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
-    this.uploadTimeoutMs = Math.max(
-      1,
-      Math.floor(options.uploadTimeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS)
-    );
+    this.maxRetries =
+      typeof options.maxRetries === "number" &&
+      Number.isFinite(options.maxRetries) &&
+      options.maxRetries >= 0
+        ? Math.floor(options.maxRetries)
+        : DEFAULT_MAX_RETRIES;
+    if (
+      typeof options.maxRetryDelayMs === "number" &&
+      Number.isFinite(options.maxRetryDelayMs) &&
+      options.maxRetryDelayMs >= 0
+    ) {
+      this.maxRetryDelayMs =
+        options.maxRetryDelayMs === 0 ? 0 : Math.max(1, Math.floor(options.maxRetryDelayMs));
+    } else {
+      this.maxRetryDelayMs = DEFAULT_MAX_RETRY_DELAY_MS;
+    }
+    this.uploadTimeoutMs =
+      typeof options.uploadTimeoutMs === "number" &&
+      Number.isFinite(options.uploadTimeoutMs) &&
+      options.uploadTimeoutMs > 0
+        ? Math.max(1, Math.floor(options.uploadTimeoutMs))
+        : DEFAULT_UPLOAD_TIMEOUT_MS;
     this.useStreamingMultipart = options.useStreamingMultipart ?? options.fetchImpl === undefined;
   }
 
@@ -707,12 +813,17 @@ export class DiscordClient {
           const res = await Promise.race([responsePromise, cleanupDeadline]);
           resolvedResponse = res;
           if (!res.ok) {
+            if (res.status === 429) {
+              const late429Info = parseRateLimitHeaders(res.headers);
+              const late429RetryAfter = parseRetryAfterHeaderMs(res.headers.get("retry-after"));
+              options?.onRateLimitHeaders?.(late429Info, late429RetryAfter, true);
+            }
             res.body?.cancel().catch(() => {});
             return;
           }
           const rl = existingRateLimit ?? parseRateLimitHeaders(res.headers);
           if (!existingRateLimit) {
-            options?.onRateLimitHeaders?.(rl, null);
+            options?.onRateLimitHeaders?.(rl, null, false);
           }
           const rawText = await Promise.race([existingTextPromise ?? res.text(), cleanupDeadline]);
           const payload = JSON.parse(rawText) as DiscordMessagePayload;
@@ -721,11 +832,11 @@ export class DiscordClient {
             Array.isArray(payload?.attachments) && typeof payload.attachments[0]?.url === "string"
               ? payload.attachments[0].url
               : "";
-          if (messageId && cdnUrl) {
+          if (MESSAGE_ID_REGEX.test(messageId)) {
             onLate({
               messageId,
               cdnUrl,
-              expiresAt: parseDiscordCdnExpiry(cdnUrl),
+              expiresAt: cdnUrl ? parseDiscordCdnExpiry(cdnUrl) : null,
               rateLimit: rl,
               bufferSafeToReuse: false,
             });
@@ -796,7 +907,7 @@ export class DiscordClient {
         const headerInfo = parseRateLimitHeaders(response.headers);
         const retryAfterHeaderMs = parseRetryAfterHeaderMs(response.headers.get("retry-after"));
         // Publish header-derived rate-limit deadlines immediately before reading body
-        options?.onRateLimitHeaders?.(headerInfo, retryAfterHeaderMs);
+        options?.onRateLimitHeaders?.(headerInfo, retryAfterHeaderMs, true);
 
         let jsonRetryAfterMs: number | null = null;
         let jsonGlobal = false;
@@ -864,7 +975,7 @@ export class DiscordClient {
 
       const rateLimit = parseRateLimitHeaders(response.headers);
       // Publish proactive 2xx rate-limit headers immediately before awaiting response body
-      options?.onRateLimitHeaders?.(rateLimit, null);
+      options?.onRateLimitHeaders?.(rateLimit, null, false);
 
       const textPromise = response.text();
       textPromise.catch(() => {});
@@ -905,7 +1016,20 @@ export class DiscordClient {
           ? payload.attachments[0].url
           : "";
 
-      if (!messageId || !cdnUrl) {
+      if (!MESSAGE_ID_REGEX.test(messageId) || !cdnUrl) {
+        if (MESSAGE_ID_REGEX.test(messageId) && !cdnUrl && options?.onLateUploadedMessage) {
+          try {
+            options.onLateUploadedMessage({
+              messageId,
+              cdnUrl: "",
+              expiresAt: null,
+              rateLimit,
+              bufferSafeToReuse: false,
+            });
+          } catch {
+            // Never mask the primary payload validation error
+          }
+        }
         throw new Error("Discord uploadChunk response missing message id or attachment URL");
       }
 
@@ -967,12 +1091,19 @@ export class DiscordClient {
               `Discord API rate limited (429) during uploadChunk after ${this.maxRetries} retries`
             );
           }
+          if (this.maxRetryDelayMs === 0) {
+            if (signal?.aborted) {
+              throw createAbortError(signal);
+            }
+            await this.sleep(0, signal);
+            continue;
+          }
           const fallbackDelayMs = Math.min(this.maxRetryDelayMs, 500 * Math.pow(2, attempt));
           const totalDelayMs =
             err.retryAfterMs !== null &&
             Number.isFinite(err.retryAfterMs) &&
             err.retryAfterMs >= 0
-              ? err.retryAfterMs
+              ? Math.min(MAX_PARSED_RATE_LIMIT_DELAY_MS, Math.ceil(err.retryAfterMs))
               : fallbackDelayMs;
           let remainingMs = totalDelayMs;
           while (remainingMs > 0) {

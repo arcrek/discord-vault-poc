@@ -290,22 +290,27 @@ export class StorageService {
         excludeUrls,
         signal,
         sleepImpl: (ms, sig) => this.discord.sleep(ms, sig),
-        maxWaitChunkMs: maxRetryDelayMs,
+        maxWaitChunkMs: maxRetryDelayMs > 0 ? maxRetryDelayMs : undefined,
       });
       try {
         if (signal?.aborted) {
           throw createAbortError(signal);
         }
+        let rateLimitHeadersPublished = false;
         const uploaded = await this.discord.uploadChunkSingleAttempt(
           lease.url,
           ciphertext,
           attachmentName,
           signal,
           {
-            onRateLimitHeaders: (info, retryAfterHeaderMs) => {
+            onRateLimitHeaders: (info, retryAfterHeaderMs, isRateLimitResponse) => {
+              rateLimitHeadersPublished = true;
               this.webhookScheduler.reportResponseRateLimit(lease.url, info);
               const headerDelayMs = retryAfterHeaderMs ?? info.resetAfterMs ?? 0;
-              if (headerDelayMs > 0 && (retryAfterHeaderMs !== null || info.isGlobal)) {
+              if (
+                headerDelayMs > 0 &&
+                (isRateLimitResponse || retryAfterHeaderMs !== null || info.isGlobal)
+              ) {
                 this.webhookScheduler.reportRateLimit(lease.url, headerDelayMs, info.isGlobal);
               }
             },
@@ -318,7 +323,7 @@ export class StorageService {
             },
           }
         );
-        if (uploaded.rateLimit) {
+        if (!rateLimitHeadersPublished && uploaded.rateLimit) {
           this.webhookScheduler.reportResponseRateLimit(lease.url, uploaded.rateLimit);
         }
         if (uploaded.bufferSafeToReuse === false) {
