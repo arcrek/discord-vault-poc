@@ -189,6 +189,19 @@ export class DiscordTransientError extends Error {
   }
 }
 
+export interface UploadChunkAttemptOptions {
+  onRateLimitHeaders?: (info: DiscordRateLimitInfo, retryAfterHeaderMs: number | null) => void;
+  onLateUploadedMessage?: (uploaded: UploadedChunkResult) => void;
+}
+
+const LATE_CLEANUP_TIMEOUT_MS = 5_000;
+const IMF_FIXDATE_REGEX =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+const RFC850_DATE_REGEX =
+  /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d{2}-(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-\d{2} \d{2}:\d{2}:\d{2} GMT$/;
+const ASCTIME_DATE_REGEX =
+  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?: \d|\d{2}) \d{2}:\d{2}:\d{2} \d{4}$/;
+
 export interface DiscordClientOptions {
   fetchImpl?: typeof globalThis.fetch;
   sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -299,10 +312,11 @@ export function parseRetryAfterHeaderMs(headerValue: string | null): number | nu
   if (secondsMs !== null) {
     return secondsMs;
   }
-  // Reject numeric/scientific/signed strings so they never fall through to Date.parse("-1") etc.
+  // Accept only valid RFC 9110 HTTP-date formats (IMF-fixdate, obsolete RFC 850, or asctime)
   if (
-    /^[-+.0-9]/.test(trimmed) ||
-    /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)
+    !IMF_FIXDATE_REGEX.test(trimmed) &&
+    !RFC850_DATE_REGEX.test(trimmed) &&
+    !ASCTIME_DATE_REGEX.test(trimmed)
   ) {
     return null;
   }
@@ -604,7 +618,8 @@ export class DiscordClient {
     webhookUrl: string,
     chunkBytes: Uint8Array,
     filename: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: UploadChunkAttemptOptions
   ): Promise<UploadedChunkResult> {
     if (!validateWebhookUrl(webhookUrl)) {
       throw new Error("Invalid Discord webhook URL");
@@ -617,6 +632,8 @@ export class DiscordClient {
     const controller = new AbortController();
     let timedOut = false;
     let callerAborted = false;
+    let responseHeadersReceived = false;
+    let responseOk = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let onCallerAbort: (() => void) | null = null;
     const built = this.buildUploadRequestInit(chunkBytes, filename, controller.signal);
@@ -640,7 +657,11 @@ export class DiscordClient {
         onCallerAbort = () => {
           callerAborted = true;
           const abortErr = createAbortError(signal);
-          controller.abort(abortErr);
+          // If a 2xx response already arrived and caller requested late-orphan recovery,
+          // let the bounded cleanup continuation read the tiny JSON body for messageId.
+          if (!(responseHeadersReceived && responseOk && options?.onLateUploadedMessage)) {
+            controller.abort(abortErr);
+          }
           reject(abortErr);
         };
         if (signal.aborted) {
@@ -657,6 +678,66 @@ export class DiscordClient {
       return abortPromise
         ? Promise.race([work, timeoutPromise, abortPromise])
         : Promise.race([work, timeoutPromise]);
+    };
+
+    const scheduleLateSuccessCleanup = (
+      responsePromise: Promise<Response>,
+      existingTextPromise?: Promise<string>,
+      existingRateLimit?: DiscordRateLimitInfo
+    ): void => {
+      const onLate = options?.onLateUploadedMessage;
+      if (!onLate) {
+        return;
+      }
+      const cleanupTimeoutMs = Math.min(this.uploadTimeoutMs, LATE_CLEANUP_TIMEOUT_MS);
+      let cleanupTimer: ReturnType<typeof setTimeout> | null = null;
+      let resolvedResponse: Response | null = null;
+      const cleanupDeadline = new Promise<never>((_resolve, reject) => {
+        cleanupTimer = setTimeout(() => {
+          const err = new Error("Late upload cleanup timed out");
+          controller.abort(err);
+          resolvedResponse?.body?.cancel().catch(() => {});
+          reject(err);
+        }, cleanupTimeoutMs);
+      });
+      cleanupDeadline.catch(() => {});
+
+      void (async () => {
+        try {
+          const res = await Promise.race([responsePromise, cleanupDeadline]);
+          resolvedResponse = res;
+          if (!res.ok) {
+            res.body?.cancel().catch(() => {});
+            return;
+          }
+          const rl = existingRateLimit ?? parseRateLimitHeaders(res.headers);
+          if (!existingRateLimit) {
+            options?.onRateLimitHeaders?.(rl, null);
+          }
+          const rawText = await Promise.race([existingTextPromise ?? res.text(), cleanupDeadline]);
+          const payload = JSON.parse(rawText) as DiscordMessagePayload;
+          const messageId = typeof payload?.id === "string" ? payload.id : "";
+          const cdnUrl =
+            Array.isArray(payload?.attachments) && typeof payload.attachments[0]?.url === "string"
+              ? payload.attachments[0].url
+              : "";
+          if (messageId && cdnUrl) {
+            onLate({
+              messageId,
+              cdnUrl,
+              expiresAt: parseDiscordCdnExpiry(cdnUrl),
+              rateLimit: rl,
+              bufferSafeToReuse: false,
+            });
+          }
+        } catch {
+          // Request aborted cleanly or failed before creating a message
+        } finally {
+          if (cleanupTimer !== null) {
+            clearTimeout(cleanupTimer);
+          }
+        }
+      })();
     };
 
     const cancelBodyBounded = async (response: Response): Promise<void> => {
@@ -682,11 +763,15 @@ export class DiscordClient {
     };
 
     try {
+      const fetchPromise = this.fetchImpl(endpoint, built.init);
+      fetchPromise.catch(() => {});
+
       let response: Response;
       try {
-        response = await raceWithDeadline(this.fetchImpl(endpoint, built.init));
+        response = await raceWithDeadline(fetchPromise);
       } catch (err) {
         if (callerAborted || signal?.aborted) {
+          scheduleLateSuccessCleanup(fetchPromise);
           throw createAbortError(signal);
         }
         if (timedOut || err instanceof DiscordTransientError) {
@@ -704,9 +789,14 @@ export class DiscordClient {
         );
       }
 
+      responseHeadersReceived = true;
+      responseOk = response.ok;
+
       if (response.status === 429) {
         const headerInfo = parseRateLimitHeaders(response.headers);
         const retryAfterHeaderMs = parseRetryAfterHeaderMs(response.headers.get("retry-after"));
+        // Publish header-derived rate-limit deadlines immediately before reading body
+        options?.onRateLimitHeaders?.(headerInfo, retryAfterHeaderMs);
 
         let jsonRetryAfterMs: number | null = null;
         let jsonGlobal = false;
@@ -773,11 +863,18 @@ export class DiscordClient {
       }
 
       const rateLimit = parseRateLimitHeaders(response.headers);
+      // Publish proactive 2xx rate-limit headers immediately before awaiting response body
+      options?.onRateLimitHeaders?.(rateLimit, null);
+
+      const textPromise = response.text();
+      textPromise.catch(() => {});
+
       let rawText: string;
       try {
-        rawText = await raceWithDeadline(response.text());
+        rawText = await raceWithDeadline(textPromise);
       } catch (err) {
         if (callerAborted || signal?.aborted) {
+          scheduleLateSuccessCleanup(Promise.resolve(response), textPromise, rateLimit);
           throw createAbortError(signal);
         }
         if (timedOut || err instanceof DiscordTransientError) {
@@ -870,12 +967,22 @@ export class DiscordClient {
               `Discord API rate limited (429) during uploadChunk after ${this.maxRetries} retries`
             );
           }
-          const fallbackDelayMs = 500 * Math.pow(2, attempt);
-          const boundedDelayMs = Math.min(
-            this.maxRetryDelayMs,
-            Math.max(0, err.retryAfterMs ?? fallbackDelayMs)
-          );
-          await this.sleep(boundedDelayMs, signal);
+          const fallbackDelayMs = Math.min(this.maxRetryDelayMs, 500 * Math.pow(2, attempt));
+          const totalDelayMs =
+            err.retryAfterMs !== null &&
+            Number.isFinite(err.retryAfterMs) &&
+            err.retryAfterMs >= 0
+              ? err.retryAfterMs
+              : fallbackDelayMs;
+          let remainingMs = totalDelayMs;
+          while (remainingMs > 0) {
+            if (signal?.aborted) {
+              throw createAbortError(signal);
+            }
+            const chunkMs = Math.min(remainingMs, this.maxRetryDelayMs);
+            await this.sleep(chunkMs, signal);
+            remainingMs -= chunkMs;
+          }
           continue;
         }
         throw err;

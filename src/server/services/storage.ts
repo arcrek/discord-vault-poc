@@ -300,7 +300,23 @@ export class StorageService {
           lease.url,
           ciphertext,
           attachmentName,
-          signal
+          signal,
+          {
+            onRateLimitHeaders: (info, retryAfterHeaderMs) => {
+              this.webhookScheduler.reportResponseRateLimit(lease.url, info);
+              const headerDelayMs = retryAfterHeaderMs ?? info.resetAfterMs ?? 0;
+              if (headerDelayMs > 0 && (retryAfterHeaderMs !== null || info.isGlobal)) {
+                this.webhookScheduler.reportRateLimit(lease.url, headerDelayMs, info.isGlobal);
+              }
+            },
+            onLateUploadedMessage: (lateUploaded) => {
+              try {
+                this.db.enqueuePendingDiscordDeleteRaw(lateUploaded.messageId, lease.url);
+              } catch {
+                // Ignore if database was already closed during shutdown
+              }
+            },
+          }
         );
         if (uploaded.rateLimit) {
           this.webhookScheduler.reportResponseRateLimit(lease.url, uploaded.rateLimit);
