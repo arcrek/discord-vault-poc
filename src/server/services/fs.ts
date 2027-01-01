@@ -20,6 +20,7 @@ import type {
 import { generateNoncePrefix } from "../crypto.js";
 import type { NodeRecord, VaultDb } from "../db.js";
 import { toNodeDto } from "../db.js";
+import { createAbortError } from "../discord.js";
 import { QuotaExceededError, StorageService } from "./storage.js";
 
 const MAX_NAME_LENGTH = 255;
@@ -816,6 +817,9 @@ export class FsService {
           plaintextSize: expectedChunk.size,
         });
 
+        if (signal?.aborted) {
+          throw createAbortError(signal);
+        }
         const attachmentName = `${freshSession.stagingNodeId}.g1.chunk.${chunkIndex}.enc`;
         handedToUpload = true;
         const {
@@ -826,7 +830,8 @@ export class FsService {
         } = await this.storage.uploadCiphertextWithFailover(
           freshSession.ownerId,
           ciphertext,
-          attachmentName
+          attachmentName,
+          signal
         );
         bufferSafeToReuse = uploadSafe;
         const ciphertextSize = ciphertext.byteLength;
