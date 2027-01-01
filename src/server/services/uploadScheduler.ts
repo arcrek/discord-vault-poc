@@ -106,9 +106,64 @@ export interface WebhookSchedulerOptions {
   nowImpl?: () => number;
 }
 
+export interface AcquireWebhookAsyncOptions {
+  excludeUrls?: ReadonlySet<string>;
+  signal?: AbortSignal;
+  sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  maxWaitChunkMs?: number;
+}
+
 interface ProactiveRateLimitState {
   remaining: number;
   resetAtMs: number;
+}
+
+interface WebhookWaiter {
+  wake: () => void;
+  wakeOnRelease: boolean;
+  hasTimer: boolean;
+  isByo: boolean;
+  byoUrl: string | null;
+  excludeUrls?: ReadonlySet<string>;
+  ignoringExcludes: boolean;
+  settled: boolean;
+  onAbort?: () => void;
+}
+
+const DEFAULT_MAX_WAIT_CHUNK_MS = 30_000;
+
+function createSchedulerAbortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error && reason.name === "AbortError") {
+    return reason;
+  }
+  const message =
+    reason instanceof Error
+      ? reason.message
+      : typeof reason === "string" && reason.trim() !== ""
+        ? reason
+        : "The operation was aborted";
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
+function defaultSchedulerSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createSchedulerAbortError(signal));
+  }
+  const safeMs = Math.max(0, ms);
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createSchedulerAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, safeMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /**
@@ -135,6 +190,7 @@ export class WebhookScheduler {
   private readonly inFlightByUrl = new Map<string, number>();
   private readonly cooldownUntilByUrl = new Map<string, number>();
   private readonly proactiveByUrl = new Map<string, ProactiveRateLimitState>();
+  private readonly waiters: WebhookWaiter[] = [];
   private globalCooldownUntilMs = 0;
 
   constructor(db: VaultDb, options: WebhookSchedulerOptions) {
@@ -154,6 +210,45 @@ export class WebhookScheduler {
   invalidateCache(): void {
     this.cachedAdminWebhooks = null;
     this.cachedPoolVersion = -1;
+    if (this.waiters.length === 0) {
+      return;
+    }
+    const now = this.nowImpl();
+    if (this.globalCooldownUntilMs > 0 && this.globalCooldownUntilMs <= now) {
+      this.globalCooldownUntilMs = 0;
+    }
+    const globalActive = this.globalCooldownUntilMs > now;
+    this.wakeMatchingWaiters((w) => !w.isByo && (!w.hasTimer || !globalActive));
+  }
+
+  private removeWaiter(waiter: WebhookWaiter): void {
+    const idx = this.waiters.indexOf(waiter);
+    if (idx !== -1) {
+      this.waiters.splice(idx, 1);
+    }
+  }
+
+  private wakeMatchingWaiters(predicate: (w: WebhookWaiter) => boolean): void {
+    if (this.waiters.length === 0) {
+      return;
+    }
+    const toWake: WebhookWaiter[] = [];
+    const remaining: WebhookWaiter[] = [];
+    for (const w of this.waiters) {
+      if (w.settled) {
+        continue;
+      }
+      if (predicate(w)) {
+        toWake.push(w);
+      } else {
+        remaining.push(w);
+      }
+    }
+    this.waiters.length = 0;
+    this.waiters.push(...remaining);
+    for (const w of toWake) {
+      w.wake();
+    }
   }
 
   private getEnabledAdminWebhooks(): readonly CachedWebhook[] {
@@ -433,16 +528,376 @@ export class WebhookScheduler {
     };
   }
 
+  private tryAdmitWebhook(
+    ownerId: string,
+    excludeUrls?: ReadonlySet<string>
+  ):
+    | { kind: "admitted"; lease: WebhookLease }
+    | {
+        kind: "wait";
+        waitMs: number | null;
+        wakeOnRelease: boolean;
+        isByo: boolean;
+        byoUrl: string | null;
+        ignoringExcludes: boolean;
+      } {
+    const now = this.nowImpl();
+    if (this.globalCooldownUntilMs > 0 && this.globalCooldownUntilMs <= now) {
+      this.globalCooldownUntilMs = 0;
+    }
+    const globalWaitMs = Math.max(0, this.globalCooldownUntilMs - now);
+
+    const byoUrl = this.resolveByoWebhook(ownerId);
+    if (byoUrl) {
+      const inFlight = this.inFlightByUrl.get(byoUrl) ?? 0;
+      const effectiveCooldownUntil = this.getEffectiveCooldownUntil(byoUrl, inFlight, now);
+      const webhookWaitMs = Math.max(0, effectiveCooldownUntil - now);
+
+      if (globalWaitMs > 0) {
+        return {
+          kind: "wait",
+          waitMs: Math.max(globalWaitMs, webhookWaitMs),
+          wakeOnRelease: false,
+          isByo: true,
+          byoUrl,
+          ignoringExcludes: false,
+        };
+      }
+
+      if (inFlight < 1 && webhookWaitMs === 0) {
+        this.inFlightByUrl.set(byoUrl, inFlight + 1);
+        return {
+          kind: "admitted",
+          lease: {
+            id: null,
+            url: byoUrl,
+            isByo: true,
+            waitMs: 0,
+            released: false,
+          },
+        };
+      }
+
+      return {
+        kind: "wait",
+        waitMs: webhookWaitMs > 0 ? webhookWaitMs : null,
+        wakeOnRelease: inFlight > 0,
+        isByo: true,
+        byoUrl,
+        ignoringExcludes: false,
+      };
+    }
+
+    const enabled = this.getEnabledAdminWebhooks();
+    if (enabled.length === 0) {
+      throw new NoWebhookConfiguredError();
+    }
+
+    const count = enabled.length;
+    const startCursor = this.rrCursor % count;
+
+    let hasNonExcluded = false;
+    if (excludeUrls && excludeUrls.size > 0) {
+      for (let i = 0; i < count; i++) {
+        if (!excludeUrls.has(enabled[i]!.url)) {
+          hasNonExcluded = true;
+          break;
+        }
+      }
+    } else {
+      hasNonExcluded = true;
+    }
+    const ignoringExcludes = !hasNonExcluded;
+
+    if (globalWaitMs > 0) {
+      return {
+        kind: "wait",
+        waitMs: globalWaitMs,
+        wakeOnRelease: false,
+        isByo: false,
+        byoUrl: null,
+        ignoringExcludes,
+      };
+    }
+
+    let bestEligibleIdx = -1;
+    let bestEligibleInFlight = Number.POSITIVE_INFINITY;
+    let earliestCooldownUntil = Number.POSITIVE_INFINITY;
+
+    for (let offset = 0; offset < count; offset++) {
+      const idx = (startCursor + offset) % count;
+      const wh = enabled[idx]!;
+      if (!ignoringExcludes && excludeUrls?.has(wh.url)) {
+        continue;
+      }
+
+      const inFlight = this.inFlightByUrl.get(wh.url) ?? 0;
+      const effectiveCooldownUntil = this.getEffectiveCooldownUntil(wh.url, inFlight, now);
+
+      if (effectiveCooldownUntil <= now) {
+        if (inFlight < this.maxConcurrentPerWebhook && inFlight < bestEligibleInFlight) {
+          bestEligibleInFlight = inFlight;
+          bestEligibleIdx = idx;
+        }
+      } else if (effectiveCooldownUntil < earliestCooldownUntil) {
+        earliestCooldownUntil = effectiveCooldownUntil;
+      }
+    }
+
+    if (bestEligibleIdx !== -1) {
+      const chosen = enabled[bestEligibleIdx]!;
+      this.rrCursor = (bestEligibleIdx + 1) % count;
+      this.inFlightByUrl.set(chosen.url, (this.inFlightByUrl.get(chosen.url) ?? 0) + 1);
+      return {
+        kind: "admitted",
+        lease: {
+          id: chosen.id,
+          url: chosen.url,
+          isByo: false,
+          waitMs: 0,
+          released: false,
+        },
+      };
+    }
+
+    const earliestWaitMs = Number.isFinite(earliestCooldownUntil)
+      ? Math.max(1, earliestCooldownUntil - now)
+      : null;
+
+    return {
+      kind: "wait",
+      waitMs: earliestWaitMs,
+      wakeOnRelease: true,
+      isByo: false,
+      byoUrl: null,
+      ignoringExcludes,
+    };
+  }
+
+  private waitForEvent(meta: {
+    wakeOnRelease: boolean;
+    hasTimer: boolean;
+    isByo: boolean;
+    byoUrl: string | null;
+    excludeUrls?: ReadonlySet<string>;
+    ignoringExcludes: boolean;
+    signal?: AbortSignal;
+  }): Promise<void> {
+    if (meta.signal?.aborted) {
+      return Promise.reject(createSchedulerAbortError(meta.signal));
+    }
+    return new Promise<void>((resolve, reject) => {
+      const waiter: WebhookWaiter = {
+        wakeOnRelease: meta.wakeOnRelease,
+        hasTimer: meta.hasTimer,
+        isByo: meta.isByo,
+        byoUrl: meta.byoUrl,
+        excludeUrls: meta.excludeUrls,
+        ignoringExcludes: meta.ignoringExcludes,
+        settled: false,
+        wake: () => {
+          if (waiter.settled) return;
+          waiter.settled = true;
+          if (meta.signal && waiter.onAbort) {
+            meta.signal.removeEventListener("abort", waiter.onAbort);
+          }
+          resolve();
+        },
+      };
+      if (meta.signal) {
+        const onAbort = () => {
+          if (waiter.settled) return;
+          waiter.settled = true;
+          this.removeWaiter(waiter);
+          reject(createSchedulerAbortError(meta.signal));
+        };
+        waiter.onAbort = onAbort;
+        meta.signal.addEventListener("abort", onAbort, { once: true });
+      }
+      this.waiters.push(waiter);
+    });
+  }
+
+  private waitForTimerOrEvent(
+    chunkMs: number,
+    sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>,
+    meta: {
+      wakeOnRelease: boolean;
+      hasTimer: boolean;
+      isByo: boolean;
+      byoUrl: string | null;
+      excludeUrls?: ReadonlySet<string>;
+      ignoringExcludes: boolean;
+      signal?: AbortSignal;
+    }
+  ): Promise<void> {
+    if (meta.signal?.aborted) {
+      return Promise.reject(createSchedulerAbortError(meta.signal));
+    }
+    return new Promise<void>((resolve, reject) => {
+      const sleepAbort = new AbortController();
+      let wokenByEvent = false;
+
+      const cleanup = () => {
+        this.removeWaiter(waiter);
+        if (meta.signal && waiter.onAbort) {
+          meta.signal.removeEventListener("abort", waiter.onAbort);
+        }
+      };
+
+      const waiter: WebhookWaiter = {
+        wakeOnRelease: meta.wakeOnRelease,
+        hasTimer: meta.hasTimer,
+        isByo: meta.isByo,
+        byoUrl: meta.byoUrl,
+        excludeUrls: meta.excludeUrls,
+        ignoringExcludes: meta.ignoringExcludes,
+        settled: false,
+        wake: () => {
+          if (waiter.settled) return;
+          waiter.settled = true;
+          wokenByEvent = true;
+          cleanup();
+          sleepAbort.abort();
+          resolve();
+        },
+      };
+
+      if (meta.signal) {
+        const onAbort = () => {
+          if (waiter.settled) return;
+          waiter.settled = true;
+          const abortErr = createSchedulerAbortError(meta.signal);
+          cleanup();
+          sleepAbort.abort(abortErr);
+          reject(abortErr);
+        };
+        waiter.onAbort = onAbort;
+        meta.signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      this.waiters.push(waiter);
+
+      let sleepPromise: Promise<void>;
+      try {
+        sleepPromise = sleepImpl(chunkMs, sleepAbort.signal);
+      } catch (syncErr) {
+        if (!waiter.settled) {
+          waiter.settled = true;
+          cleanup();
+          reject(meta.signal?.aborted ? createSchedulerAbortError(meta.signal) : syncErr);
+        }
+        return;
+      }
+
+      sleepPromise.then(
+        () => {
+          if (waiter.settled) return;
+          waiter.settled = true;
+          cleanup();
+          resolve();
+        },
+        (err) => {
+          if (waiter.settled || wokenByEvent) return;
+          waiter.settled = true;
+          cleanup();
+          if (meta.signal?.aborted) {
+            reject(createSchedulerAbortError(meta.signal));
+          } else {
+            reject(err);
+          }
+        }
+      );
+    });
+  }
+
+  async acquireWebhookAsync(
+    ownerId: string,
+    options: AcquireWebhookAsyncOptions = {}
+  ): Promise<WebhookLease> {
+    const { excludeUrls, signal } = options;
+    const sleepImpl = options.sleepImpl ?? defaultSchedulerSleep;
+    const maxWaitChunkMs = Math.max(
+      1,
+      Math.floor(options.maxWaitChunkMs ?? DEFAULT_MAX_WAIT_CHUNK_MS)
+    );
+
+    while (true) {
+      if (signal?.aborted) {
+        throw createSchedulerAbortError(signal);
+      }
+
+      const decision = this.tryAdmitWebhook(ownerId, excludeUrls);
+      if (decision.kind === "admitted") {
+        return decision.lease;
+      }
+
+      if (decision.waitMs === null) {
+        await this.waitForEvent({
+          wakeOnRelease: decision.wakeOnRelease,
+          hasTimer: false,
+          isByo: decision.isByo,
+          byoUrl: decision.byoUrl,
+          excludeUrls,
+          ignoringExcludes: decision.ignoringExcludes,
+          signal,
+        });
+      } else {
+        const chunkMs = Math.min(decision.waitMs, maxWaitChunkMs);
+        await this.waitForTimerOrEvent(chunkMs, sleepImpl, {
+          wakeOnRelease: decision.wakeOnRelease,
+          hasTimer: true,
+          isByo: decision.isByo,
+          byoUrl: decision.byoUrl,
+          excludeUrls,
+          ignoringExcludes: decision.ignoringExcludes,
+          signal,
+        });
+      }
+    }
+  }
+
   releaseWebhook(lease: WebhookLease): void {
     if (lease.released) {
       return;
     }
     lease.released = true;
     const current = this.inFlightByUrl.get(lease.url) ?? 0;
-    if (current <= 1) {
+    const nextInFlight = current <= 1 ? 0 : current - 1;
+    if (nextInFlight === 0) {
       this.inFlightByUrl.delete(lease.url);
     } else {
-      this.inFlightByUrl.set(lease.url, current - 1);
+      this.inFlightByUrl.set(lease.url, nextInFlight);
     }
+
+    if (this.waiters.length === 0) {
+      return;
+    }
+
+    const now = this.nowImpl();
+    if (this.globalCooldownUntilMs > 0 && this.globalCooldownUntilMs <= now) {
+      this.globalCooldownUntilMs = 0;
+    }
+    const globalActive = this.globalCooldownUntilMs > now;
+
+    this.wakeMatchingWaiters((w) => {
+      const matchesTarget = w.isByo
+        ? w.byoUrl === lease.url
+        : w.ignoringExcludes || !w.excludeUrls?.has(lease.url);
+      if (!matchesTarget) {
+        return false;
+      }
+      if (!w.hasTimer) {
+        return true;
+      }
+      if (!w.wakeOnRelease || globalActive) {
+        return false;
+      }
+      const waiterCap = w.isByo ? 1 : this.maxConcurrentPerWebhook;
+      return (
+        nextInFlight < waiterCap &&
+        this.getEffectiveCooldownUntil(lease.url, nextInFlight, now) <= now
+      );
+    });
   }
 }

@@ -11,7 +11,12 @@ const DEFAULT_MAX_RETRIES = 5;
 const DEFAULT_MAX_RETRY_DELAY_MS = 30_000;
 const DEFAULT_UPLOAD_TIMEOUT_MS = 60_000;
 const MAX_CDN_REDIRECTS = 2;
-const TRANSIENT_HTTP_STATUSES = new Set([408, 500, 502, 503, 504]);
+const CANCEL_BODY_MAX_MS = 500;
+export const MAX_PARSED_RATE_LIMIT_DELAY_MS = 10 * 60 * 1000;
+
+export function isTransientHttpStatus(status: number): boolean {
+  return status === 408 || (status >= 500 && status <= 599 && status !== 501 && status !== 505);
+}
 
 export function validateWebhookUrl(url: string): boolean {
   return typeof url === "string" && DISCORD_WEBHOOK_URL_REGEX.test(url);
@@ -186,7 +191,7 @@ export class DiscordTransientError extends Error {
 
 export interface DiscordClientOptions {
   fetchImpl?: typeof globalThis.fetch;
-  sleepImpl?: (ms: number) => Promise<void>;
+  sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
   maxRetries?: number;
   maxRetryDelayMs?: number;
   uploadTimeoutMs?: number;
@@ -205,9 +210,46 @@ interface DiscordMessagePayload {
   global?: unknown;
 }
 
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
+export function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === "AbortError";
+}
+
+export function createAbortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (
+    reason instanceof Error &&
+    reason.name === "AbortError" &&
+    !(reason instanceof DiscordTransientError) &&
+    !(reason instanceof DiscordRateLimitError)
+  ) {
+    return reason;
+  }
+  const message =
+    reason instanceof Error
+      ? redactWebhookSecrets(reason.message)
+      : typeof reason === "string" && reason.trim() !== ""
+        ? redactWebhookSecrets(reason)
+        : "The operation was aborted";
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError(signal));
+  }
+  const safeMs = Math.max(0, ms);
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, safeMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -226,7 +268,26 @@ function parseOptionalNonNegativeInt(headerValue: string | null): number | null 
   return Math.floor(numeric);
 }
 
-function parseRetryAfterHeaderMs(headerValue: string | null): number | null {
+export function parseSecondsHeaderMs(headerValue: string | null): number | null {
+  if (!headerValue) {
+    return null;
+  }
+  const trimmed = headerValue.trim();
+  if (!/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    return null;
+  }
+  const seconds = Number(trimmed);
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    return null;
+  }
+  const ms = Math.ceil(seconds * 1000);
+  if (!Number.isFinite(ms) || ms < 0) {
+    return null;
+  }
+  return Math.min(MAX_PARSED_RATE_LIMIT_DELAY_MS, ms);
+}
+
+export function parseRetryAfterHeaderMs(headerValue: string | null): number | null {
   if (!headerValue) {
     return null;
   }
@@ -234,21 +295,40 @@ function parseRetryAfterHeaderMs(headerValue: string | null): number | null {
   if (trimmed === "") {
     return null;
   }
-  const numeric = Number(trimmed);
-  if (Number.isFinite(numeric) && numeric >= 0) {
-    return Math.ceil(numeric * 1000);
+  const secondsMs = parseSecondsHeaderMs(trimmed);
+  if (secondsMs !== null) {
+    return secondsMs;
+  }
+  // Reject numeric/scientific/signed strings so they never fall through to Date.parse("-1") etc.
+  if (
+    /^[-+.0-9]/.test(trimmed) ||
+    /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)
+  ) {
+    return null;
   }
   const dateMs = Date.parse(trimmed);
-  if (Number.isFinite(dateMs)) {
-    return Math.max(0, dateMs - Date.now());
+  if (!Number.isFinite(dateMs)) {
+    return null;
   }
-  return null;
+  const delta = Math.ceil(dateMs - Date.now());
+  return Math.min(MAX_PARSED_RATE_LIMIT_DELAY_MS, Math.max(0, delta));
+}
+
+function parseJsonRetryAfterMs(rawValue: unknown): number | null {
+  if (typeof rawValue !== "number" || !Number.isFinite(rawValue) || rawValue < 0) {
+    return null;
+  }
+  const ms = Math.ceil(rawValue * 1000);
+  if (!Number.isFinite(ms) || ms < 0) {
+    return null;
+  }
+  return Math.min(MAX_PARSED_RATE_LIMIT_DELAY_MS, ms);
 }
 
 function parseRateLimitHeaders(headers: Headers): DiscordRateLimitInfo {
   const limit = parseOptionalNonNegativeInt(headers.get("x-ratelimit-limit"));
   const remaining = parseOptionalNonNegativeInt(headers.get("x-ratelimit-remaining"));
-  const resetAfterMs = parseRetryAfterHeaderMs(headers.get("x-ratelimit-reset-after"));
+  const resetAfterMs = parseSecondsHeaderMs(headers.get("x-ratelimit-reset-after"));
   const rawBucket = headers.get("x-ratelimit-bucket")?.trim() ?? "";
   const bucket = rawBucket !== "" ? rawBucket : null;
   const rawGlobal = headers.get("x-ratelimit-global")?.trim().toLowerCase() ?? "";
@@ -276,13 +356,7 @@ async function extract429RateLimitDetails(response: Response): Promise<{
 
   try {
     const body = (await response.json()) as DiscordMessagePayload;
-    if (
-      typeof body?.retry_after === "number" &&
-      Number.isFinite(body.retry_after) &&
-      body.retry_after >= 0
-    ) {
-      jsonRetryAfterMs = Math.ceil(body.retry_after * 1000);
-    }
+    jsonRetryAfterMs = parseJsonRetryAfterMs(body?.retry_after);
     if (body?.global === true) {
       jsonGlobal = true;
     }
@@ -308,7 +382,7 @@ async function extractRetryAfterMs(response: Response): Promise<number | null> {
 
 export class DiscordClient {
   private readonly fetchImpl: typeof globalThis.fetch;
-  private readonly sleepImpl: (ms: number) => Promise<void>;
+  private readonly sleepImpl: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly maxRetries: number;
   private readonly maxRetryDelayMs: number;
   private readonly uploadTimeoutMs: number;
@@ -474,8 +548,28 @@ export class DiscordClient {
     return this.maxRetryDelayMs;
   }
 
-  sleep(ms: number): Promise<void> {
-    return this.sleepImpl(ms);
+  async sleep(ms: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      throw createAbortError(signal);
+    }
+    if (!signal) {
+      return this.sleepImpl(ms);
+    }
+    let onAbort: (() => void) | null = null;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(createAbortError(signal));
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    abortPromise.catch(() => {});
+    try {
+      const sleepPromise = this.sleepImpl(ms, signal);
+      sleepPromise.catch(() => {});
+      await Promise.race([sleepPromise, abortPromise]);
+    } finally {
+      if (onAbort) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    }
   }
 
   private async fetchWithRateLimitRetry(makeRequest: () => Promise<Response>, contextLabel: string): Promise<Response> {
@@ -506,45 +600,25 @@ export class DiscordClient {
     throw new Error(`Discord API rate limited (429) during ${contextLabel}`);
   }
 
-  private async parseUploadResponse(response: Response): Promise<UploadedChunkResult> {
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
-      throw new Error(`Discord uploadChunk failed with HTTP ${response.status}`);
-    }
-
-    const rateLimit = parseRateLimitHeaders(response.headers);
-    const payload = (await response.json()) as DiscordMessagePayload;
-    const messageId = typeof payload?.id === "string" ? payload.id : "";
-    const cdnUrl =
-      Array.isArray(payload?.attachments) && typeof payload.attachments[0]?.url === "string"
-        ? payload.attachments[0].url
-        : "";
-
-    if (!messageId || !cdnUrl) {
-      throw new Error("Discord uploadChunk response missing message id or attachment URL");
-    }
-
-    return {
-      messageId,
-      cdnUrl,
-      expiresAt: parseDiscordCdnExpiry(cdnUrl),
-      rateLimit,
-    };
-  }
-
   async uploadChunkSingleAttempt(
     webhookUrl: string,
     chunkBytes: Uint8Array,
-    filename: string
+    filename: string,
+    signal?: AbortSignal
   ): Promise<UploadedChunkResult> {
     if (!validateWebhookUrl(webhookUrl)) {
       throw new Error("Invalid Discord webhook URL");
+    }
+    if (signal?.aborted) {
+      throw createAbortError(signal);
     }
 
     const endpoint = `${webhookUrl}?wait=true`;
     const controller = new AbortController();
     let timedOut = false;
+    let callerAborted = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let onCallerAbort: (() => void) | null = null;
     const built = this.buildUploadRequestInit(chunkBytes, filename, controller.signal);
 
     const timeoutPromise = new Promise<never>((_resolve, reject) => {
@@ -560,13 +634,61 @@ export class DiscordClient {
     });
     timeoutPromise.catch(() => {});
 
+    let abortPromise: Promise<never> | null = null;
+    if (signal) {
+      abortPromise = new Promise<never>((_resolve, reject) => {
+        onCallerAbort = () => {
+          callerAborted = true;
+          const abortErr = createAbortError(signal);
+          controller.abort(abortErr);
+          reject(abortErr);
+        };
+        if (signal.aborted) {
+          onCallerAbort();
+        } else {
+          signal.addEventListener("abort", onCallerAbort, { once: true });
+        }
+      });
+      abortPromise.catch(() => {});
+    }
+
+    const raceWithDeadline = <T>(work: Promise<T>): Promise<T> => {
+      work.catch(() => {});
+      return abortPromise
+        ? Promise.race([work, timeoutPromise, abortPromise])
+        : Promise.race([work, timeoutPromise]);
+    };
+
+    const cancelBodyBounded = async (response: Response): Promise<void> => {
+      if (!response.body) {
+        return;
+      }
+      let cancelTimer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const cancelPromise = response.body.cancel().catch(() => {});
+        const capPromise = new Promise<void>((resolve) => {
+          cancelTimer = setTimeout(resolve, CANCEL_BODY_MAX_MS);
+        });
+        const racers: Promise<unknown>[] = [cancelPromise, capPromise, timeoutPromise];
+        if (abortPromise) {
+          racers.push(abortPromise);
+        }
+        await Promise.race(racers);
+      } finally {
+        if (cancelTimer !== null) {
+          clearTimeout(cancelTimer);
+        }
+      }
+    };
+
     try {
       let response: Response;
-      const fetchPromise = this.fetchImpl(endpoint, built.init);
-      fetchPromise.catch(() => {});
       try {
-        response = await Promise.race([fetchPromise, timeoutPromise]);
+        response = await raceWithDeadline(this.fetchImpl(endpoint, built.init));
       } catch (err) {
+        if (callerAborted || signal?.aborted) {
+          throw createAbortError(signal);
+        }
         if (timedOut || err instanceof DiscordTransientError) {
           throw err instanceof DiscordTransientError
             ? err
@@ -583,18 +705,65 @@ export class DiscordClient {
       }
 
       if (response.status === 429) {
-        const detailsPromise = extract429RateLimitDetails(response);
-        detailsPromise.catch(() => {});
-        const details = await Promise.race([detailsPromise, timeoutPromise]);
-        throw new DiscordRateLimitError(details.delayMs, "uploadChunk", {
-          isGlobal: details.isGlobal,
-          rateLimit: details.rateLimit,
+        const headerInfo = parseRateLimitHeaders(response.headers);
+        const retryAfterHeaderMs = parseRetryAfterHeaderMs(response.headers.get("retry-after"));
+
+        let jsonRetryAfterMs: number | null = null;
+        let jsonGlobal = false;
+        let bodyReadTimedOut = false;
+
+        try {
+          const rawText = await raceWithDeadline(response.text());
+          try {
+            const body = JSON.parse(rawText) as DiscordMessagePayload;
+            jsonRetryAfterMs = parseJsonRetryAfterMs(body?.retry_after);
+            if (body?.global === true) {
+              jsonGlobal = true;
+            }
+          } catch {
+            // Malformed or empty 429 JSON body: fall back to parsed headers
+          }
+        } catch (err) {
+          if (callerAborted || signal?.aborted) {
+            throw createAbortError(signal);
+          }
+          if (timedOut || (err instanceof DiscordTransientError && err.isTimeout)) {
+            bodyReadTimedOut = true;
+            response.body?.cancel().catch(() => {});
+          } else {
+            await cancelBodyBounded(response).catch(() => {});
+          }
+        }
+
+        const hasHeaderRateLimit =
+          headerInfo.isGlobal || retryAfterHeaderMs !== null || headerInfo.resetAfterMs !== null;
+
+        if (bodyReadTimedOut && !hasHeaderRateLimit) {
+          throw new DiscordTransientError(
+            `Discord uploadChunk timed out after ${this.uploadTimeoutMs}ms`,
+            { status: null, isTimeout: true }
+          );
+        }
+
+        const delayMs = retryAfterHeaderMs ?? headerInfo.resetAfterMs ?? jsonRetryAfterMs;
+        const isGlobal = headerInfo.isGlobal || jsonGlobal;
+        const rateLimit: DiscordRateLimitInfo = {
+          ...headerInfo,
+          resetAfterMs: headerInfo.resetAfterMs ?? delayMs,
+          isGlobal,
+        };
+        throw new DiscordRateLimitError(delayMs, "uploadChunk", {
+          isGlobal,
+          rateLimit,
         });
       }
 
       if (!response.ok) {
-        await response.body?.cancel().catch(() => {});
-        if (TRANSIENT_HTTP_STATUSES.has(response.status)) {
+        await cancelBodyBounded(response);
+        if (callerAborted || signal?.aborted) {
+          throw createAbortError(signal);
+        }
+        if (isTransientHttpStatus(response.status)) {
           throw new DiscordTransientError(
             `Discord uploadChunk failed with HTTP ${response.status}`,
             { status: response.status, isTimeout: response.status === 408 }
@@ -603,52 +772,117 @@ export class DiscordClient {
         throw new Error(`Discord uploadChunk failed with HTTP ${response.status}`);
       }
 
-      const parsePromise = this.parseUploadResponse(response);
-      parsePromise.catch(() => {});
-      const parsed = await Promise.race([parsePromise, timeoutPromise]);
+      const rateLimit = parseRateLimitHeaders(response.headers);
+      let rawText: string;
+      try {
+        rawText = await raceWithDeadline(response.text());
+      } catch (err) {
+        if (callerAborted || signal?.aborted) {
+          throw createAbortError(signal);
+        }
+        if (timedOut || err instanceof DiscordTransientError) {
+          throw err instanceof DiscordTransientError
+            ? err
+            : new DiscordTransientError(
+                `Discord uploadChunk timed out after ${this.uploadTimeoutMs}ms`,
+                { status: null, isTimeout: true }
+              );
+        }
+        const message = err instanceof Error ? redactWebhookSecrets(err.message) : "Network error";
+        throw new DiscordTransientError(
+          `Discord response read failed during uploadChunk: ${message}`,
+          { status: null, isTimeout: false }
+        );
+      }
+
+      let payload: DiscordMessagePayload;
+      try {
+        payload = JSON.parse(rawText) as DiscordMessagePayload;
+      } catch {
+        throw new Error("Discord uploadChunk response contained invalid JSON");
+      }
+
+      const messageId = typeof payload?.id === "string" ? payload.id : "";
+      const cdnUrl =
+        Array.isArray(payload?.attachments) && typeof payload.attachments[0]?.url === "string"
+          ? payload.attachments[0].url
+          : "";
+
+      if (!messageId || !cdnUrl) {
+        throw new Error("Discord uploadChunk response missing message id or attachment URL");
+      }
+
       return {
-        ...parsed,
+        messageId,
+        cdnUrl,
+        expiresAt: parseDiscordCdnExpiry(cdnUrl),
+        rateLimit,
         bufferSafeToReuse: built.isBufferSafeToReuse(),
       };
     } finally {
       if (timer !== null) {
         clearTimeout(timer);
       }
+      if (signal && onCallerAbort) {
+        signal.removeEventListener("abort", onCallerAbort);
+      }
       built.cleanup();
     }
   }
 
-  async uploadChunk(webhookUrl: string, chunkBytes: Uint8Array, filename: string): Promise<UploadedChunkResult> {
+  async uploadChunk(
+    webhookUrl: string,
+    chunkBytes: Uint8Array,
+    filename: string,
+    signal?: AbortSignal
+  ): Promise<UploadedChunkResult> {
     if (!validateWebhookUrl(webhookUrl)) {
       throw new Error("Invalid Discord webhook URL");
     }
 
-    const endpoint = `${webhookUrl}?wait=true`;
     let allSafe = true;
-
-    const response = await this.fetchWithRateLimitRetry(() => {
-      const built = this.buildUploadRequestInit(chunkBytes, filename);
-      return this.fetchImpl(endpoint, built.init).then(
-        (res) => {
-          if (!built.isBufferSafeToReuse()) {
-            allSafe = false;
-          }
-          built.cleanup();
-          return res;
-        },
-        (err) => {
+    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+      if (signal?.aborted) {
+        throw createAbortError(signal);
+      }
+      try {
+        const uploaded = await this.uploadChunkSingleAttempt(
+          webhookUrl,
+          chunkBytes,
+          filename,
+          signal
+        );
+        if (uploaded.bufferSafeToReuse === false) {
           allSafe = false;
-          built.cleanup();
-          throw err;
         }
-      );
-    }, "uploadChunk");
+        return {
+          ...uploaded,
+          bufferSafeToReuse: allSafe,
+        };
+      } catch (err) {
+        allSafe = false;
+        if (signal?.aborted || isAbortError(err)) {
+          throw signal?.aborted ? createAbortError(signal) : err;
+        }
+        if (err instanceof DiscordRateLimitError) {
+          if (attempt >= this.maxRetries) {
+            throw new Error(
+              `Discord API rate limited (429) during uploadChunk after ${this.maxRetries} retries`
+            );
+          }
+          const fallbackDelayMs = 500 * Math.pow(2, attempt);
+          const boundedDelayMs = Math.min(
+            this.maxRetryDelayMs,
+            Math.max(0, err.retryAfterMs ?? fallbackDelayMs)
+          );
+          await this.sleep(boundedDelayMs, signal);
+          continue;
+        }
+        throw err;
+      }
+    }
 
-    const parsed = await this.parseUploadResponse(response);
-    return {
-      ...parsed,
-      bufferSafeToReuse: allSafe,
-    };
+    throw new Error("Discord API rate limited (429) during uploadChunk");
   }
 
   async resignMessageAttachment(webhookUrl: string, messageId: string): Promise<ResignedAttachmentResult> {

@@ -23,6 +23,8 @@ import {
   DiscordTransientError,
   type ResignedAttachmentResult,
   type UploadedChunkResult,
+  createAbortError,
+  isAbortError,
 } from "../discord.js";
 import {
   AsyncSemaphore,
@@ -174,7 +176,12 @@ export class StorageService {
   private readonly chunkBufferPool: Buffer[] = [];
   private readonly inflightResigns = new Map<string, Promise<ResignedAttachmentResult>>();
 
-  constructor(db: VaultDb, discord: DiscordClient, config: ServerConfig) {
+  constructor(
+    db: VaultDb,
+    discord: DiscordClient,
+    config: ServerConfig,
+    options?: { nowImpl?: () => number }
+  ) {
     this.db = db;
     this.discord = discord;
     this.config = config;
@@ -190,6 +197,7 @@ export class StorageService {
     this.webhookScheduler = new WebhookScheduler(db, {
       maxConcurrentChunks: maxConcurrent,
       maxConcurrentPerWebhook: maxPerWebhook,
+      nowImpl: options?.nowImpl,
     });
   }
 
@@ -261,7 +269,8 @@ export class StorageService {
   async uploadCiphertextWithFailover(
     ownerId: string,
     ciphertext: Uint8Array,
-    attachmentName: string
+    attachmentName: string,
+    signal?: AbortSignal
   ): Promise<{
     uploaded: UploadedChunkResult;
     webhookId: string | null;
@@ -274,15 +283,24 @@ export class StorageService {
     let allAttemptsSafe = true;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      const lease = this.webhookScheduler.acquireWebhook(ownerId, excludeUrls);
+      if (signal?.aborted) {
+        throw createAbortError(signal);
+      }
+      const lease = await this.webhookScheduler.acquireWebhookAsync(ownerId, {
+        excludeUrls,
+        signal,
+        sleepImpl: (ms, sig) => this.discord.sleep(ms, sig),
+        maxWaitChunkMs: maxRetryDelayMs,
+      });
       try {
-        if (lease.waitMs > 0) {
-          await this.discord.sleep(Math.min(maxRetryDelayMs, lease.waitMs));
+        if (signal?.aborted) {
+          throw createAbortError(signal);
         }
         const uploaded = await this.discord.uploadChunkSingleAttempt(
           lease.url,
           ciphertext,
-          attachmentName
+          attachmentName,
+          signal
         );
         if (uploaded.rateLimit) {
           this.webhookScheduler.reportResponseRateLimit(lease.url, uploaded.rateLimit);
@@ -298,12 +316,17 @@ export class StorageService {
         };
       } catch (err) {
         allAttemptsSafe = false;
+        if (signal?.aborted || isAbortError(err)) {
+          throw signal?.aborted ? createAbortError(signal) : err;
+        }
         if (err instanceof DiscordRateLimitError) {
-          const fallbackDelayMs = 500 * Math.pow(2, attempt);
-          const retryMs = Math.min(
-            maxRetryDelayMs,
-            Math.max(0, err.retryAfterMs ?? fallbackDelayMs)
-          );
+          const fallbackDelayMs = Math.min(maxRetryDelayMs, 500 * Math.pow(2, attempt));
+          const retryMs =
+            err.retryAfterMs !== null &&
+            Number.isFinite(err.retryAfterMs) &&
+            err.retryAfterMs >= 0
+              ? err.retryAfterMs
+              : fallbackDelayMs;
           this.webhookScheduler.reportRateLimit(lease.url, retryMs, err.isGlobal);
           if (!err.isGlobal) {
             excludeUrls.add(lease.url);
@@ -369,6 +392,13 @@ export class StorageService {
     const inFlight = new Set<Promise<void>>();
     let firstError: unknown = null;
     let aborted = false;
+    const streamAbortController = new AbortController();
+    const markAborted = (reason?: unknown): void => {
+      aborted = true;
+      if (!streamAbortController.signal.aborted) {
+        streamAbortController.abort(reason);
+      }
+    };
 
     const takeBytesInto = (dest: Buffer, count: number): void => {
       let written = 0;
@@ -395,7 +425,14 @@ export class StorageService {
       if (firstError !== null) {
         throw firstError;
       }
-      await this.chunkSemaphore.acquire();
+      try {
+        await this.chunkSemaphore.acquire(streamAbortController.signal);
+      } catch (acqErr) {
+        if (firstError !== null) {
+          throw firstError;
+        }
+        throw acqErr;
+      }
       if (firstError !== null) {
         this.chunkSemaphore.release();
         throw firstError;
@@ -449,7 +486,12 @@ export class StorageService {
             webhookId,
             webhookUrl,
             bufferSafeToReuse: uploadSafe,
-          } = await this.uploadCiphertextWithFailover(ownerId, ciphertext, attachmentName);
+          } = await this.uploadCiphertextWithFailover(
+            ownerId,
+            ciphertext,
+            attachmentName,
+            streamAbortController.signal
+          );
           bufferSafeToReuse = uploadSafe;
           if (aborted) {
             this.db.enqueuePendingDiscordDeleteRaw(uploaded.messageId, webhookUrl);
@@ -478,7 +520,7 @@ export class StorageService {
           if (firstError === null) {
             firstError = err;
           }
-          aborted = true;
+          markAborted(err);
         } finally {
           if (bufferSafeToReuse) {
             this.releaseChunkBuffer(leasedBuf);
@@ -514,8 +556,10 @@ export class StorageService {
 
           totalSeenBytes += value.byteLength;
           if (totalSeenBytes > availableQuotaBytes) {
+            const quotaErr = new QuotaExceededError();
+            markAborted(quotaErr);
             await reader.cancel().catch(() => {});
-            throw new QuotaExceededError();
+            throw quotaErr;
           }
 
           md5.update(value);
@@ -562,7 +606,7 @@ export class StorageService {
         md5Hex: md5.digest("hex"),
       };
     } catch (err) {
-      aborted = true;
+      markAborted(err);
       if (reader) {
         await reader.cancel().catch(() => {});
       }
