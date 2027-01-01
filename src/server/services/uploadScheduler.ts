@@ -1,4 +1,5 @@
 import type { VaultDb } from "../db.js";
+import type { DiscordRateLimitInfo } from "../discord.js";
 
 export class NoWebhookConfiguredError extends Error {
   readonly status = 503;
@@ -101,20 +102,30 @@ export interface WebhookLease {
 
 export interface WebhookSchedulerOptions {
   maxConcurrentChunks: number;
+  maxConcurrentPerWebhook?: number;
   nowImpl?: () => number;
+}
+
+interface ProactiveRateLimitState {
+  remaining: number;
+  resetAtMs: number;
 }
 
 /**
  * Rate-limit-aware, least-in-flight webhook scheduler with cached decrypted admin pool.
  * - Caches decrypted enabled admin webhooks in memory and auto-invalidates on explicit
  *   invalidateCache() calls OR whenever VaultDb.getWebhookPoolVersion() advances.
- * - Tracks per-webhook in-flight count and HTTP 429 cooldown windows.
+ * - Tracks per-webhook in-flight count, proactive X-RateLimit headers, global rate-limit
+ *   cooldowns, HTTP 429 cooldown windows, and transient failure cooldowns.
+ * - Supports bounded per-webhook pipelining while filling idle webhooks first and avoiding
+ *   over-pipelining past remaining rate-limit quota.
  * - Routes users with an allowed BYO webhook exclusively to their BYO webhook with
  *   recommendedConcurrency = 1 to avoid self-rate-limiting.
  */
 export class WebhookScheduler {
   private readonly db: VaultDb;
   private readonly maxConcurrentChunks: number;
+  private readonly maxConcurrentPerWebhook: number;
   private readonly nowImpl: () => number;
 
   private cachedAdminWebhooks: CachedWebhook[] | null = null;
@@ -123,11 +134,21 @@ export class WebhookScheduler {
 
   private readonly inFlightByUrl = new Map<string, number>();
   private readonly cooldownUntilByUrl = new Map<string, number>();
+  private readonly proactiveByUrl = new Map<string, ProactiveRateLimitState>();
+  private globalCooldownUntilMs = 0;
 
   constructor(db: VaultDb, options: WebhookSchedulerOptions) {
     this.db = db;
     this.maxConcurrentChunks = Math.max(1, options.maxConcurrentChunks);
+    this.maxConcurrentPerWebhook = Math.max(
+      1,
+      Math.floor(options.maxConcurrentPerWebhook ?? 2)
+    );
     this.nowImpl = options.nowImpl ?? Date.now;
+  }
+
+  get maxPerWebhook(): number {
+    return this.maxConcurrentPerWebhook;
   }
 
   invalidateCache(): void {
@@ -155,10 +176,39 @@ export class WebhookScheduler {
     const activeUrls = new Set(activeWebhooks.map((w) => w.url));
     const now = this.nowImpl();
     for (const [url, until] of this.cooldownUntilByUrl.entries()) {
-      if (!activeUrls.has(url) && until <= now && (this.inFlightByUrl.get(url) ?? 0) === 0) {
+      if (until <= now || (!activeUrls.has(url) && until <= now && (this.inFlightByUrl.get(url) ?? 0) === 0)) {
         this.cooldownUntilByUrl.delete(url);
       }
     }
+    for (const [url, state] of this.proactiveByUrl.entries()) {
+      if (state.resetAtMs <= now || (!activeUrls.has(url) && (this.inFlightByUrl.get(url) ?? 0) === 0)) {
+        this.proactiveByUrl.delete(url);
+      }
+    }
+    if (this.globalCooldownUntilMs > 0 && this.globalCooldownUntilMs <= now) {
+      this.globalCooldownUntilMs = 0;
+    }
+  }
+
+  private getEffectiveCooldownUntil(url: string, inFlight: number, now: number): number {
+    let effectiveUntil = this.cooldownUntilByUrl.get(url) ?? 0;
+    if (effectiveUntil > 0 && effectiveUntil <= now) {
+      this.cooldownUntilByUrl.delete(url);
+      effectiveUntil = 0;
+    }
+
+    const proactive = this.proactiveByUrl.get(url);
+    if (proactive) {
+      if (proactive.resetAtMs <= now) {
+        this.proactiveByUrl.delete(url);
+      } else if (proactive.remaining <= inFlight) {
+        if (proactive.resetAtMs > effectiveUntil) {
+          effectiveUntil = proactive.resetAtMs;
+        }
+      }
+    }
+
+    return effectiveUntil;
   }
 
   private resolveByoWebhook(ownerId: string): string | null {
@@ -186,7 +236,10 @@ export class WebhookScheduler {
     if (enabledCount <= 0) {
       return 1;
     }
-    return Math.max(1, Math.min(this.maxConcurrentChunks, enabledCount));
+    return Math.max(
+      1,
+      Math.min(this.maxConcurrentChunks, enabledCount * this.maxConcurrentPerWebhook)
+    );
   }
 
   getInFlightCount(url: string): number {
@@ -194,13 +247,76 @@ export class WebhookScheduler {
   }
 
   getCooldownRemainingMs(url: string): number {
-    const until = this.cooldownUntilByUrl.get(url) ?? 0;
-    return Math.max(0, until - this.nowImpl());
+    const now = this.nowImpl();
+    const inFlight = this.inFlightByUrl.get(url) ?? 0;
+    const perUrlUntil = this.getEffectiveCooldownUntil(url, inFlight, now);
+    const effectiveUntil = Math.max(perUrlUntil, this.globalCooldownUntilMs);
+    return Math.max(0, effectiveUntil - now);
   }
 
-  reportRateLimit(url: string, retryAfterMs: number): void {
+  getGlobalCooldownRemainingMs(): number {
+    return Math.max(0, this.globalCooldownUntilMs - this.nowImpl());
+  }
+
+  reportResponseRateLimit(url: string, info: DiscordRateLimitInfo): void {
     const now = this.nowImpl();
-    const safeDelay = Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? Math.ceil(retryAfterMs) : 0;
+    const resetAfterMs =
+      info.resetAfterMs !== null && Number.isFinite(info.resetAfterMs) && info.resetAfterMs > 0
+        ? Math.ceil(info.resetAfterMs)
+        : 0;
+
+    if (info.isGlobal && resetAfterMs > 0) {
+      const nextGlobal = now + resetAfterMs;
+      if (nextGlobal > this.globalCooldownUntilMs) {
+        this.globalCooldownUntilMs = nextGlobal;
+      }
+    }
+
+    if (info.remaining !== null && Number.isFinite(info.remaining) && resetAfterMs > 0) {
+      const remaining = Math.max(0, Math.floor(info.remaining));
+      const resetAtMs = now + resetAfterMs;
+      const prev = this.proactiveByUrl.get(url);
+      if (!prev || prev.resetAtMs <= now || resetAtMs > prev.resetAtMs + 250) {
+        this.proactiveByUrl.set(url, { remaining, resetAtMs });
+      } else {
+        this.proactiveByUrl.set(url, {
+          remaining: Math.min(prev.remaining, remaining),
+          resetAtMs: Math.max(prev.resetAtMs, resetAtMs),
+        });
+      }
+
+      if (remaining <= 0) {
+        const prevUntil = this.cooldownUntilByUrl.get(url) ?? 0;
+        if (resetAtMs > prevUntil) {
+          this.cooldownUntilByUrl.set(url, resetAtMs);
+        }
+      }
+    } else if (info.remaining !== null && info.remaining > 0 && resetAfterMs === 0) {
+      this.proactiveByUrl.delete(url);
+    }
+  }
+
+  reportRateLimit(url: string, retryAfterMs: number, isGlobal = false): void {
+    const now = this.nowImpl();
+    const safeDelay =
+      Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? Math.ceil(retryAfterMs) : 0;
+    const nextUntil = now + safeDelay;
+    const prevUntil = this.cooldownUntilByUrl.get(url) ?? 0;
+    if (nextUntil > prevUntil) {
+      this.cooldownUntilByUrl.set(url, nextUntil);
+    }
+    if (isGlobal && nextUntil > this.globalCooldownUntilMs) {
+      this.globalCooldownUntilMs = nextUntil;
+    }
+  }
+
+  reportTransientFailure(url: string, cooldownMs = 3_000): void {
+    const now = this.nowImpl();
+    const safeDelay =
+      Number.isFinite(cooldownMs) && cooldownMs > 0 ? Math.ceil(cooldownMs) : 0;
+    if (safeDelay <= 0) {
+      return;
+    }
     const nextUntil = now + safeDelay;
     const prevUntil = this.cooldownUntilByUrl.get(url) ?? 0;
     if (nextUntil > prevUntil) {
@@ -210,15 +326,18 @@ export class WebhookScheduler {
 
   acquireWebhook(ownerId: string, excludeUrls?: ReadonlySet<string>): WebhookLease {
     const now = this.nowImpl();
+    if (this.globalCooldownUntilMs > 0 && this.globalCooldownUntilMs <= now) {
+      this.globalCooldownUntilMs = 0;
+    }
+    const globalWaitMs = Math.max(0, this.globalCooldownUntilMs - now);
 
     const byoUrl = this.resolveByoWebhook(ownerId);
     if (byoUrl) {
-      const cooldownUntil = this.cooldownUntilByUrl.get(byoUrl) ?? 0;
-      if (cooldownUntil > 0 && cooldownUntil <= now) {
-        this.cooldownUntilByUrl.delete(byoUrl);
-      }
-      const waitMs = Math.max(0, cooldownUntil - now);
-      this.inFlightByUrl.set(byoUrl, (this.inFlightByUrl.get(byoUrl) ?? 0) + 1);
+      const inFlight = this.inFlightByUrl.get(byoUrl) ?? 0;
+      const effectiveUntil = this.getEffectiveCooldownUntil(byoUrl, inFlight, now);
+      const webhookWaitMs = Math.max(0, effectiveUntil - now);
+      const waitMs = Math.max(webhookWaitMs, globalWaitMs);
+      this.inFlightByUrl.set(byoUrl, inFlight + 1);
       return {
         id: null,
         url: byoUrl,
@@ -236,9 +355,13 @@ export class WebhookScheduler {
     const count = enabled.length;
     const startCursor = this.rrCursor % count;
 
-    // Tier 1: Healthy (not in cooldown) and not in excludeUrls
-    // Tier 2: Healthy (ignoring excludeUrls)
-    // Tier 3: All in cooldown -> earliest cooldownUntilMs (breaking ties by lowest inFlight, then RR)
+    // Tier 1: Healthy, non-excluded, inFlight < maxConcurrentPerWebhook (lowest inFlight, then RR)
+    // Tier 2: Healthy, non-excluded (any inFlight, lowest inFlight, then RR)
+    // Tier 3: Healthy, any (ignoring excludeUrls, lowest inFlight, then RR)
+    // Tier 4: All in cooldown -> earliest cooldown expiry (lowest inFlight, then RR)
+    let bestUnderCapIdx = -1;
+    let bestUnderCapInFlight = Number.POSITIVE_INFINITY;
+
     let bestHealthyNonExcludedIdx = -1;
     let bestHealthyNonExcludedInFlight = Number.POSITIVE_INFINITY;
 
@@ -252,24 +375,30 @@ export class WebhookScheduler {
     for (let offset = 0; offset < count; offset++) {
       const idx = (startCursor + offset) % count;
       const wh = enabled[idx]!;
-      const cooldownUntil = this.cooldownUntilByUrl.get(wh.url) ?? 0;
       const inFlight = this.inFlightByUrl.get(wh.url) ?? 0;
+      const effectiveCooldownUntil = this.getEffectiveCooldownUntil(wh.url, inFlight, now);
 
-      if (cooldownUntil <= now) {
+      if (effectiveCooldownUntil <= now) {
         if (inFlight < bestHealthyAnyInFlight) {
           bestHealthyAnyInFlight = inFlight;
           bestHealthyAnyIdx = idx;
         }
-        if (!excludeUrls?.has(wh.url) && inFlight < bestHealthyNonExcludedInFlight) {
-          bestHealthyNonExcludedInFlight = inFlight;
-          bestHealthyNonExcludedIdx = idx;
+        if (!excludeUrls?.has(wh.url)) {
+          if (inFlight < bestHealthyNonExcludedInFlight) {
+            bestHealthyNonExcludedInFlight = inFlight;
+            bestHealthyNonExcludedIdx = idx;
+          }
+          if (inFlight < this.maxConcurrentPerWebhook && inFlight < bestUnderCapInFlight) {
+            bestUnderCapInFlight = inFlight;
+            bestUnderCapIdx = idx;
+          }
         }
       } else {
         if (
-          cooldownUntil < bestCooldownUntil ||
-          (cooldownUntil === bestCooldownUntil && inFlight < bestCooldownInFlight)
+          effectiveCooldownUntil < bestCooldownUntil ||
+          (effectiveCooldownUntil === bestCooldownUntil && inFlight < bestCooldownInFlight)
         ) {
-          bestCooldownUntil = cooldownUntil;
+          bestCooldownUntil = effectiveCooldownUntil;
           bestCooldownInFlight = inFlight;
           bestCooldownIdx = idx;
         }
@@ -277,17 +406,20 @@ export class WebhookScheduler {
     }
 
     let chosenIdx: number;
-    let waitMs = 0;
+    let webhookWaitMs = 0;
 
-    if (bestHealthyNonExcludedIdx !== -1) {
+    if (bestUnderCapIdx !== -1) {
+      chosenIdx = bestUnderCapIdx;
+    } else if (bestHealthyNonExcludedIdx !== -1) {
       chosenIdx = bestHealthyNonExcludedIdx;
     } else if (bestHealthyAnyIdx !== -1) {
       chosenIdx = bestHealthyAnyIdx;
     } else {
       chosenIdx = bestCooldownIdx;
-      waitMs = Math.max(0, bestCooldownUntil - now);
+      webhookWaitMs = Math.max(0, bestCooldownUntil - now);
     }
 
+    const waitMs = Math.max(webhookWaitMs, globalWaitMs);
     const chosen = enabled[chosenIdx]!;
     this.rrCursor = (chosenIdx + 1) % count;
     this.inFlightByUrl.set(chosen.url, (this.inFlightByUrl.get(chosen.url) ?? 0) + 1);

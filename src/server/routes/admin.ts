@@ -230,11 +230,7 @@ export function createAdminRoutes(
       mode,
       enabledPoolCount,
       maxConcurrentChunks: storage.maxConcurrentChunks,
-      effectiveConcurrency: byoOverrideActive
-        ? 1
-        : enabledPoolCount <= 0
-          ? 1
-          : Math.max(1, Math.min(storage.maxConcurrentChunks, enabledPoolCount)),
+      effectiveConcurrency: storage.getRecommendedConcurrency(userId),
       minChunkSizeBytes: storage.minChunkSizeBytes,
       chunkSizeBytes: storage.chunkSizeBytes,
       byoOverrideActive,

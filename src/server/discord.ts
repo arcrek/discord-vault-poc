@@ -9,7 +9,9 @@ const MESSAGE_ID_REGEX = /^[0-9A-Za-z_-]+$/;
 
 const DEFAULT_MAX_RETRIES = 5;
 const DEFAULT_MAX_RETRY_DELAY_MS = 30_000;
+const DEFAULT_UPLOAD_TIMEOUT_MS = 60_000;
 const MAX_CDN_REDIRECTS = 2;
+const TRANSIENT_HTTP_STATUSES = new Set([408, 500, 502, 503, 504]);
 
 export function validateWebhookUrl(url: string): boolean {
   return typeof url === "string" && DISCORD_WEBHOOK_URL_REGEX.test(url);
@@ -105,6 +107,14 @@ export class WebhookPool {
   }
 }
 
+export interface DiscordRateLimitInfo {
+  limit: number | null;
+  remaining: number | null;
+  resetAfterMs: number | null;
+  bucket: string | null;
+  isGlobal: boolean;
+}
+
 export interface UploadedChunkResult {
   messageId: string;
   cdnUrl: string;
@@ -114,6 +124,7 @@ export interface UploadedChunkResult {
    * the HTTP transport (either copied into a Blob or the streaming multipart body fully drained).
    */
   bufferSafeToReuse?: boolean;
+  rateLimit?: DiscordRateLimitInfo;
 }
 
 export interface ResignedAttachmentResult {
@@ -121,19 +132,55 @@ export interface ResignedAttachmentResult {
   expiresAt: number | null;
 }
 
+export interface DiscordRateLimitErrorOptions {
+  message?: string;
+  isGlobal?: boolean;
+  rateLimit?: DiscordRateLimitInfo;
+}
+
 export class DiscordRateLimitError extends Error {
   readonly status = 429;
   readonly retryAfterMs: number | null;
   readonly contextLabel: string;
+  readonly isGlobal: boolean;
+  readonly rateLimit?: DiscordRateLimitInfo;
 
-  constructor(retryAfterMs: number | null, contextLabel: string, message?: string) {
+  constructor(
+    retryAfterMs: number | null,
+    contextLabel: string,
+    messageOrOptions?: string | DiscordRateLimitErrorOptions,
+    options?: Omit<DiscordRateLimitErrorOptions, "message">
+  ) {
+    const resolvedOptions: DiscordRateLimitErrorOptions | undefined =
+      typeof messageOrOptions === "string" ? options : messageOrOptions;
+    const customMessage =
+      typeof messageOrOptions === "string" ? messageOrOptions : messageOrOptions?.message;
+    const isGlobal = resolvedOptions?.isGlobal ?? resolvedOptions?.rateLimit?.isGlobal ?? false;
     super(
-      message ??
-        `Discord API rate limited (429) during ${contextLabel}${retryAfterMs !== null ? ` (retryAfterMs=${retryAfterMs})` : ""}`
+      customMessage ??
+        `Discord API rate limited (429${isGlobal ? " global" : ""}) during ${contextLabel}${retryAfterMs !== null ? ` (retryAfterMs=${retryAfterMs})` : ""}`
     );
     this.name = "DiscordRateLimitError";
     this.retryAfterMs = retryAfterMs;
     this.contextLabel = contextLabel;
+    this.isGlobal = isGlobal;
+    this.rateLimit = resolvedOptions?.rateLimit;
+  }
+}
+
+export class DiscordTransientError extends Error {
+  readonly retryable = true;
+  readonly status: number | null;
+  readonly isTimeout: boolean;
+
+  constructor(
+    message: string,
+    options: { status?: number | null; isTimeout?: boolean } = {}
+  ) {
+    super(message);
+    this.name = "DiscordTransientError";
+    this.status = options.status ?? null;
+    this.isTimeout = options.isTimeout ?? false;
   }
 }
 
@@ -142,6 +189,7 @@ export interface DiscordClientOptions {
   sleepImpl?: (ms: number) => Promise<void>;
   maxRetries?: number;
   maxRetryDelayMs?: number;
+  uploadTimeoutMs?: number;
   /**
    * Streams RFC 7578 multipart/form-data directly from the caller's Uint8Array view without
    * allocating a Web Blob copy (~9.5 MiB saved per chunk). Defaults to `true` when using the
@@ -154,12 +202,28 @@ interface DiscordMessagePayload {
   id?: unknown;
   attachments?: Array<{ url?: unknown }>;
   retry_after?: unknown;
+  global?: unknown;
 }
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
     setTimeout(resolve, ms);
   });
+}
+
+function parseOptionalNonNegativeInt(headerValue: string | null): number | null {
+  if (!headerValue) {
+    return null;
+  }
+  const trimmed = headerValue.trim();
+  if (trimmed === "") {
+    return null;
+  }
+  const numeric = Number(trimmed);
+  if (!Number.isFinite(numeric) || numeric < 0) {
+    return null;
+  }
+  return Math.floor(numeric);
 }
 
 function parseRetryAfterHeaderMs(headerValue: string | null): number | null {
@@ -181,26 +245,65 @@ function parseRetryAfterHeaderMs(headerValue: string | null): number | null {
   return null;
 }
 
-async function extractRetryAfterMs(response: Response): Promise<number | null> {
-  let delayMs = parseRetryAfterHeaderMs(response.headers.get("retry-after"));
-  if (delayMs === null) {
-    delayMs = parseRetryAfterHeaderMs(response.headers.get("x-ratelimit-reset-after"));
-  }
+function parseRateLimitHeaders(headers: Headers): DiscordRateLimitInfo {
+  const limit = parseOptionalNonNegativeInt(headers.get("x-ratelimit-limit"));
+  const remaining = parseOptionalNonNegativeInt(headers.get("x-ratelimit-remaining"));
+  const resetAfterMs = parseRetryAfterHeaderMs(headers.get("x-ratelimit-reset-after"));
+  const rawBucket = headers.get("x-ratelimit-bucket")?.trim() ?? "";
+  const bucket = rawBucket !== "" ? rawBucket : null;
+  const rawGlobal = headers.get("x-ratelimit-global")?.trim().toLowerCase() ?? "";
+  const isGlobal = rawGlobal === "true" || rawGlobal === "1";
 
-  if (delayMs === null) {
-    try {
-      const body = (await response.json()) as DiscordMessagePayload;
-      if (typeof body?.retry_after === "number" && Number.isFinite(body.retry_after) && body.retry_after >= 0) {
-        delayMs = Math.ceil(body.retry_after * 1000);
-      }
-    } catch {
-      // Ignore non-JSON 429 bodies
+  return {
+    limit,
+    remaining,
+    resetAfterMs,
+    bucket,
+    isGlobal,
+  };
+}
+
+async function extract429RateLimitDetails(response: Response): Promise<{
+  delayMs: number | null;
+  isGlobal: boolean;
+  rateLimit: DiscordRateLimitInfo;
+}> {
+  const headerInfo = parseRateLimitHeaders(response.headers);
+  const retryAfterHeaderMs = parseRetryAfterHeaderMs(response.headers.get("retry-after"));
+
+  let jsonRetryAfterMs: number | null = null;
+  let jsonGlobal = false;
+
+  try {
+    const body = (await response.json()) as DiscordMessagePayload;
+    if (
+      typeof body?.retry_after === "number" &&
+      Number.isFinite(body.retry_after) &&
+      body.retry_after >= 0
+    ) {
+      jsonRetryAfterMs = Math.ceil(body.retry_after * 1000);
     }
-  } else {
+    if (body?.global === true) {
+      jsonGlobal = true;
+    }
+  } catch {
     await response.body?.cancel().catch(() => {});
   }
 
-  return delayMs;
+  const delayMs = retryAfterHeaderMs ?? headerInfo.resetAfterMs ?? jsonRetryAfterMs;
+  const isGlobal = headerInfo.isGlobal || jsonGlobal;
+  const rateLimit: DiscordRateLimitInfo = {
+    ...headerInfo,
+    resetAfterMs: headerInfo.resetAfterMs ?? delayMs,
+    isGlobal,
+  };
+
+  return { delayMs, isGlobal, rateLimit };
+}
+
+async function extractRetryAfterMs(response: Response): Promise<number | null> {
+  const details = await extract429RateLimitDetails(response);
+  return details.delayMs;
 }
 
 export class DiscordClient {
@@ -208,6 +311,7 @@ export class DiscordClient {
   private readonly sleepImpl: (ms: number) => Promise<void>;
   private readonly maxRetries: number;
   private readonly maxRetryDelayMs: number;
+  private readonly uploadTimeoutMs: number;
   private readonly useStreamingMultipart: boolean;
 
   constructor(options: DiscordClientOptions = {}) {
@@ -215,15 +319,20 @@ export class DiscordClient {
     this.sleepImpl = options.sleepImpl ?? defaultSleep;
     this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
     this.maxRetryDelayMs = options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
+    this.uploadTimeoutMs = Math.max(
+      1,
+      Math.floor(options.uploadTimeoutMs ?? DEFAULT_UPLOAD_TIMEOUT_MS)
+    );
     this.useStreamingMultipart = options.useStreamingMultipart ?? options.fetchImpl === undefined;
   }
 
   private buildUploadRequestInit(
     chunkBytes: Uint8Array,
-    filename: string
-  ): { init: RequestInit; isBufferSafeToReuse: () => boolean } {
+    filename: string,
+    signal?: AbortSignal
+  ): { init: RequestInit; isBufferSafeToReuse: () => boolean; cleanup: () => void } {
     if (this.useStreamingMultipart) {
-      const STREAM_SLICE_BYTES = 64 * 1024;
+      const STREAM_SLICE_BYTES = 256 * 1024;
       const boundary = `----DiscordVault${crypto.randomBytes(12).toString("hex")}`;
       const safeFilename = filename.replace(/[^\x20-\x7E]|["\\;\r\n]/g, "_");
       const headerBuf = Buffer.from(
@@ -241,11 +350,53 @@ export class DiscordClient {
 
       let stage: "header" | "body" | "footer" | "done" = "header";
       let offset = 0;
-      let cancelled = false;
+      let cancelled = signal?.aborted ?? false;
       let bodyFullyDrained = false;
+      let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+
+      const onAbort = () => {
+        cancelled = true;
+        stage = "done";
+        if (!bodyFullyDrained && streamController) {
+          try {
+            streamController.error(signal?.reason ?? new Error("Aborted"));
+          } catch {
+            // Ignore if stream is already closed/errored
+          }
+        }
+      };
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+        } else {
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }
 
       const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+          if (signal?.aborted) {
+            cancelled = true;
+            stage = "done";
+            try {
+              controller.error(signal.reason ?? new Error("Aborted"));
+            } catch {
+              // Ignore if stream is already errored
+            }
+          }
+        },
         pull(controller) {
+          if (signal?.aborted) {
+            cancelled = true;
+            stage = "done";
+            try {
+              controller.error(signal.reason ?? new Error("Aborted"));
+            } catch {
+              // Ignore if stream is already closed/errored
+            }
+            return;
+          }
           if (cancelled || stage === "done") {
             return;
           }
@@ -256,7 +407,7 @@ export class DiscordClient {
           }
           if (stage === "body") {
             const end = Math.min(chunkBytes.byteLength, offset + STREAM_SLICE_BYTES);
-            // Copy each small 64 KiB slice so Undici/libuv never retains a pointer into caller's pooled slotBuf
+            // Copy each 256 KiB slice so Undici/libuv never retains a pointer into caller's pooled slotBuf
             const sliceCopy = Buffer.allocUnsafe(end - offset);
             sliceCopy.set(chunkBytes.subarray(offset, end), 0);
             offset = end;
@@ -287,10 +438,14 @@ export class DiscordClient {
             "Content-Length": String(contentLength),
           },
           body,
+          ...(signal ? { signal } : {}),
           // Node/Undici requires duplex: "half" for ReadableStream request bodies
           ...({ duplex: "half" } as Record<string, unknown>),
         },
-        isBufferSafeToReuse: () => bodyFullyDrained && !cancelled,
+        isBufferSafeToReuse: () => bodyFullyDrained && !cancelled && !signal?.aborted,
+        cleanup: () => {
+          signal?.removeEventListener("abort", onAbort);
+        },
       };
     }
 
@@ -304,8 +459,10 @@ export class DiscordClient {
       init: {
         method: "POST",
         body: form,
+        ...(signal ? { signal } : {}),
       },
-      isBufferSafeToReuse: () => true,
+      isBufferSafeToReuse: () => !signal?.aborted,
+      cleanup: () => {},
     };
   }
 
@@ -355,6 +512,7 @@ export class DiscordClient {
       throw new Error(`Discord uploadChunk failed with HTTP ${response.status}`);
     }
 
+    const rateLimit = parseRateLimitHeaders(response.headers);
     const payload = (await response.json()) as DiscordMessagePayload;
     const messageId = typeof payload?.id === "string" ? payload.id : "";
     const cdnUrl =
@@ -370,6 +528,7 @@ export class DiscordClient {
       messageId,
       cdnUrl,
       expiresAt: parseDiscordCdnExpiry(cdnUrl),
+      rateLimit,
     };
   }
 
@@ -383,26 +542,80 @@ export class DiscordClient {
     }
 
     const endpoint = `${webhookUrl}?wait=true`;
-    const built = this.buildUploadRequestInit(chunkBytes, filename);
+    const controller = new AbortController();
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const built = this.buildUploadRequestInit(chunkBytes, filename, controller.signal);
 
-    let response: Response;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        const timeoutErr = new DiscordTransientError(
+          `Discord uploadChunk timed out after ${this.uploadTimeoutMs}ms`,
+          { status: null, isTimeout: true }
+        );
+        controller.abort(timeoutErr);
+        reject(timeoutErr);
+      }, this.uploadTimeoutMs);
+    });
+    timeoutPromise.catch(() => {});
+
     try {
-      response = await this.fetchImpl(endpoint, built.init);
-    } catch (err) {
-      const message = err instanceof Error ? redactWebhookSecrets(err.message) : "Network error";
-      throw new Error(`Discord request failed during uploadChunk: ${message}`);
-    }
+      let response: Response;
+      const fetchPromise = this.fetchImpl(endpoint, built.init);
+      fetchPromise.catch(() => {});
+      try {
+        response = await Promise.race([fetchPromise, timeoutPromise]);
+      } catch (err) {
+        if (timedOut || err instanceof DiscordTransientError) {
+          throw err instanceof DiscordTransientError
+            ? err
+            : new DiscordTransientError(
+                `Discord uploadChunk timed out after ${this.uploadTimeoutMs}ms`,
+                { status: null, isTimeout: true }
+              );
+        }
+        const message = err instanceof Error ? redactWebhookSecrets(err.message) : "Network error";
+        throw new DiscordTransientError(
+          `Discord request failed during uploadChunk: ${message}`,
+          { status: null, isTimeout: false }
+        );
+      }
 
-    if (response.status === 429) {
-      const delayMs = await extractRetryAfterMs(response);
-      throw new DiscordRateLimitError(delayMs, "uploadChunk");
-    }
+      if (response.status === 429) {
+        const detailsPromise = extract429RateLimitDetails(response);
+        detailsPromise.catch(() => {});
+        const details = await Promise.race([detailsPromise, timeoutPromise]);
+        throw new DiscordRateLimitError(details.delayMs, "uploadChunk", {
+          isGlobal: details.isGlobal,
+          rateLimit: details.rateLimit,
+        });
+      }
 
-    const parsed = await this.parseUploadResponse(response);
-    return {
-      ...parsed,
-      bufferSafeToReuse: built.isBufferSafeToReuse(),
-    };
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        if (TRANSIENT_HTTP_STATUSES.has(response.status)) {
+          throw new DiscordTransientError(
+            `Discord uploadChunk failed with HTTP ${response.status}`,
+            { status: response.status, isTimeout: response.status === 408 }
+          );
+        }
+        throw new Error(`Discord uploadChunk failed with HTTP ${response.status}`);
+      }
+
+      const parsePromise = this.parseUploadResponse(response);
+      parsePromise.catch(() => {});
+      const parsed = await Promise.race([parsePromise, timeoutPromise]);
+      return {
+        ...parsed,
+        bufferSafeToReuse: built.isBufferSafeToReuse(),
+      };
+    } finally {
+      if (timer !== null) {
+        clearTimeout(timer);
+      }
+      built.cleanup();
+    }
   }
 
   async uploadChunk(webhookUrl: string, chunkBytes: Uint8Array, filename: string): Promise<UploadedChunkResult> {
@@ -415,12 +628,20 @@ export class DiscordClient {
 
     const response = await this.fetchWithRateLimitRetry(() => {
       const built = this.buildUploadRequestInit(chunkBytes, filename);
-      return this.fetchImpl(endpoint, built.init).then((res) => {
-        if (!built.isBufferSafeToReuse()) {
+      return this.fetchImpl(endpoint, built.init).then(
+        (res) => {
+          if (!built.isBufferSafeToReuse()) {
+            allSafe = false;
+          }
+          built.cleanup();
+          return res;
+        },
+        (err) => {
           allSafe = false;
+          built.cleanup();
+          throw err;
         }
-        return res;
-      });
+      );
     }, "uploadChunk");
 
     const parsed = await this.parseUploadResponse(response);

@@ -13,8 +13,13 @@ export const DEFAULT_HOST = "127.0.0.1";
 export const DEFAULT_CHUNK_SIZE_BYTES = DISCORD_STANDARD_MAX_CHUNK_BYTES; // 9.5 MiB
 export const DEFAULT_MIN_CHUNK_SIZE_BYTES = DEFAULT_RANDOM_MIN_CHUNK_BYTES; // 8 MiB
 export const MAX_CHUNK_SIZE_BYTES = DISCORD_STANDARD_MAX_CHUNK_BYTES; // 9.5 MiB
-export const DEFAULT_UPLOAD_MAX_CONCURRENT_CHUNKS = 4;
-export const MAX_UPLOAD_MAX_CONCURRENT_CHUNKS = 32;
+export const DEFAULT_UPLOAD_MAX_CONCURRENT_CHUNKS = 12;
+export const MAX_UPLOAD_MAX_CONCURRENT_CHUNKS = 64;
+export const DEFAULT_UPLOAD_MAX_CONCURRENT_PER_WEBHOOK = 2;
+export const MAX_UPLOAD_MAX_CONCURRENT_PER_WEBHOOK = 4;
+export const DEFAULT_DISCORD_UPLOAD_TIMEOUT_MS = 60_000;
+export const MIN_DISCORD_UPLOAD_TIMEOUT_MS = 5_000;
+export const MAX_DISCORD_UPLOAD_TIMEOUT_MS = 600_000;
 export const DEFAULT_DB_PATH = "./data/vault-v2.sqlite";
 export const DEFAULT_SESSION_TTL_DAYS = 7;
 export const DEFAULT_TRASH_RETENTION_DAYS = 30;
@@ -30,6 +35,8 @@ export interface ServerConfig {
   minChunkSizeBytes: number;
   maxChunkSizeBytes: number;
   uploadMaxConcurrentChunks?: number;
+  uploadMaxConcurrentPerWebhook?: number;
+  discordUploadTimeoutMs?: number;
   dbPath: string;
   masterKey: Buffer;
   webhookUrls: string[];
@@ -197,6 +204,8 @@ export function loadConfig(
   options: LoadConfigOptions = {}
 ): ServerConfig & {
   uploadMaxConcurrentChunks: number;
+  uploadMaxConcurrentPerWebhook: number;
+  discordUploadTimeoutMs: number;
   s3Host: string | null;
   s3Region: string;
   s3PathPrefix: string | null;
@@ -257,6 +266,38 @@ export function loadConfig(
   ) {
     throw new Error(
       `UPLOAD_MAX_CONCURRENT_CHUNKS must be between 1 and ${MAX_UPLOAD_MAX_CONCURRENT_CHUNKS}`
+    );
+  }
+
+  const uploadMaxConcurrentPerWebhook =
+    merged.UPLOAD_MAX_CONCURRENT_PER_WEBHOOK &&
+    merged.UPLOAD_MAX_CONCURRENT_PER_WEBHOOK.trim() !== ""
+      ? parseStrictInt(
+          merged.UPLOAD_MAX_CONCURRENT_PER_WEBHOOK,
+          "UPLOAD_MAX_CONCURRENT_PER_WEBHOOK"
+        )
+      : DEFAULT_UPLOAD_MAX_CONCURRENT_PER_WEBHOOK;
+
+  if (
+    uploadMaxConcurrentPerWebhook < 1 ||
+    uploadMaxConcurrentPerWebhook > MAX_UPLOAD_MAX_CONCURRENT_PER_WEBHOOK
+  ) {
+    throw new Error(
+      `UPLOAD_MAX_CONCURRENT_PER_WEBHOOK must be between 1 and ${MAX_UPLOAD_MAX_CONCURRENT_PER_WEBHOOK}`
+    );
+  }
+
+  const discordUploadTimeoutMs =
+    merged.DISCORD_UPLOAD_TIMEOUT_MS && merged.DISCORD_UPLOAD_TIMEOUT_MS.trim() !== ""
+      ? parseStrictInt(merged.DISCORD_UPLOAD_TIMEOUT_MS, "DISCORD_UPLOAD_TIMEOUT_MS")
+      : DEFAULT_DISCORD_UPLOAD_TIMEOUT_MS;
+
+  if (
+    discordUploadTimeoutMs < MIN_DISCORD_UPLOAD_TIMEOUT_MS ||
+    discordUploadTimeoutMs > MAX_DISCORD_UPLOAD_TIMEOUT_MS
+  ) {
+    throw new Error(
+      `DISCORD_UPLOAD_TIMEOUT_MS must be between ${MIN_DISCORD_UPLOAD_TIMEOUT_MS} and ${MAX_DISCORD_UPLOAD_TIMEOUT_MS}`
     );
   }
 
@@ -321,6 +362,8 @@ export function loadConfig(
     minChunkSizeBytes,
     maxChunkSizeBytes: MAX_CHUNK_SIZE_BYTES,
     uploadMaxConcurrentChunks,
+    uploadMaxConcurrentPerWebhook,
+    discordUploadTimeoutMs,
     dbPath,
     masterKey,
     webhookUrls,

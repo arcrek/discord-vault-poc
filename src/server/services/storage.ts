@@ -6,6 +6,7 @@ import {
 } from "../../shared/crypto.js";
 import {
   DEFAULT_UPLOAD_MAX_CONCURRENT_CHUNKS,
+  DEFAULT_UPLOAD_MAX_CONCURRENT_PER_WEBHOOK,
   type ServerConfig,
 } from "../config.js";
 import {
@@ -19,6 +20,7 @@ import type { ChunkRecord, NodeRecord, VaultDb } from "../db.js";
 import {
   type DiscordClient,
   DiscordRateLimitError,
+  DiscordTransientError,
   type ResignedAttachmentResult,
   type UploadedChunkResult,
 } from "../discord.js";
@@ -180,9 +182,14 @@ export class StorageService {
       1,
       config.uploadMaxConcurrentChunks ?? DEFAULT_UPLOAD_MAX_CONCURRENT_CHUNKS
     );
+    const maxPerWebhook = Math.max(
+      1,
+      config.uploadMaxConcurrentPerWebhook ?? DEFAULT_UPLOAD_MAX_CONCURRENT_PER_WEBHOOK
+    );
     this.chunkSemaphore = new AsyncSemaphore(maxConcurrent);
     this.webhookScheduler = new WebhookScheduler(db, {
       maxConcurrentChunks: maxConcurrent,
+      maxConcurrentPerWebhook: maxPerWebhook,
     });
   }
 
@@ -196,6 +203,10 @@ export class StorageService {
 
   get maxConcurrentChunks(): number {
     return this.chunkSemaphore.maxConcurrency;
+  }
+
+  get maxConcurrentPerWebhook(): number {
+    return this.webhookScheduler.maxPerWebhook;
   }
 
   invalidateWebhookCache(): void {
@@ -273,6 +284,9 @@ export class StorageService {
           ciphertext,
           attachmentName
         );
+        if (uploaded.rateLimit) {
+          this.webhookScheduler.reportResponseRateLimit(lease.url, uploaded.rateLimit);
+        }
         if (uploaded.bufferSafeToReuse === false) {
           allAttemptsSafe = false;
         }
@@ -290,12 +304,23 @@ export class StorageService {
             maxRetryDelayMs,
             Math.max(0, err.retryAfterMs ?? fallbackDelayMs)
           );
-          this.webhookScheduler.reportRateLimit(lease.url, retryMs);
-          excludeUrls.add(lease.url);
+          this.webhookScheduler.reportRateLimit(lease.url, retryMs, err.isGlobal);
+          if (!err.isGlobal) {
+            excludeUrls.add(lease.url);
+          }
           if (attempt >= maxRetries) {
             throw new Error(
               `Discord API rate limited (429) during uploadChunk after ${maxRetries} retries`
             );
+          }
+          continue;
+        }
+        if (err instanceof DiscordTransientError) {
+          const cooldownMs = Math.min(5_000, 1_000 * Math.pow(2, attempt));
+          this.webhookScheduler.reportTransientFailure(lease.url, cooldownMs);
+          excludeUrls.add(lease.url);
+          if (attempt >= maxRetries) {
+            throw err;
           }
           continue;
         }
