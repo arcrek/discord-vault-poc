@@ -11,7 +11,8 @@
 
 - **Server-Side DV3 Chunked AES-256-GCM Encryption & Parallel Uploads**:
   - Streams uploads directly into randomized chunk sizes (`MIN_CHUNK_SIZE_BYTES` to `CHUNK_SIZE_BYTES`, default `8 MiB – 9.5 MiB`; backward-compatible with existing variable-size chunks) safe under Discord's standard unboosted 10 MiB attachment ceiling.
-  - Supports parallel chunked upload sessions (`/api/uploads/*`) and concurrent streaming fan-out across multiple webhooks, bounded server-wide by `UPLOAD_MAX_CONCURRENT_CHUNKS` with a rate-limit-aware webhook scheduler that fails over immediately to healthy webhooks on HTTP `429`.
+  - Supports parallel chunked upload sessions (`/api/uploads/*`), a parallel multi-file Web UI upload pool sharing a single chunk concurrency budget with smooth XHR byte-level progress, and concurrent streaming fan-out across multiple webhooks.
+  - Bounded server-wide by `UPLOAD_MAX_CONCURRENT_CHUNKS` (default `12`, range `1–64`; lower to `4` on `<= 512 MB` VPS hosts) with per-webhook pipelining (`UPLOAD_MAX_CONCURRENT_PER_WEBHOOK`, default `2`, range `1–4` for admin pool webhooks; BYO webhooks stay `1`), proactive `X-RateLimit-*` + global cooldown tracking, per-chunk upstream timeouts (`DISCORD_UPLOAD_TIMEOUT_MS`), and immediate failover to healthy webhooks on HTTP `429` as well as transient `5xx`/network/timeout errors.
   - Derives a unique 256-bit key per file via HKDF-SHA256 from `VAULT_MASTER_KEY` and binds `("DV3", fileId, chunkIndex, isFinal, chunkByteOffset, plaintextSize)` into AAD — preventing bit-flip tampering, chunk reordering, cross-file swaps, truncation, and offset spoofing even on unknown-length chunked streams.
   - All Discord webhook URLs (admin pool, user BYO webhooks, and per-chunk webhook references) are encrypted at rest in SQLite (`node:sqlite`) with context-bound AES-256-GCM.
 - **HTTP `206 Partial Content` Streaming & CDN Re-Sign Deduplication**:
@@ -211,7 +212,9 @@ server {
 | `DB_PATH` | No | `./data/vault-v2.sqlite` | Path to the SQLite database file (`/app/data/vault-v2.sqlite` in Docker). |
 | `CHUNK_SIZE_BYTES` | No | `9961472` | Upper bound for randomized chunk sizing (`9.5 MiB` max ceiling). |
 | `MIN_CHUNK_SIZE_BYTES` | No | `8388608` | Lower bound for randomized chunk sizing (`8 MiB`, must be `<= CHUNK_SIZE_BYTES`). |
-| `UPLOAD_MAX_CONCURRENT_CHUNKS` | No | `4` | Global server-wide cap on concurrent in-flight encrypted chunk uploads (`1–32`). |
+| `UPLOAD_MAX_CONCURRENT_CHUNKS` | No | `12` | Global server-wide cap on concurrent in-flight encrypted chunk uploads (`1–64`; lower to `4` on `<= 512 MB` VPS hosts). |
+| `UPLOAD_MAX_CONCURRENT_PER_WEBHOOK` | No | `2` | Max concurrent chunk uploads pipelined per admin pool webhook (`1–4`; BYO webhooks stay `1`). |
+| `DISCORD_UPLOAD_TIMEOUT_MS` | No | `60000` | Per-chunk upstream Discord upload timeout in milliseconds (`5000–600000`). |
 | `DEFAULT_QUOTA_BYTES` | No | `10737418240` | Default per-user quota in bytes (`10 GiB`). |
 | `TRASH_RETENTION_DAYS` | No | `30` | Days before trashed items are permanently purged by the cleanup job. |
 | `ORPHAN_UPLOAD_HOURS` | No | `6` | Hours before incomplete `uploading` staging nodes are purged. |
