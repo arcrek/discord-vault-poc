@@ -315,6 +315,8 @@ export function uploadFileWithProgress(
   });
 }
 
+export const DEFAULT_CLIENT_MAX_CONCURRENCY = 16;
+
 function clampPoolLimit(value: number, fallback: number): number {
   if (!Number.isFinite(value)) return fallback;
   return Math.max(1, Math.floor(value));
@@ -333,8 +335,8 @@ export class ClientConcurrencyPool {
   private inUse = 0;
   private readonly waiters: PoolWaiter[] = [];
 
-  constructor(initialLimit = 6) {
-    this.capacity = clampPoolLimit(initialLimit, 6);
+  constructor(initialLimit = DEFAULT_CLIENT_MAX_CONCURRENCY) {
+    this.capacity = clampPoolLimit(initialLimit, DEFAULT_CLIENT_MAX_CONCURRENCY);
   }
 
   get limit(): number {
@@ -455,7 +457,6 @@ export interface UploadFileChunkedOptions {
 const RETRYABLE_UPLOAD_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
 const SPEED_WINDOW_MS = 4000;
 const PROGRESS_THROTTLE_MS = 80;
-const DEFAULT_CLIENT_MAX_CONCURRENCY = 16;
 
 function isRetryableUploadError(err: unknown): boolean {
   if (err instanceof ApiError) {
@@ -1100,6 +1101,383 @@ export async function uploadFileChunked(
     };
   } finally {
     externalSignal?.removeEventListener("abort", onExternalAbort);
+  }
+}
+
+export function normalizeUploadDestinationKey(
+  parentId: string | null,
+  fileName: string
+): string {
+  return `${parentId ?? "__root__"}::${fileName.trim()}`;
+}
+
+export interface ClientUploadQueueItem {
+  id: string;
+  file: File;
+  parentId: string | null;
+}
+
+export interface ClientUploadBatchSummary {
+  total: number;
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+  firstFileName: string;
+  disposed: boolean;
+}
+
+export interface ClientUploadQueueCallbacks {
+  onProgress?: (itemId: string, progress: ChunkedUploadProgress) => void;
+  onItemComplete?: (
+    item: ClientUploadQueueItem,
+    result: CompleteUploadSessionResponse
+  ) => void;
+  onItemError?: (item: ClientUploadQueueItem, error: Error) => void;
+  onItemCancelled?: (item: ClientUploadQueueItem) => void;
+  onBatchComplete?: (summary: ClientUploadBatchSummary) => void;
+  onSessionInitialized?: (
+    item: ClientUploadQueueItem,
+    session: InitUploadSessionResponse
+  ) => void;
+}
+
+export interface ClientUploadQueueOptions extends ClientUploadQueueCallbacks {
+  pool?: ClientConcurrencyPool;
+  maxConcurrency?: number;
+  overwrite?: boolean;
+  uploadImpl?: (
+    file: File,
+    options: UploadFileChunkedOptions
+  ) => Promise<CompleteUploadSessionResponse>;
+  uploadOptions?: Omit<
+    UploadFileChunkedOptions,
+    | "parentId"
+    | "overwrite"
+    | "maxConcurrency"
+    | "signal"
+    | "concurrencyPool"
+    | "onProgress"
+    | "onSessionInitialized"
+  >;
+}
+
+interface InternalUploadBatch {
+  total: number;
+  remaining: number;
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+  firstFileName: string;
+  settled: boolean;
+  resolveDone: (summary: ClientUploadBatchSummary) => void;
+}
+
+interface InternalUploadTask {
+  item: ClientUploadQueueItem;
+  destinationKey: string;
+  controller: AbortController;
+  batch: InternalUploadBatch;
+}
+
+export class ClientUploadQueue {
+  readonly pool: ClientConcurrencyPool;
+  private readonly maxConcurrency: number;
+  private readonly overwrite: boolean;
+  private readonly uploadImpl: (
+    file: File,
+    options: UploadFileChunkedOptions
+  ) => Promise<CompleteUploadSessionResponse>;
+  private readonly uploadOptions: ClientUploadQueueOptions["uploadOptions"];
+  private readonly callbacks: ClientUploadQueueCallbacks;
+
+  private readonly pending: InternalUploadTask[] = [];
+  private readonly activeDestinationKeys = new Set<string>();
+  private readonly controllers = new Map<string, AbortController>();
+  private readonly activeBatches = new Set<InternalUploadBatch>();
+  private activeFiles = 0;
+  private disposed = false;
+
+  constructor(options: ClientUploadQueueOptions = {}) {
+    this.maxConcurrency = clampPoolLimit(
+      options.maxConcurrency ?? DEFAULT_CLIENT_MAX_CONCURRENCY,
+      DEFAULT_CLIENT_MAX_CONCURRENCY
+    );
+    this.pool = options.pool ?? new ClientConcurrencyPool(this.maxConcurrency);
+    this.overwrite = options.overwrite ?? true;
+    this.uploadImpl = options.uploadImpl ?? uploadFileChunked;
+    this.uploadOptions = options.uploadOptions;
+    this.callbacks = {
+      onProgress: options.onProgress,
+      onItemComplete: options.onItemComplete,
+      onItemError: options.onItemError,
+      onItemCancelled: options.onItemCancelled,
+      onBatchComplete: options.onBatchComplete,
+      onSessionInitialized: options.onSessionInitialized,
+    };
+  }
+
+  get isDisposed(): boolean {
+    return this.disposed;
+  }
+
+  get activeCount(): number {
+    return this.activeFiles;
+  }
+
+  get pendingCount(): number {
+    return this.pending.length;
+  }
+
+  get activeDestinations(): ReadonlySet<string> {
+    return this.activeDestinationKeys;
+  }
+
+  getMaxActiveFiles(): number {
+    return Math.min(this.maxConcurrency, Math.max(4, this.pool.limit));
+  }
+
+  enqueue(items: ClientUploadQueueItem[]): Promise<ClientUploadBatchSummary> {
+    if (this.disposed || items.length === 0) {
+      return Promise.resolve({
+        total: items.length,
+        succeeded: 0,
+        failed: 0,
+        cancelled: 0,
+        firstFileName: items[0]?.file.name ?? "",
+        disposed: this.disposed,
+      });
+    }
+
+    let resolveDone!: (summary: ClientUploadBatchSummary) => void;
+    const donePromise = new Promise<ClientUploadBatchSummary>((resolve) => {
+      resolveDone = resolve;
+    });
+
+    const batch: InternalUploadBatch = {
+      total: items.length,
+      remaining: items.length,
+      succeeded: 0,
+      failed: 0,
+      cancelled: 0,
+      firstFileName: items[0]!.file.name,
+      settled: false,
+      resolveDone,
+    };
+    this.activeBatches.add(batch);
+
+    for (const item of items) {
+      const controller = new AbortController();
+      this.controllers.set(item.id, controller);
+      this.pending.push({
+        item,
+        destinationKey: normalizeUploadDestinationKey(item.parentId, item.file.name),
+        controller,
+        batch,
+      });
+    }
+
+    this.pump();
+    return donePromise;
+  }
+
+  cancel(itemId: string): boolean {
+    if (this.disposed) {
+      return false;
+    }
+
+    const controller = this.controllers.get(itemId);
+    if (controller) {
+      controller.abort();
+    }
+
+    const queuedIdx = this.pending.findIndex((task) => task.item.id === itemId);
+    if (queuedIdx !== -1) {
+      const [removedTask] = this.pending.splice(queuedIdx, 1);
+      this.controllers.delete(itemId);
+      if (removedTask) {
+        this.callbacks.onItemCancelled?.(removedTask.item);
+        this.finalizeTaskInBatch(removedTask.batch, "cancelled");
+      }
+      this.pump();
+      return true;
+    }
+
+    return Boolean(controller);
+  }
+
+  dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
+
+    const drainedPending = this.pending.splice(0, this.pending.length);
+    const allControllers = new Set<AbortController>(this.controllers.values());
+    for (const task of drainedPending) {
+      allControllers.add(task.controller);
+    }
+
+    this.controllers.clear();
+    this.activeDestinationKeys.clear();
+    this.activeFiles = 0;
+
+    const batchesToResolve = Array.from(this.activeBatches);
+    this.activeBatches.clear();
+
+    for (const controller of allControllers) {
+      controller.abort();
+    }
+
+    for (const batch of batchesToResolve) {
+      if (!batch.settled) {
+        batch.settled = true;
+        batch.remaining = 0;
+        batch.resolveDone({
+          total: batch.total,
+          succeeded: batch.succeeded,
+          failed: batch.failed,
+          cancelled: batch.cancelled,
+          firstFileName: batch.firstFileName,
+          disposed: true,
+        });
+      }
+    }
+  }
+
+  private finalizeTaskInBatch(
+    batch: InternalUploadBatch,
+    outcome: "succeeded" | "failed" | "cancelled"
+  ): void {
+    if (this.disposed || batch.settled) {
+      return;
+    }
+
+    if (outcome === "succeeded") {
+      batch.succeeded += 1;
+    } else if (outcome === "failed") {
+      batch.failed += 1;
+    } else {
+      batch.cancelled += 1;
+    }
+
+    batch.remaining -= 1;
+    if (batch.remaining <= 0) {
+      batch.settled = true;
+      this.activeBatches.delete(batch);
+      const summary: ClientUploadBatchSummary = {
+        total: batch.total,
+        succeeded: batch.succeeded,
+        failed: batch.failed,
+        cancelled: batch.cancelled,
+        firstFileName: batch.firstFileName,
+        disposed: false,
+      };
+      this.callbacks.onBatchComplete?.(summary);
+      batch.resolveDone(summary);
+    }
+  }
+
+  private pump(): void {
+    if (this.disposed) {
+      return;
+    }
+
+    while (
+      !this.disposed &&
+      this.activeFiles < this.getMaxActiveFiles() &&
+      this.pending.length > 0
+    ) {
+      let nextIdx = -1;
+      for (let i = 0; i < this.pending.length; i++) {
+        const candidate = this.pending[i]!;
+        if (candidate.controller.signal.aborted) {
+          nextIdx = i;
+          break;
+        }
+        if (!this.activeDestinationKeys.has(candidate.destinationKey)) {
+          nextIdx = i;
+          break;
+        }
+      }
+
+      if (nextIdx === -1) {
+        break;
+      }
+
+      const [task] = this.pending.splice(nextIdx, 1);
+      if (!task) {
+        break;
+      }
+
+      if (task.controller.signal.aborted) {
+        this.controllers.delete(task.item.id);
+        this.finalizeTaskInBatch(task.batch, "cancelled");
+        continue;
+      }
+
+      this.activeFiles += 1;
+      this.activeDestinationKeys.add(task.destinationKey);
+      void this.runTask(task);
+    }
+  }
+
+  private async runTask(task: InternalUploadTask): Promise<void> {
+    let outcome: "succeeded" | "failed" | "cancelled" = "failed";
+
+    try {
+      const result = await this.uploadImpl(task.item.file, {
+        ...this.uploadOptions,
+        parentId: task.item.parentId,
+        overwrite: this.overwrite,
+        maxConcurrency: this.maxConcurrency,
+        signal: task.controller.signal,
+        concurrencyPool: this.pool,
+        onSessionInitialized: (session) => {
+          if (this.disposed) return;
+          const targetLimit = Math.max(
+            1,
+            Math.min(this.maxConcurrency, session.recommendedConcurrency || 1)
+          );
+          this.pool.setLimit(targetLimit);
+          this.callbacks.onSessionInitialized?.(task.item, session);
+          this.pump();
+        },
+        onProgress: (progress) => {
+          if (this.disposed) return;
+          this.callbacks.onProgress?.(task.item.id, progress);
+        },
+      });
+
+      if (this.disposed) {
+        return;
+      }
+
+      outcome = "succeeded";
+      this.callbacks.onItemComplete?.(task.item, result);
+    } catch (err) {
+      if (this.disposed) {
+        return;
+      }
+
+      const isCancelled =
+        task.controller.signal.aborted || (err instanceof ApiError && err.aborted);
+      if (isCancelled) {
+        outcome = "cancelled";
+        this.callbacks.onItemCancelled?.(task.item);
+      } else {
+        outcome = "failed";
+        const error = err instanceof Error ? err : new Error("Tải lên thất bại");
+        this.callbacks.onItemError?.(task.item, error);
+      }
+    } finally {
+      if (!this.disposed) {
+        this.controllers.delete(task.item.id);
+        this.activeDestinationKeys.delete(task.destinationKey);
+        this.activeFiles = Math.max(0, this.activeFiles - 1);
+        this.finalizeTaskInBatch(task.batch, outcome);
+        this.pump();
+      }
+    }
   }
 }
 

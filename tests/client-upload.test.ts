@@ -3,6 +3,10 @@ import {
   ApiError,
   type ChunkedUploadProgress,
   ClientConcurrencyPool,
+  ClientUploadQueue,
+  DEFAULT_CLIENT_MAX_CONCURRENCY,
+  type UploadFileChunkedOptions,
+  normalizeUploadDestinationKey,
   uploadFileChunked,
 } from "../src/client/api.js";
 import { formatEta, formatSpeed } from "../src/client/utils/format.js";
@@ -1517,5 +1521,514 @@ describe("ClientConcurrencyPool", () => {
 
     pool.release();
     expect(pool.activeCount).toBe(0);
+  });
+
+  it("defaults to DEFAULT_CLIENT_MAX_CONCURRENCY (16) for default and non-finite initial limits", () => {
+    expect(DEFAULT_CLIENT_MAX_CONCURRENCY).toBe(16);
+
+    const defaultPool = new ClientConcurrencyPool();
+    expect(defaultPool.limit).toBe(DEFAULT_CLIENT_MAX_CONCURRENCY);
+
+    const nanPool = new ClientConcurrencyPool(Number.NaN);
+    expect(nanPool.limit).toBe(DEFAULT_CLIENT_MAX_CONCURRENCY);
+
+    const infPool = new ClientConcurrencyPool(Number.POSITIVE_INFINITY);
+    expect(infPool.limit).toBe(DEFAULT_CLIENT_MAX_CONCURRENCY);
+  });
+
+  it("caps uploadFileChunked default concurrency at DEFAULT_CLIENT_MAX_CONCURRENCY (16)", async () => {
+    const chunkCount = 20;
+    const chunkSize = 64;
+    const payload = new Uint8Array(chunkCount * chunkSize).fill(0x42);
+    const file = makeFile(payload, "default-cap-16.bin");
+    const plan = makeChunkPlan(payload.byteLength, chunkSize);
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    let releasedWave = false;
+    const waveGates: Array<() => void> = [];
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (method === "POST" && url === "/api/uploads/init") {
+        return jsonResponse(
+          {
+            uploadId: "up-cap-default-16",
+            chunks: plan,
+            recommendedConcurrency: 24,
+          } satisfies InitUploadSessionResponse,
+          201
+        );
+      }
+
+      const chunkMatch = url.match(/^\/api\/uploads\/up-cap-default-16\/chunks\/(\d+)$/);
+      if (method === "PUT" && chunkMatch) {
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+
+        if (!releasedWave) {
+          if (inFlight < DEFAULT_CLIENT_MAX_CONCURRENCY) {
+            await new Promise<void>((resolve) => {
+              waveGates.push(resolve);
+            });
+          } else {
+            releasedWave = true;
+            while (waveGates.length > 0) {
+              waveGates.shift()!();
+            }
+          }
+        }
+
+        inFlight -= 1;
+        return jsonResponse({ chunkIndex: Number(chunkMatch[1]), uploadedBytes: chunkSize });
+      }
+
+      if (method === "POST" && url === "/api/uploads/up-cap-default-16/complete") {
+        return jsonResponse(
+          {
+            node: makeNode({
+              id: "node-cap-default-16",
+              name: "default-cap-16.bin",
+              size: payload.byteLength,
+              totalChunks: chunkCount,
+            }),
+            overwritten: false,
+          } satisfies CompleteUploadSessionResponse,
+          201
+        );
+      }
+
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    };
+
+    const res = await uploadFileChunked(file, {
+      parentId: null,
+      fetchImpl,
+      sleepImpl: async () => {},
+    });
+
+    expect(res.node.id).toBe("node-cap-default-16");
+    expect(peakInFlight).toBe(DEFAULT_CLIENT_MAX_CONCURRENCY);
+  });
+});
+
+describe("ClientUploadQueue", () => {
+  it("normalizes destination keys with root fallback and trimmed filenames", () => {
+    expect(normalizeUploadDestinationKey(null, "same.bin")).toBe("__root__::same.bin");
+    expect(normalizeUploadDestinationKey(null, "  same.bin  ")).toBe("__root__::same.bin");
+    expect(normalizeUploadDestinationKey("folder-1", "same.bin")).toBe("folder-1::same.bin");
+    expect(normalizeUploadDestinationKey("folder-1", " same.bin\t")).toBe("folder-1::same.bin");
+  });
+
+  it("serializes same-destination uploads so newer upload commits last while distinct destinations run in parallel", async () => {
+    const events: string[] = [];
+    let releaseFirstSame!: () => void;
+    let firstSameStarted!: () => void;
+    let otherStarted!: () => void;
+    let otherFolderSameStarted!: () => void;
+
+    const firstSameStartedPromise = new Promise<void>((r) => {
+      firstSameStarted = r;
+    });
+    const otherStartedPromise = new Promise<void>((r) => {
+      otherStarted = r;
+    });
+    const otherFolderSameStartedPromise = new Promise<void>((r) => {
+      otherFolderSameStarted = r;
+    });
+    const firstSameGate = new Promise<void>((r) => {
+      releaseFirstSame = r;
+    });
+
+    let sameStartCount = 0;
+
+    const queue = new ClientUploadQueue({
+      uploadImpl: async (file, opts) => {
+        const key = normalizeUploadDestinationKey(opts.parentId, file.name);
+        if (key === "folder-1::same.bin") {
+          sameStartCount += 1;
+          const seq = sameStartCount;
+          events.push(`start:same#${seq}`);
+          if (seq === 1) {
+            firstSameStarted();
+            // Slow first upload
+            await firstSameGate;
+          }
+          // Second upload is fast (no gate)
+          events.push(`finish:same#${seq}`);
+          return {
+            node: makeNode({ id: `node-same-${seq}`, parentId: opts.parentId, name: file.name.trim() }),
+            overwritten: seq > 1,
+          };
+        }
+
+        if (key === "folder-1::other.bin") {
+          events.push("start:other");
+          otherStarted();
+          events.push("finish:other");
+          return {
+            node: makeNode({ id: "node-other", parentId: opts.parentId, name: file.name }),
+            overwritten: false,
+          };
+        }
+
+        if (key === "folder-2::same.bin") {
+          events.push("start:folder2-same");
+          otherFolderSameStarted();
+          events.push("finish:folder2-same");
+          return {
+            node: makeNode({ id: "node-folder2-same", parentId: opts.parentId, name: file.name }),
+            overwritten: false,
+          };
+        }
+
+        throw new Error(`Unexpected destination key: ${key}`);
+      },
+    });
+
+    const slowSame = makeFile(new Uint8Array(64).fill(1), "same.bin");
+    const fastSameTrimmed = makeFile(new Uint8Array(64).fill(2), "  same.bin  ");
+    const otherFile = makeFile(new Uint8Array(64).fill(3), "other.bin");
+    const otherFolderSame = makeFile(new Uint8Array(64).fill(4), "same.bin");
+
+    // Overlapping batches: batch 1 starts slow same.bin; batch 2 enqueues fast same.bin + distinct destinations
+    const batch1Promise = queue.enqueue([{ id: "b1-same", file: slowSame, parentId: "folder-1" }]);
+    await firstSameStartedPromise;
+
+    const batch2Promise = queue.enqueue([
+      { id: "b2-same", file: fastSameTrimmed, parentId: "folder-1" },
+      { id: "b2-other", file: otherFile, parentId: "folder-1" },
+      { id: "b2-f2-same", file: otherFolderSame, parentId: "folder-2" },
+    ]);
+
+    // Distinct destinations ("other.bin" in same folder and "same.bin" in another folder) run in parallel with first same.bin
+    await Promise.all([otherStartedPromise, otherFolderSameStartedPromise]);
+    await Promise.resolve();
+
+    // Second same.bin MUST NOT have started while first same.bin is still active
+    expect(sameStartCount).toBe(1);
+    expect(events).not.toContain("start:same#2");
+    expect(queue.activeDestinations.has("folder-1::same.bin")).toBe(true);
+    expect(queue.pendingCount).toBe(1);
+
+    // Release slow first upload -> second upload now starts and commits last
+    releaseFirstSame();
+    const [summary1, summary2] = await Promise.all([batch1Promise, batch2Promise]);
+
+    expect(summary1).toMatchObject({ total: 1, succeeded: 1, failed: 0, cancelled: 0, disposed: false });
+    expect(summary2).toMatchObject({ total: 3, succeeded: 3, failed: 0, cancelled: 0, disposed: false });
+    expect(events.indexOf("finish:same#1")).toBeLessThan(events.indexOf("start:same#2"));
+    expect(events.indexOf("start:other")).toBeLessThan(events.indexOf("finish:same#1"));
+    expect(events.indexOf("start:folder2-same")).toBeLessThan(events.indexOf("finish:same#1"));
+    expect(events[events.length - 1]).toBe("finish:same#2");
+    expect(queue.activeCount).toBe(0);
+    expect(queue.pendingCount).toBe(0);
+    expect(queue.activeDestinations.size).toBe(0);
+  });
+
+  it("releases destination lock immediately when active upload is cancelled or fails, and re-pumps when a queued task is cancelled", async () => {
+    // Part A: cancelling active upload unlocks second upload for same destination
+    let startedFirst!: () => void;
+    const startedFirstPromise = new Promise<void>((r) => {
+      startedFirst = r;
+    });
+    const cancelledIds: string[] = [];
+    const completedIds: string[] = [];
+    let attempt = 0;
+
+    const cancelQueue = new ClientUploadQueue({
+      onItemCancelled: (item) => cancelledIds.push(item.id),
+      onItemComplete: (item) => completedIds.push(item.id),
+      uploadImpl: async (file, opts) => {
+        attempt += 1;
+        if (attempt === 1) {
+          startedFirst();
+          return await new Promise<CompleteUploadSessionResponse>((_resolve, reject) => {
+            opts.signal?.addEventListener(
+              "abort",
+              () => reject(new ApiError("Đã hủy tải tệp lên", 0, true)),
+              { once: true }
+            );
+          });
+        }
+        return {
+          node: makeNode({ id: `node-${attempt}`, name: file.name }),
+          overwritten: true,
+        };
+      },
+    });
+
+    const f1 = makeFile(new Uint8Array(32).fill(1), "dup.bin");
+    const f2 = makeFile(new Uint8Array(32).fill(2), "dup.bin");
+    const f3 = makeFile(new Uint8Array(32).fill(3), "dup.bin");
+
+    const cancelBatchPromise = cancelQueue.enqueue([
+      { id: "item-1", file: f1, parentId: null },
+      { id: "item-2", file: f2, parentId: null },
+      { id: "item-3", file: f3, parentId: null },
+    ]);
+
+    await startedFirstPromise;
+    expect(cancelQueue.pendingCount).toBe(2);
+
+    // Cancel queued item-2 first: removed immediately without waiting for item-1
+    expect(cancelQueue.cancel("item-2")).toBe(true);
+    expect(cancelledIds).toEqual(["item-2"]);
+    expect(cancelQueue.pendingCount).toBe(1);
+
+    // Cancel active item-1: releases destination lock so item-3 runs and completes
+    expect(cancelQueue.cancel("item-1")).toBe(true);
+    const cancelSummary = await cancelBatchPromise;
+
+    expect(cancelSummary).toMatchObject({
+      total: 3,
+      succeeded: 1,
+      failed: 0,
+      cancelled: 2,
+      disposed: false,
+    });
+    expect(cancelledIds).toEqual(["item-2", "item-1"]);
+    expect(completedIds).toEqual(["item-3"]);
+    expect(cancelQueue.activeDestinations.size).toBe(0);
+
+    // Part B: failing active upload unlocks queued upload for same destination
+    const failedIds: string[] = [];
+    const recoveredIds: string[] = [];
+    let failAttempt = 0;
+
+    const failQueue = new ClientUploadQueue({
+      onItemError: (item) => failedIds.push(item.id),
+      onItemComplete: (item) => recoveredIds.push(item.id),
+      uploadImpl: async (file) => {
+        failAttempt += 1;
+        if (failAttempt === 1) {
+          throw new ApiError("Server failure", 500);
+        }
+        return {
+          node: makeNode({ id: "node-recovered", name: file.name }),
+          overwritten: true,
+        };
+      },
+    });
+
+    const failSummary = await failQueue.enqueue([
+      { id: "fail-1", file: f1, parentId: "folder-x" },
+      { id: "ok-2", file: f2, parentId: "folder-x" },
+    ]);
+
+    expect(failSummary).toMatchObject({
+      total: 2,
+      succeeded: 1,
+      failed: 1,
+      cancelled: 0,
+      disposed: false,
+    });
+    expect(failedIds).toEqual(["fail-1"]);
+    expect(recoveredIds).toEqual(["ok-2"]);
+    expect(failQueue.activeDestinations.size).toBe(0);
+  });
+
+  it("disposes cleanly on unmount: aborts active uploads, drains pending without starting, resolves batches, suppresses callbacks, and ignores post-dispose enqueues", async () => {
+    const startedIds: string[] = [];
+    const deletedSessions: string[] = [];
+    const callbackEvents: string[] = [];
+    const activeAbortObserved: string[] = [];
+    let activeStartedCount = 0;
+    let bothActiveStarted!: () => void;
+    const bothActiveStartedPromise = new Promise<void>((r) => {
+      bothActiveStarted = r;
+    });
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (method === "POST" && url === "/api/uploads/init") {
+        const body = JSON.parse(String(init?.body)) as { name: string; size: number };
+        startedIds.push(body.name);
+        return jsonResponse(
+          {
+            uploadId: `up-${body.name}`,
+            chunks: [{ chunkIndex: 0, offset: 0, size: body.size }],
+            recommendedConcurrency: 2,
+          } satisfies InitUploadSessionResponse,
+          201
+        );
+      }
+
+      const chunkMatch = url.match(/^\/api\/uploads\/(up-[^/]+)\/chunks\/0$/);
+      if (method === "PUT" && chunkMatch) {
+        activeStartedCount += 1;
+        if (activeStartedCount === 2) {
+          bothActiveStarted();
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          const onAbort = () => {
+            activeAbortObserved.push(chunkMatch[1]!);
+            reject(new DOMException("Aborted", "AbortError"));
+          };
+          if (init?.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          init?.signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+
+      const deleteMatch = url.match(/^\/api\/uploads\/(up-[^/]+)$/);
+      if (method === "DELETE" && deleteMatch) {
+        deletedSessions.push(deleteMatch[1]!);
+        return new Response(null, { status: 204 });
+      }
+
+      throw new Error(`Unexpected request: ${method} ${url}`);
+    };
+
+    const queue = new ClientUploadQueue({
+      maxConcurrency: 2,
+      uploadOptions: {
+        fetchImpl,
+        sleepImpl: async () => {},
+      },
+      onSessionInitialized: (item) => callbackEvents.push(`init:${item.id}`),
+      onProgress: (itemId) => callbackEvents.push(`progress:${itemId}`),
+      onItemComplete: (item) => callbackEvents.push(`complete:${item.id}`),
+      onItemError: (item) => callbackEvents.push(`error:${item.id}`),
+      onItemCancelled: (item) => callbackEvents.push(`cancel:${item.id}`),
+      onBatchComplete: () => callbackEvents.push("batchComplete"),
+    });
+
+    const files = Array.from({ length: 4 }, (_, i) =>
+      makeFile(new Uint8Array(64).fill(i), `dispose-${i}.bin`)
+    );
+
+    const batchPromise = queue.enqueue(
+      files.map((file, i) => ({
+        id: `d-${i}`,
+        file,
+        parentId: "folder-dispose",
+      }))
+    );
+
+    await bothActiveStartedPromise;
+    expect(startedIds).toEqual(["dispose-0.bin", "dispose-1.bin"]);
+    expect(queue.activeCount).toBe(2);
+    expect(queue.pendingCount).toBe(2);
+
+    // Clear pre-dispose init/progress events so we can assert zero post-dispose callbacks
+    callbackEvents.length = 0;
+
+    // Simulate DriveView unmount
+    queue.dispose();
+    // Second dispose call is a safe idempotent no-op
+    queue.dispose();
+
+    expect(queue.isDisposed).toBe(true);
+    expect(queue.activeCount).toBe(0);
+    expect(queue.pendingCount).toBe(0);
+    expect(queue.activeDestinations.size).toBe(0);
+
+    // Pending batch promise resolves cleanly with disposed: true
+    const summary = await batchPromise;
+    expect(summary).toMatchObject({
+      total: 4,
+      succeeded: 0,
+      failed: 0,
+      cancelled: 0,
+      disposed: true,
+    });
+
+    // Wait a tick for aborted uploadFileChunked cleanup (DELETE /api/uploads/:id) to flush
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Active uploads were aborted & cleaned up; pending tasks 2 and 3 NEVER called /api/uploads/init
+    expect(activeAbortObserved.sort()).toEqual(["up-dispose-0.bin", "up-dispose-1.bin"]);
+    expect(deletedSessions.sort()).toEqual(["up-dispose-0.bin", "up-dispose-1.bin"]);
+    expect(startedIds).toEqual(["dispose-0.bin", "dispose-1.bin"]);
+
+    // Zero notifications/callbacks emitted after dispose
+    expect(callbackEvents).toEqual([]);
+
+    // Post-dispose enqueue and cancel are complete no-ops
+    const postDisposeSummary = await queue.enqueue([
+      {
+        id: "after-dispose",
+        file: makeFile(new Uint8Array(32), "after.bin"),
+        parentId: null,
+      },
+    ]);
+    expect(postDisposeSummary).toMatchObject({
+      total: 1,
+      succeeded: 0,
+      failed: 0,
+      cancelled: 0,
+      disposed: true,
+    });
+    expect(queue.cancel("d-0")).toBe(false);
+    expect(startedIds).toEqual(["dispose-0.bin", "dispose-1.bin"]);
+    expect(callbackEvents).toEqual([]);
+  });
+
+  it("suppresses late callbacks if an in-flight upload resolves or invokes callbacks after dispose()", async () => {
+    let captureOpts!: UploadFileChunkedOptions;
+    let resolveUpload!: (res: CompleteUploadSessionResponse) => void;
+    let started!: () => void;
+    const startedPromise = new Promise<void>((r) => {
+      started = r;
+    });
+
+    const lateCallbacks: string[] = [];
+    const queue = new ClientUploadQueue({
+      onSessionInitialized: () => lateCallbacks.push("init"),
+      onProgress: () => lateCallbacks.push("progress"),
+      onItemComplete: () => lateCallbacks.push("complete"),
+      onItemError: () => lateCallbacks.push("error"),
+      onItemCancelled: () => lateCallbacks.push("cancel"),
+      onBatchComplete: () => lateCallbacks.push("batch"),
+      uploadImpl: (_file, opts) => {
+        captureOpts = opts;
+        started();
+        return new Promise<CompleteUploadSessionResponse>((resolve) => {
+          resolveUpload = resolve;
+        });
+      },
+    });
+
+    const batchPromise = queue.enqueue([
+      { id: "late-1", file: makeFile(new Uint8Array(16), "late.bin"), parentId: null },
+      { id: "late-2", file: makeFile(new Uint8Array(16), "late.bin"), parentId: null },
+    ]);
+
+    await startedPromise;
+    queue.dispose();
+    const summary = await batchPromise;
+    expect(summary.disposed).toBe(true);
+
+    // Even if a stubborn transport ignores abort and fires callbacks + resolves late, nothing leaks
+    captureOpts.onSessionInitialized?.({
+      uploadId: "up-late",
+      chunks: [{ chunkIndex: 0, offset: 0, size: 16 }],
+      recommendedConcurrency: 8,
+    });
+    captureOpts.onProgress?.({
+      percent: 50,
+      confirmedBytes: 8,
+      totalBytes: 16,
+      completedChunks: 0,
+      totalChunks: 1,
+      speedBytesPerSec: 100,
+      etaSeconds: 1,
+    });
+    resolveUpload({
+      node: makeNode({ id: "node-late", name: "late.bin" }),
+      overwritten: false,
+    });
+
+    await new Promise((r) => setTimeout(r, 10));
+    expect(lateCallbacks).toEqual([]);
+    expect(queue.activeCount).toBe(0);
+    expect(queue.pendingCount).toBe(0);
   });
 });

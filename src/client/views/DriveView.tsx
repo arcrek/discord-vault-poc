@@ -67,9 +67,11 @@ import type {
 } from "../../shared/types.js";
 import type { ToastAction } from "../App.js";
 import {
-  ApiError,
   type ChunkedUploadRetryInfo,
   ClientConcurrencyPool,
+  ClientUploadQueue,
+  type ClientUploadQueueItem,
+  DEFAULT_CLIENT_MAX_CONCURRENCY,
   copyNode,
   createFolder,
   listNodes,
@@ -79,7 +81,6 @@ import {
   restoreNode,
   searchNodes,
   trashNode,
-  uploadFileChunked,
 } from "../api.js";
 import { FileIcon } from "../components/FileIcon.js";
 import { PreviewDialog, type PreviewTarget } from "../components/PreviewDialog.js";
@@ -109,22 +110,6 @@ interface UploadItem {
   retryingChunk: ChunkedUploadRetryInfo | null;
   status: "uploading" | "done" | "error" | "cancelled";
   error?: string;
-}
-
-interface QueuedUploadBatch {
-  total: number;
-  remaining: number;
-  succeeded: number;
-  firstFileName: string;
-  resolveDone: () => void;
-}
-
-interface QueuedUploadTask {
-  itemId: string;
-  file: File;
-  targetParent: string | null;
-  controller: AbortController;
-  batch: QueuedUploadBatch;
 }
 
 export interface DriveViewProps {
@@ -198,10 +183,10 @@ export function DriveView({
   // Upload queue
   const [uploads, setUploads] = useState<UploadItem[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const uploadPoolRef = useRef<ClientConcurrencyPool>(new ClientConcurrencyPool(6));
-  const uploadControllersRef = useRef<Map<string, AbortController>>(new Map());
-  const pendingUploadQueueRef = useRef<QueuedUploadTask[]>([]);
-  const activeUploadFilesRef = useRef(0);
+  const uploadPoolRef = useRef<ClientConcurrencyPool>(
+    new ClientConcurrencyPool(DEFAULT_CLIENT_MAX_CONCURRENCY)
+  );
+  const uploadQueueRef = useRef<ClientUploadQueue | null>(null);
   const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Dialogs & menus
@@ -319,6 +304,7 @@ export function DriveView({
   }, [folderTree, transferMode, transferTarget]);
 
   const scheduleListingRefresh = useCallback(() => {
+    if (!mountedRef.current) return;
     if (refreshTimerRef.current !== null) {
       clearTimeout(refreshTimerRef.current);
     }
@@ -330,182 +316,127 @@ export function DriveView({
     }, 150);
   }, []);
 
-  const finalizeTaskInBatch = useCallback(
-    (batch: QueuedUploadBatch) => {
-      batch.remaining -= 1;
-      if (batch.remaining <= 0) {
-        if (batch.succeeded > 0) {
+  const createUploadQueue = useCallback(() => {
+    return new ClientUploadQueue({
+      pool: uploadPoolRef.current,
+      maxConcurrency: DEFAULT_CLIENT_MAX_CONCURRENCY,
+      overwrite: true,
+      onProgress: (itemId, p) => {
+        if (!mountedRef.current) return;
+        setUploads((prev) =>
+          prev.map((u) =>
+            u.id === itemId && u.status === "uploading"
+              ? {
+                  ...u,
+                  progress: p.percent,
+                  confirmedBytes: p.confirmedBytes,
+                  completedChunks: p.completedChunks,
+                  totalChunks: p.totalChunks,
+                  speedBytesPerSec: p.speedBytesPerSec,
+                  etaSeconds: p.etaSeconds,
+                  retryingChunk: p.retryingChunk ?? null,
+                }
+              : u
+          )
+        );
+      },
+      onItemComplete: (item) => {
+        if (!mountedRef.current) return;
+        setUploads((prev) =>
+          prev.map((u) =>
+            u.id === item.id
+              ? {
+                  ...u,
+                  progress: 100,
+                  confirmedBytes: item.file.size,
+                  etaSeconds: null,
+                  retryingChunk: null,
+                  status: "done",
+                }
+              : u
+          )
+        );
+        scheduleListingRefresh();
+      },
+      onItemCancelled: (item) => {
+        if (!mountedRef.current) return;
+        setUploads((prev) =>
+          prev.map((u) =>
+            u.id === item.id
+              ? {
+                  ...u,
+                  status: "cancelled",
+                  speedBytesPerSec: 0,
+                  etaSeconds: null,
+                  retryingChunk: null,
+                }
+              : u
+          )
+        );
+        onNotifyRef.current(`Đã hủy tải lên "${item.file.name}"`, "info");
+      },
+      onItemError: (item, err) => {
+        if (!mountedRef.current) return;
+        const msg = err.message || "Tải lên thất bại";
+        setUploads((prev) =>
+          prev.map((u) =>
+            u.id === item.id
+              ? {
+                  ...u,
+                  status: "error",
+                  error: msg,
+                  speedBytesPerSec: 0,
+                  etaSeconds: null,
+                  retryingChunk: null,
+                }
+              : u
+          )
+        );
+        onNotifyRef.current(`Lỗi tải lên "${item.file.name}": ${msg}`, "error");
+      },
+      onBatchComplete: (summary) => {
+        if (!mountedRef.current || summary.disposed) return;
+        if (summary.succeeded > 0) {
           onNotifyRef.current(
-            batch.total === 1
-              ? `Đã tải lên "${batch.firstFileName}"`
-              : `Đã tải lên ${batch.succeeded}/${batch.total} tệp`,
+            summary.total === 1
+              ? `Đã tải lên "${summary.firstFileName}"`
+              : `Đã tải lên ${summary.succeeded}/${summary.total} tệp`,
             "success"
           );
           scheduleListingRefresh();
         }
-        batch.resolveDone();
+      },
+    });
+  }, [scheduleListingRefresh]);
+
+  useEffect(() => {
+    const queue = createUploadQueue();
+    uploadQueueRef.current = queue;
+    return () => {
+      queue.dispose();
+      if (uploadQueueRef.current === queue) {
+        uploadQueueRef.current = null;
       }
-    },
-    [scheduleListingRefresh]
-  );
+    };
+  }, [createUploadQueue]);
 
-  const pumpUploadQueueRef = useRef<() => void>(() => {});
-  const pumpUploadQueue = useCallback(() => {
-    const getMaxActiveFiles = () => Math.max(4, Math.min(16, uploadPoolRef.current.limit));
+  const handleCancelUpload = useCallback((itemId: string) => {
+    uploadQueueRef.current?.cancel(itemId);
 
-    while (
-      activeUploadFilesRef.current < getMaxActiveFiles() &&
-      pendingUploadQueueRef.current.length > 0
-    ) {
-      const task = pendingUploadQueueRef.current.shift()!;
-      if (task.controller.signal.aborted) {
-        uploadControllersRef.current.delete(task.itemId);
-        finalizeTaskInBatch(task.batch);
-        continue;
-      }
-
-      activeUploadFilesRef.current += 1;
-
-      void (async () => {
-        try {
-          await uploadFileChunked(task.file, {
-            parentId: task.targetParent,
-            overwrite: true,
-            signal: task.controller.signal,
-            concurrencyPool: uploadPoolRef.current,
-            onSessionInitialized: (session) => {
-              const targetLimit = Math.max(
-                1,
-                Math.min(16, session.recommendedConcurrency || 1)
-              );
-              uploadPoolRef.current.setLimit(targetLimit);
-              pumpUploadQueueRef.current();
-            },
-            onProgress: (p) => {
-              if (!mountedRef.current) return;
-              setUploads((prev) =>
-                prev.map((u) =>
-                  u.id === task.itemId && u.status === "uploading"
-                    ? {
-                        ...u,
-                        progress: p.percent,
-                        confirmedBytes: p.confirmedBytes,
-                        completedChunks: p.completedChunks,
-                        totalChunks: p.totalChunks,
-                        speedBytesPerSec: p.speedBytesPerSec,
-                        etaSeconds: p.etaSeconds,
-                        retryingChunk: p.retryingChunk ?? null,
-                      }
-                    : u
-                )
-              );
-            },
-          });
-
-          if (mountedRef.current) {
-            setUploads((prev) =>
-              prev.map((u) =>
-                u.id === task.itemId
-                  ? {
-                      ...u,
-                      progress: 100,
-                      confirmedBytes: task.file.size,
-                      etaSeconds: null,
-                      retryingChunk: null,
-                      status: "done",
-                    }
-                  : u
-              )
-            );
-          }
-          task.batch.succeeded += 1;
-          scheduleListingRefresh();
-        } catch (err) {
-          const isCancelled =
-            task.controller.signal.aborted || (err instanceof ApiError && err.aborted);
-          if (isCancelled) {
-            if (mountedRef.current) {
-              setUploads((prev) =>
-                prev.map((u) =>
-                  u.id === task.itemId
-                    ? {
-                        ...u,
-                        status: "cancelled",
-                        speedBytesPerSec: 0,
-                        etaSeconds: null,
-                        retryingChunk: null,
-                      }
-                    : u
-                )
-              );
+    setUploads((prev) =>
+      prev.map((u) =>
+        u.id === itemId && u.status === "uploading"
+          ? {
+              ...u,
+              status: "cancelled",
+              speedBytesPerSec: 0,
+              etaSeconds: null,
+              retryingChunk: null,
             }
-            onNotifyRef.current(`Đã hủy tải lên "${task.file.name}"`, "info");
-          } else {
-            const msg = err instanceof Error ? err.message : "Tải lên thất bại";
-            if (mountedRef.current) {
-              setUploads((prev) =>
-                prev.map((u) =>
-                  u.id === task.itemId
-                    ? {
-                        ...u,
-                        status: "error",
-                        error: msg,
-                        speedBytesPerSec: 0,
-                        etaSeconds: null,
-                        retryingChunk: null,
-                      }
-                    : u
-                )
-              );
-            }
-            onNotifyRef.current(`Lỗi tải lên "${task.file.name}": ${msg}`, "error");
-          }
-        } finally {
-          uploadControllersRef.current.delete(task.itemId);
-          activeUploadFilesRef.current = Math.max(0, activeUploadFilesRef.current - 1);
-          finalizeTaskInBatch(task.batch);
-          pumpUploadQueueRef.current();
-        }
-      })();
-    }
-  }, [finalizeTaskInBatch, scheduleListingRefresh]);
-  pumpUploadQueueRef.current = pumpUploadQueue;
-
-  const handleCancelUpload = useCallback(
-    (itemId: string) => {
-      const controller = uploadControllersRef.current.get(itemId);
-      if (controller) {
-        controller.abort();
-      }
-
-      const queuedIdx = pendingUploadQueueRef.current.findIndex(
-        (task) => task.itemId === itemId
-      );
-      if (queuedIdx !== -1) {
-        const [removedTask] = pendingUploadQueueRef.current.splice(queuedIdx, 1);
-        uploadControllersRef.current.delete(itemId);
-        if (removedTask) {
-          onNotifyRef.current(`Đã hủy tải lên "${removedTask.file.name}"`, "info");
-          finalizeTaskInBatch(removedTask.batch);
-        }
-      }
-
-      setUploads((prev) =>
-        prev.map((u) =>
-          u.id === itemId && u.status === "uploading"
-            ? {
-                ...u,
-                status: "cancelled",
-                speedBytesPerSec: 0,
-                etaSeconds: null,
-                retryingChunk: null,
-              }
-            : u
-        )
-      );
-    },
-    [finalizeTaskInBatch]
-  );
+          : u
+      )
+    );
+  }, []);
 
   const handleFilesUpload = useCallback(
     async (fileList: FileList | File[]) => {
@@ -515,29 +446,15 @@ export function DriveView({
         onNotify("Bạn không có quyền tải tệp lên thư mục này", "error");
         return;
       }
+      const queue = uploadQueueRef.current;
+      if (!queue || queue.isDisposed || !mountedRef.current) return;
 
       const targetParent = folderId;
-      let resolveDone!: () => void;
-      const donePromise = new Promise<void>((resolve) => {
-        resolveDone = resolve;
-      });
-
-      const batch: QueuedUploadBatch = {
-        total: files.length,
-        remaining: files.length,
-        succeeded: 0,
-        firstFileName: files[0]!.name,
-        resolveDone,
-      };
-
       const newItems: UploadItem[] = [];
-      const newTasks: QueuedUploadTask[] = [];
+      const queueItems: ClientUploadQueueItem[] = [];
 
       for (const file of files) {
         const itemId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        const controller = new AbortController();
-        uploadControllersRef.current.set(itemId, controller);
-
         newItems.push({
           id: itemId,
           name: file.name,
@@ -552,22 +469,17 @@ export function DriveView({
           status: "uploading",
         });
 
-        newTasks.push({
-          itemId,
+        queueItems.push({
+          id: itemId,
           file,
-          targetParent,
-          controller,
-          batch,
+          parentId: targetParent,
         });
       }
 
       setUploads((prev) => [...newItems, ...prev]);
-      pendingUploadQueueRef.current.push(...newTasks);
-      pumpUploadQueue();
-
-      await donePromise;
+      await queue.enqueue(queueItems);
     },
-    [canWrite, folderId, onNotify, pumpUploadQueue]
+    [canWrite, folderId, onNotify]
   );
 
   const handleFileInputChange = (e: ChangeEvent<HTMLInputElement>) => {
