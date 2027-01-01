@@ -18,6 +18,7 @@ import {
   QuotaExceededError,
   RangeNotSatisfiableError,
   type StorageService,
+  UpstreamRateLimitedError,
 } from "../services/storage.js";
 import {
   S3XmlParseError,
@@ -193,6 +194,11 @@ function mapErrorToS3Response(
   }
   if (err instanceof QuotaExceededError) {
     return s3ErrorResponse(method, 507, "InsufficientStorage", err.message, requestId, resource);
+  }
+  if (err instanceof UpstreamRateLimitedError) {
+    return s3ErrorResponse(method, 503, "SlowDown", err.message, requestId, resource, {
+      "Retry-After": String(err.retryAfterSeconds),
+    });
   }
   if (err instanceof NoWebhookConfiguredError) {
     return s3ErrorResponse(method, 503, "ServiceUnavailable", err.message, requestId, resource);
@@ -1032,7 +1038,8 @@ export function createS3Handler(options: CreateS3HandlerOptions): S3RequestHandl
             uploadId,
             partNumber,
             payloadStream,
-            expectedMd5Hex
+            expectedMd5Hex,
+            req.signal
           );
 
           return new Response(null, {
@@ -1138,7 +1145,8 @@ export function createS3Handler(options: CreateS3HandlerOptions): S3RequestHandl
           key,
           mimeType,
           payloadStream,
-          expectedMd5Hex
+          expectedMd5Hex,
+          req.signal
         );
 
         return new Response(null, {

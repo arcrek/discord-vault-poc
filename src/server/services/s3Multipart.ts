@@ -101,7 +101,8 @@ export class S3MultipartService {
     uploadId: string,
     partNumber: number,
     stream: ReadableStream<Uint8Array> | null,
-    expectedMd5Hex?: string
+    expectedMd5Hex?: string,
+    signal?: AbortSignal
   ): Promise<{ etag: string; size: number }> {
     const cancelStream = async (): Promise<void> => {
       await stream?.cancel().catch(() => {});
@@ -171,6 +172,7 @@ export class S3MultipartService {
         noncePrefix: noncePrefixBytes,
         stream,
         availableQuotaBytes,
+        signal,
       });
     } catch (err) {
       this.db.deleteNodeRow(stagingNodeId);

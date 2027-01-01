@@ -16,6 +16,7 @@ import {
   QuotaExceededError,
   RangeNotSatisfiableError,
   StorageService,
+  UpstreamRateLimitedError,
 } from "../services/storage.js";
 
 const DAV_METHODS = [
@@ -1292,6 +1293,7 @@ export function createWebDavRoutes(
             mimeType: contentType,
             contentLength,
             stream: c.req.raw.body,
+            signal: c.req.raw.signal,
           });
         } else {
           if (target.inSharedRoot) {
@@ -1310,6 +1312,7 @@ export function createWebDavRoutes(
             contentLength,
             stream: c.req.raw.body,
             overwrite: true,
+            signal: c.req.raw.signal,
           });
           // Migrate any pending null-resource lock to the newly created canonical node key
           db.migratePendingWebDavLockToNode(target.canonicalKey, `node:${uploaded.node.id}`);
@@ -1772,6 +1775,12 @@ ${okTags}
       }
       if (err instanceof QuotaExceededError) {
         return new Response(err.message, { status: 507 });
+      }
+      if (err instanceof UpstreamRateLimitedError) {
+        return new Response(err.message, {
+          status: 503,
+          headers: { "Retry-After": String(err.retryAfterSeconds) },
+        });
       }
       if (err instanceof NoWebhookConfiguredError) {
         return new Response(err.message, { status: 503 });

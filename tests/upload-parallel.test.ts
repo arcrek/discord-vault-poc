@@ -34,7 +34,7 @@ import {
   parseRetryAfterHeaderMs,
   parseSecondsHeaderMs,
 } from "../src/server/discord.js";
-import { StorageService } from "../src/server/services/storage.js";
+import { StorageService, UpstreamRateLimitedError } from "../src/server/services/storage.js";
 import { AsyncSemaphore, WebhookScheduler } from "../src/server/services/uploadScheduler.js";
 import { parseStreamingMultipartFile } from "../src/server/utils/multipart.js";
 import type {
@@ -3356,6 +3356,249 @@ describe("Server Review Regression Suite: Strict Caps, Cooldowns, Transport Hard
       expect(pendingIds).toContain("orphan-normal-200");
       expect(pendingIds).toContain("orphan-late-empty-att");
       expect(pendingIds).not.toContain("../bad-id");
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails fast with UpstreamRateLimitedError on Cloudflare HTML 429 IP bans, halts delete draining on 429, aborts uploadStreamToNode on caller signal, and returns HTTP 503 + Retry-After", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dv-cf-429-"));
+    const db = new VaultDb(path.join(tmpDir, "vault.sqlite"), parseMasterKey(TEST_MASTER_KEY_HEX));
+    try {
+      db.addWebhook("Hook 1", WEBHOOK_1, true);
+      db.addWebhook("Hook 2", WEBHOOK_2, true);
+      const admin = db.createUser({
+        username: "admin",
+        passwordHash: "hash",
+        role: "admin",
+        quotaBytes: 10 * 1024 * 1024,
+      });
+
+      let fakeNow = 2_000_000;
+      let fetchCalls = 0;
+      const sleeps: number[] = [];
+      let mode: "cf429" | "ok" = "cf429";
+
+      const cfDiscord = new DiscordClient({
+        maxRetries: 5,
+        maxRetryDelayMs: 30_000,
+        sleepImpl: async (ms) => {
+          sleeps.push(ms);
+          fakeNow += ms;
+        },
+        fetchImpl: async (_input, init) => {
+          fetchCalls += 1;
+          if (mode === "cf429") {
+            return new Response("<!doctype html><html><title>Access denied | Error 1015</title></html>", {
+              status: 429,
+              headers: {
+                "content-type": "text/html; charset=UTF-8",
+                "retry-after": "1677",
+                "cf-ray": "test-ray-MEL",
+              },
+            });
+          }
+          if ((init?.method ?? "GET").toUpperCase() === "DELETE") {
+            return new Response(null, { status: 204 });
+          }
+          const exHex = Math.floor((fakeNow + 3600_000) / 1000).toString(16);
+          return new Response(
+            JSON.stringify({
+              id: `msg-${fetchCalls}`,
+              attachments: [{ url: `https://cdn.discordapp.com/attachments/1/msg-${fetchCalls}/a.enc?ex=${exHex}` }],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        },
+      });
+
+      const config: ServerConfig = {
+        port: 0,
+        host: "127.0.0.1",
+        chunkSizeBytes: 4_096,
+        minChunkSizeBytes: 2_048,
+        maxChunkSizeBytes: 4_096,
+        uploadMaxConcurrentChunks: 4,
+        uploadMaxConcurrentPerWebhook: 2,
+        dbPath: path.join(tmpDir, "vault.sqlite"),
+        masterKey: parseMasterKey(TEST_MASTER_KEY_HEX),
+        webhookUrls: [],
+        defaultQuotaBytes: 10 * 1024 * 1024,
+        sessionTtlDays: 7,
+        trashRetentionDays: 30,
+        orphanUploadHours: 6,
+        cleanupIntervalMs: 60_000,
+        cookieSecure: "false",
+        adminUsername: null,
+        adminPassword: null,
+      };
+
+      const storage = new StorageService(db, cfDiscord, config, { nowImpl: () => fakeNow });
+
+      // 1. First upload hitting Cloudflare HTML 429 fails fast in 1 attempt with 0 sleeps and arms IP ban
+      let caughtErr: unknown;
+      try {
+        await storage.uploadCiphertextWithFailover(admin.id, Buffer.from("hello"), "cf.enc");
+      } catch (err) {
+        caughtErr = err;
+      }
+      expect(caughtErr).toBeInstanceOf(UpstreamRateLimitedError);
+      expect((caughtErr as UpstreamRateLimitedError).status).toBe(503);
+      expect((caughtErr as UpstreamRateLimitedError).retryAfterSeconds).toBe(
+        Math.ceil(MAX_PARSED_RATE_LIMIT_DELAY_MS / 1000)
+      );
+      expect(fetchCalls).toBe(1);
+      expect(sleeps).toEqual([]);
+      expect(storage.chunkSemaphore.activeCount).toBe(0);
+
+      // 2. Subsequent upload during active IP ban fails fast with ZERO Discord calls
+      await expect(
+        storage.uploadCiphertextWithFailover(admin.id, Buffer.from("hello2"), "cf2.enc")
+      ).rejects.toBeInstanceOf(UpstreamRateLimitedError);
+      expect(fetchCalls).toBe(1);
+
+      // 3. drainPendingDiscordDeletes skips Discord entirely while IP ban is active
+      for (let i = 1; i <= 5; i++) {
+        db.enqueuePendingDiscordDeleteRaw(`pending-del-${i}`, WEBHOOK_1);
+      }
+      const skippedDrain = await storage.drainPendingDiscordDeletes(50);
+      expect(skippedDrain).toEqual({ deleted: 0, failed: 0 });
+      expect(fetchCalls).toBe(1);
+
+      // 4. After IP ban window expires, if Discord still returns Cloudflare 429 on DELETE, drain stops after the FIRST item (1 request, NOT 5x6=30!)
+      fakeNow += MAX_PARSED_RATE_LIMIT_DELAY_MS + 1_000;
+      const haltedDrain = await storage.drainPendingDiscordDeletes(50);
+      expect(haltedDrain).toEqual({ deleted: 0, failed: 1 });
+      expect(fetchCalls).toBe(2);
+      expect(storage.webhookScheduler.getIpBanRemainingMs()).toBeGreaterThan(0);
+
+      // 5. Once ban expires and Discord recovers, both drain and upload succeed
+      fakeNow += MAX_PARSED_RATE_LIMIT_DELAY_MS + 1_000;
+      mode = "ok";
+      const okDrain = await storage.drainPendingDiscordDeletes(50);
+      expect(okDrain).toEqual({ deleted: 5, failed: 0 });
+      const okUpload = await storage.uploadCiphertextWithFailover(admin.id, Buffer.from("ok"), "ok.enc");
+      expect(okUpload.uploaded.messageId).toMatch(/^msg-/);
+
+      // 6. uploadStreamToNode respects caller AbortSignal and releases chunkSemaphore cleanly
+      let releaseHangingFetch!: () => void;
+      const hangingFetchGate = new Promise<void>((resolve) => {
+        releaseHangingFetch = resolve;
+      });
+      const slowDiscord = new DiscordClient({
+        maxRetries: 0,
+        uploadTimeoutMs: 30_000,
+        fetchImpl: async (_input, init) => {
+          await new Promise<void>((resolve, reject) => {
+            if (init?.signal?.aborted) {
+              reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+              return;
+            }
+            const onAbort = () => reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+            init?.signal?.addEventListener("abort", onAbort, { once: true });
+            void hangingFetchGate.then(() => {
+              init?.signal?.removeEventListener("abort", onAbort);
+              resolve();
+            });
+          });
+          return new Response("{}", { status: 500 });
+        },
+      });
+      const abortStorage = new StorageService(db, slowDiscord, config);
+      const abortNodeId = crypto.randomUUID();
+      const nonceBytes = generateNoncePrefix();
+      db.createNode({
+        id: abortNodeId,
+        ownerId: admin.id,
+        parentId: null,
+        name: "abort-test.bin",
+        type: "file",
+        mimeType: "application/octet-stream",
+        size: 0,
+        chunkSize: 0,
+        totalChunks: 0,
+        noncePrefix: nonceBytes.toString("base64url"),
+        activeGeneration: 1,
+        status: "uploading",
+      });
+
+      const streamAc = new AbortController();
+      const slowStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(6_000));
+        },
+      });
+      const streamPromise = abortStorage.uploadStreamToNode({
+        nodeId: abortNodeId,
+        generation: 1,
+        ownerId: admin.id,
+        noncePrefix: nonceBytes,
+        stream: slowStream,
+        availableQuotaBytes: 1024 * 1024,
+        signal: streamAc.signal,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      streamAc.abort();
+      await expect(streamPromise).rejects.toThrow();
+      releaseHangingFetch();
+      expect(abortStorage.chunkSemaphore.activeCount).toBe(0);
+
+      // 7. HTTP route /api/uploads/:id/chunks/0 returns 503 + Retry-After when Cloudflare IP ban hits
+      const appDb = new VaultDb(path.join(tmpDir, "app.sqlite"), parseMasterKey(TEST_MASTER_KEY_HEX));
+      try {
+        const appCfDiscord = new DiscordClient({
+          fetchImpl: async () =>
+            new Response("<!doctype html><html>Error 1015</html>", {
+              status: 429,
+              headers: {
+                "content-type": "text/html",
+                "retry-after": "120",
+              },
+            }),
+        });
+        const { app } = createApp({
+          config: { ...config, dbPath: path.join(tmpDir, "app.sqlite"), webhookUrls: [WEBHOOK_1] },
+          db: appDb,
+          discord: appCfDiscord,
+        });
+        const setupRes = await app.request("http://localhost/api/auth/setup", {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: "http://localhost" },
+          body: JSON.stringify({ username: "admin", password: "StrongPassword123!" }),
+        });
+        expect(setupRes.status).toBe(201);
+        const cookie = setupRes.headers.get("set-cookie")!.split(";")[0]!;
+
+        const initRes = await app.request("http://localhost/api/uploads/init", {
+          method: "POST",
+          headers: { "content-type": "application/json", origin: "http://localhost", cookie },
+          body: JSON.stringify({ name: "cf-test.bin", size: 128 }),
+        });
+        expect(initRes.status).toBe(201);
+        const initBody = (await initRes.json()) as InitUploadSessionResponse;
+
+        const chunkRes = await app.request(
+          `http://localhost/api/uploads/${initBody.uploadId}/chunks/0`,
+          {
+            method: "PUT",
+            headers: {
+              "content-type": "application/octet-stream",
+              "content-length": "128",
+              origin: "http://localhost",
+              cookie,
+            },
+            body: new Uint8Array(128),
+          }
+        );
+        expect(chunkRes.status).toBe(503);
+        expect(chunkRes.headers.get("retry-after")).toBe("120");
+        const errBody = (await chunkRes.json()) as { error: string; retryAfterSeconds: number };
+        expect(errBody.retryAfterSeconds).toBe(120);
+        expect(errBody.error).toMatch(/rate-limiting/i);
+      } finally {
+        appDb.close();
+      }
     } finally {
       db.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

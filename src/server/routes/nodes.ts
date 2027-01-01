@@ -8,10 +8,17 @@ import {
   QuotaExceededError,
   RangeNotSatisfiableError,
   StorageService,
+  UpstreamRateLimitedError,
 } from "../services/storage.js";
 import { MultipartError, parseStreamingMultipartFile } from "../utils/multipart.js";
 
-function handleFsError(c: { json: (body: unknown, status?: number) => Response }, err: unknown): Response {
+function handleFsError(
+  c: {
+    json: (body: unknown, status?: number) => Response;
+    header: (name: string, value: string) => void;
+  },
+  err: unknown
+): Response {
   if (err instanceof FsError) {
     return c.json({ error: err.message }, err.status as 400);
   }
@@ -20,6 +27,13 @@ function handleFsError(c: { json: (body: unknown, status?: number) => Response }
   }
   if (err instanceof QuotaExceededError) {
     return c.json({ error: err.message }, 507);
+  }
+  if (err instanceof UpstreamRateLimitedError) {
+    c.header("Retry-After", String(err.retryAfterSeconds));
+    return c.json(
+      { error: err.message, retryAfterSeconds: err.retryAfterSeconds },
+      503
+    );
   }
   if (err instanceof NoWebhookConfiguredError) {
     return c.json({ error: err.message }, 503);
@@ -145,6 +159,7 @@ export function createNodeRoutes(
           contentLength: null,
           stream: parsed.stream,
           overwrite,
+          signal: c.req.raw.signal,
           resolveTrailingParentId:
             initialParent !== null
               ? undefined
@@ -186,6 +201,7 @@ export function createNodeRoutes(
         contentLength,
         stream: c.req.raw.body,
         overwrite,
+        signal: c.req.raw.signal,
       });
 
       db.addAuditLog({

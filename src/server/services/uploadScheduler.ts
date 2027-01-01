@@ -9,6 +9,24 @@ export class NoWebhookConfiguredError extends Error {
   }
 }
 
+export class UpstreamRateLimitedError extends Error {
+  readonly status = 503;
+  readonly retryAfterSeconds: number;
+
+  constructor(retryAfterMs: number, message?: string) {
+    const safeSeconds = Math.max(
+      1,
+      Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? Math.ceil(retryAfterMs / 1000) : 60
+    );
+    super(
+      message ??
+        `Upstream Discord API is temporarily rate-limiting this server; retry after ${safeSeconds}s`
+    );
+    this.name = "UpstreamRateLimitedError";
+    this.retryAfterSeconds = safeSeconds;
+  }
+}
+
 interface SemaphoreWaiter {
   resolve: () => void;
   reject: (err: unknown) => void;
@@ -195,6 +213,7 @@ export class WebhookScheduler {
   private readonly proactiveByKey = new Map<string, ProactiveRateLimitState>();
   private readonly waiters: WebhookWaiter[] = [];
   private globalCooldownUntilMs = 0;
+  private ipBanUntilMs = 0;
 
   constructor(db: VaultDb, options: WebhookSchedulerOptions) {
     this.db = db;
@@ -219,6 +238,9 @@ export class WebhookScheduler {
     const now = this.nowImpl();
     if (this.globalCooldownUntilMs > 0 && this.globalCooldownUntilMs <= now) {
       this.globalCooldownUntilMs = 0;
+    }
+    if (this.ipBanUntilMs > 0 && this.ipBanUntilMs <= now) {
+      this.ipBanUntilMs = 0;
     }
     const globalActive = this.globalCooldownUntilMs > now;
     this.wakeMatchingWaiters((w) => !w.isByo && (!w.hasTimer || !globalActive));
@@ -285,6 +307,9 @@ export class WebhookScheduler {
     }
     if (this.globalCooldownUntilMs > 0 && this.globalCooldownUntilMs <= now) {
       this.globalCooldownUntilMs = 0;
+    }
+    if (this.ipBanUntilMs > 0 && this.ipBanUntilMs <= now) {
+      this.ipBanUntilMs = 0;
     }
   }
 
@@ -355,6 +380,30 @@ export class WebhookScheduler {
 
   getGlobalCooldownRemainingMs(): number {
     return Math.max(0, this.globalCooldownUntilMs - this.nowImpl());
+  }
+
+  getIpBanRemainingMs(): number {
+    const now = this.nowImpl();
+    if (this.ipBanUntilMs > 0 && this.ipBanUntilMs <= now) {
+      this.ipBanUntilMs = 0;
+      return 0;
+    }
+    return Math.max(0, this.ipBanUntilMs - now);
+  }
+
+  reportIpBan(retryAfterMs: number): void {
+    const now = this.nowImpl();
+    const safeDelay =
+      Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? Math.ceil(retryAfterMs) : 60_000;
+    const nextUntil = now + safeDelay;
+    if (nextUntil > this.ipBanUntilMs) {
+      this.ipBanUntilMs = nextUntil;
+    }
+    if (nextUntil > this.globalCooldownUntilMs) {
+      this.globalCooldownUntilMs = nextUntil;
+    }
+    // Wake all queued waiters immediately so they fail fast instead of blocking semaphore slots
+    this.wakeMatchingWaiters(() => true);
   }
 
   reportResponseRateLimit(url: string, info: DiscordRateLimitInfo): void {
@@ -430,6 +479,9 @@ export class WebhookScheduler {
     const now = this.nowImpl();
     if (this.globalCooldownUntilMs > 0 && this.globalCooldownUntilMs <= now) {
       this.globalCooldownUntilMs = 0;
+    }
+    if (this.ipBanUntilMs > 0 && this.ipBanUntilMs <= now) {
+      this.ipBanUntilMs = 0;
     }
     const globalWaitMs = Math.max(0, this.globalCooldownUntilMs - now);
 
@@ -560,6 +612,9 @@ export class WebhookScheduler {
     const now = this.nowImpl();
     if (this.globalCooldownUntilMs > 0 && this.globalCooldownUntilMs <= now) {
       this.globalCooldownUntilMs = 0;
+    }
+    if (this.ipBanUntilMs > 0 && this.ipBanUntilMs <= now) {
+      this.ipBanUntilMs = 0;
     }
     const globalWaitMs = Math.max(0, this.globalCooldownUntilMs - now);
 
@@ -848,6 +903,11 @@ export class WebhookScheduler {
         throw createSchedulerAbortError(signal);
       }
 
+      const ipBanRemainingMs = this.getIpBanRemainingMs();
+      if (ipBanRemainingMs > 0) {
+        throw new UpstreamRateLimitedError(ipBanRemainingMs);
+      }
+
       const decision = this.tryAdmitWebhook(ownerId, excludeUrls);
       if (decision.kind === "admitted") {
         return decision.lease;
@@ -904,6 +964,9 @@ export class WebhookScheduler {
     const now = this.nowImpl();
     if (this.globalCooldownUntilMs > 0 && this.globalCooldownUntilMs <= now) {
       this.globalCooldownUntilMs = 0;
+    }
+    if (this.ipBanUntilMs > 0 && this.ipBanUntilMs <= now) {
+      this.ipBanUntilMs = 0;
     }
     const globalActive = this.globalCooldownUntilMs > now;
     const nextHasByo = (this.byoInFlightByKey.get(key) ?? 0) > 0;

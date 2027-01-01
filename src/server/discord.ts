@@ -140,6 +140,7 @@ export interface ResignedAttachmentResult {
 export interface DiscordRateLimitErrorOptions {
   message?: string;
   isGlobal?: boolean;
+  isIpBan?: boolean;
   rateLimit?: DiscordRateLimitInfo;
 }
 
@@ -148,6 +149,7 @@ export class DiscordRateLimitError extends Error {
   readonly retryAfterMs: number | null;
   readonly contextLabel: string;
   readonly isGlobal: boolean;
+  readonly isIpBan: boolean;
   readonly rateLimit?: DiscordRateLimitInfo;
 
   constructor(
@@ -160,15 +162,18 @@ export class DiscordRateLimitError extends Error {
       typeof messageOrOptions === "string" ? options : messageOrOptions;
     const customMessage =
       typeof messageOrOptions === "string" ? messageOrOptions : messageOrOptions?.message;
-    const isGlobal = resolvedOptions?.isGlobal ?? resolvedOptions?.rateLimit?.isGlobal ?? false;
+    const isIpBan = Boolean(resolvedOptions?.isIpBan);
+    const isGlobal =
+      isIpBan || (resolvedOptions?.isGlobal ?? resolvedOptions?.rateLimit?.isGlobal ?? false);
     super(
       customMessage ??
-        `Discord API rate limited (429${isGlobal ? " global" : ""}) during ${contextLabel}${retryAfterMs !== null ? ` (retryAfterMs=${retryAfterMs})` : ""}`
+        `Discord API rate limited (429${isIpBan ? " edge/IP ban" : isGlobal ? " global" : ""}) during ${contextLabel}${retryAfterMs !== null ? ` (retryAfterMs=${retryAfterMs})` : ""}`
     );
     this.name = "DiscordRateLimitError";
     this.retryAfterMs = retryAfterMs;
     this.contextLabel = contextLabel;
     this.isGlobal = isGlobal;
+    this.isIpBan = isIpBan;
     this.rateLimit = resolvedOptions?.rateLimit;
   }
 }
@@ -450,38 +455,60 @@ function parseRateLimitHeaders(headers: Headers): DiscordRateLimitInfo {
 async function extract429RateLimitDetails(response: Response): Promise<{
   delayMs: number | null;
   isGlobal: boolean;
+  isIpBan: boolean;
   rateLimit: DiscordRateLimitInfo;
 }> {
   const headerInfo = parseRateLimitHeaders(response.headers);
   const retryAfterHeaderMs = parseRetryAfterHeaderMs(response.headers.get("retry-after"));
+  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+  const headerIsHtml = contentType.includes("text/html");
+  const hasBucketHeader = Boolean(headerInfo.bucket);
+
+  if (headerIsHtml && !hasBucketHeader) {
+    await response.body?.cancel().catch(() => {});
+    const delayMs = retryAfterHeaderMs ?? headerInfo.resetAfterMs;
+    const rateLimit: DiscordRateLimitInfo = {
+      ...headerInfo,
+      resetAfterMs: headerInfo.resetAfterMs ?? delayMs,
+      isGlobal: true,
+    };
+    return { delayMs, isGlobal: true, isIpBan: true, rateLimit };
+  }
 
   let jsonRetryAfterMs: number | null = null;
   let jsonGlobal = false;
+  let bodyLooksLikeHtml = false;
 
   try {
-    const body = (await response.json()) as DiscordMessagePayload;
-    jsonRetryAfterMs = parseJsonRetryAfterMs(body?.retry_after);
-    if (body?.global === true) {
-      jsonGlobal = true;
+    const rawText = await response.text();
+    try {
+      const body = JSON.parse(rawText) as DiscordMessagePayload;
+      jsonRetryAfterMs = parseJsonRetryAfterMs(body?.retry_after);
+      if (body?.global === true) {
+        jsonGlobal = true;
+      }
+    } catch {
+      if (!hasBucketHeader && /^\s*</.test(rawText)) {
+        bodyLooksLikeHtml = true;
+      }
     }
   } catch {
     await response.body?.cancel().catch(() => {});
   }
 
-  const delayMs = retryAfterHeaderMs ?? headerInfo.resetAfterMs ?? jsonRetryAfterMs;
-  const isGlobal = headerInfo.isGlobal || jsonGlobal;
+  const candidateDelays = [retryAfterHeaderMs, headerInfo.resetAfterMs, jsonRetryAfterMs].filter(
+    (v): v is number => v !== null
+  );
+  const delayMs = candidateDelays.length > 0 ? Math.max(...candidateDelays) : null;
+  const isIpBan = bodyLooksLikeHtml;
+  const isGlobal = isIpBan || headerInfo.isGlobal || jsonGlobal;
   const rateLimit: DiscordRateLimitInfo = {
     ...headerInfo,
     resetAfterMs: headerInfo.resetAfterMs ?? delayMs,
     isGlobal,
   };
 
-  return { delayMs, isGlobal, rateLimit };
-}
-
-async function extractRetryAfterMs(response: Response): Promise<number | null> {
-  const details = await extract429RateLimitDetails(response);
-  return details.delayMs;
+  return { delayMs, isGlobal, isIpBan, rateLimit };
 }
 
 export class DiscordClient {
@@ -700,14 +727,28 @@ export class DiscordClient {
         return response;
       }
 
-      const delayMs = await extractRetryAfterMs(response);
+      const details = await extract429RateLimitDetails(response);
+      if (details.isIpBan) {
+        throw new DiscordRateLimitError(details.delayMs, contextLabel, {
+          isGlobal: true,
+          isIpBan: true,
+          rateLimit: details.rateLimit,
+        });
+      }
 
       if (attempt >= this.maxRetries) {
-        throw new Error(`Discord API rate limited (429) during ${contextLabel} after ${this.maxRetries} retries`);
+        throw new DiscordRateLimitError(details.delayMs, contextLabel, {
+          message: `Discord API rate limited (429) during ${contextLabel} after ${this.maxRetries} retries`,
+          isGlobal: details.isGlobal,
+          rateLimit: details.rateLimit,
+        });
       }
 
       const fallbackDelayMs = 500 * Math.pow(2, attempt);
-      const boundedDelayMs = Math.min(this.maxRetryDelayMs, Math.max(0, delayMs ?? fallbackDelayMs));
+      const boundedDelayMs = Math.min(
+        this.maxRetryDelayMs,
+        Math.max(0, details.delayMs ?? fallbackDelayMs)
+      );
       await this.sleepImpl(boundedDelayMs);
     }
 
@@ -900,11 +941,32 @@ export class DiscordClient {
       if (response.status === 429) {
         const headerInfo = parseRateLimitHeaders(response.headers);
         const retryAfterHeaderMs = parseRetryAfterHeaderMs(response.headers.get("retry-after"));
+        const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+        const headerIsHtml = contentType.includes("text/html");
+        const hasBucketHeader = Boolean(headerInfo.bucket);
+
+        if (headerIsHtml && !hasBucketHeader) {
+          const delayMs = retryAfterHeaderMs ?? headerInfo.resetAfterMs;
+          const ipBanRateLimit: DiscordRateLimitInfo = {
+            ...headerInfo,
+            resetAfterMs: delayMs ?? headerInfo.resetAfterMs,
+            isGlobal: true,
+          };
+          options?.onRateLimitHeaders?.(ipBanRateLimit, retryAfterHeaderMs, true);
+          await cancelBodyBounded(response).catch(() => {});
+          throw new DiscordRateLimitError(delayMs, "uploadChunk", {
+            isGlobal: true,
+            isIpBan: true,
+            rateLimit: ipBanRateLimit,
+          });
+        }
+
         // Publish header-derived rate-limit deadlines immediately before reading body
         options?.onRateLimitHeaders?.(headerInfo, retryAfterHeaderMs, true);
 
         let jsonRetryAfterMs: number | null = null;
         let jsonGlobal = false;
+        let bodyLooksLikeHtml = false;
         let bodyReadTimedOut = false;
 
         try {
@@ -916,7 +978,10 @@ export class DiscordClient {
               jsonGlobal = true;
             }
           } catch {
-            // Malformed or empty 429 JSON body: fall back to parsed headers
+            // Malformed or HTML 429 body: detect Cloudflare HTML page vs empty/malformed JSON
+            if (!hasBucketHeader && /^\s*</.test(rawText)) {
+              bodyLooksLikeHtml = true;
+            }
           }
         } catch (err) {
           if (callerAborted || signal?.aborted) {
@@ -946,7 +1011,8 @@ export class DiscordClient {
           jsonRetryAfterMs,
         ].filter((v): v is number => v !== null);
         const delayMs = candidateDelays.length > 0 ? Math.max(...candidateDelays) : null;
-        const isGlobal = headerInfo.isGlobal || jsonGlobal;
+        const isIpBan = bodyLooksLikeHtml;
+        const isGlobal = isIpBan || headerInfo.isGlobal || jsonGlobal;
         const rateLimit: DiscordRateLimitInfo = {
           ...headerInfo,
           resetAfterMs: delayMs ?? headerInfo.resetAfterMs,
@@ -954,6 +1020,7 @@ export class DiscordClient {
         };
         throw new DiscordRateLimitError(delayMs, "uploadChunk", {
           isGlobal,
+          isIpBan,
           rateLimit,
         });
       }
@@ -1085,6 +1152,9 @@ export class DiscordClient {
           throw signal?.aborted ? createAbortError(signal) : err;
         }
         if (err instanceof DiscordRateLimitError) {
+          if (err.isIpBan) {
+            throw err;
+          }
           if (attempt >= this.maxRetries) {
             throw new Error(
               `Discord API rate limited (429) during uploadChunk after ${this.maxRetries} retries`

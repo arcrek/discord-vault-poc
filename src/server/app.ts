@@ -17,7 +17,7 @@ import { createWebDavRoutes } from "./routes/webdav.js";
 import { CleanupService } from "./services/cleanup.js";
 import { FsService } from "./services/fs.js";
 import { S3MultipartService } from "./services/s3Multipart.js";
-import { StorageService } from "./services/storage.js";
+import { StorageService, UpstreamRateLimitedError } from "./services/storage.js";
 
 export interface CreateAppOptions {
   config: ServerConfig;
@@ -50,6 +50,13 @@ export function createApp(options: CreateAppOptions): CreatedApp {
   const app = new Hono();
 
   app.onError((err, c) => {
+    if (err instanceof UpstreamRateLimitedError) {
+      c.header("Retry-After", String(err.retryAfterSeconds));
+      return c.json(
+        { error: err.message, retryAfterSeconds: err.retryAfterSeconds },
+        503
+      );
+    }
     const safeMessage = redactWebhookSecrets(
       err instanceof Error ? err.message : "Internal server error"
     );

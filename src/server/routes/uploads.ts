@@ -2,10 +2,17 @@ import { Hono } from "hono";
 import type { VaultDb } from "../db.js";
 import { type AuthVariables, getClientIp, requireAuth } from "../middleware/auth.js";
 import { FsError, type FsService } from "../services/fs.js";
-import { NoWebhookConfiguredError, QuotaExceededError } from "../services/storage.js";
+import {
+  NoWebhookConfiguredError,
+  QuotaExceededError,
+  UpstreamRateLimitedError,
+} from "../services/storage.js";
 
 function handleUploadError(
-  c: { json: (body: unknown, status?: number) => Response },
+  c: {
+    json: (body: unknown, status?: number) => Response;
+    header: (name: string, value: string) => void;
+  },
   err: unknown
 ): Response {
   if (err instanceof FsError) {
@@ -13,6 +20,13 @@ function handleUploadError(
   }
   if (err instanceof QuotaExceededError) {
     return c.json({ error: err.message }, 507);
+  }
+  if (err instanceof UpstreamRateLimitedError) {
+    c.header("Retry-After", String(err.retryAfterSeconds));
+    return c.json(
+      { error: err.message, retryAfterSeconds: err.retryAfterSeconds },
+      503
+    );
   }
   if (err instanceof NoWebhookConfiguredError) {
     return c.json({ error: err.message }, 503);

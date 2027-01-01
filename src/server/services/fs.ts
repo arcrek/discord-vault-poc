@@ -326,6 +326,7 @@ export class FsService {
       contentLength?: number | null;
       stream: ReadableStream<Uint8Array> | null;
       extraCommitCheck?: () => void;
+      signal?: AbortSignal;
     }
   ): Promise<{ node: NodeDto; overwritten: true }> {
     const { node: existing, permission } = this.assertWrite(actorUserId, targetNodeId);
@@ -365,6 +366,7 @@ export class FsService {
       noncePrefix: noncePrefixBytes,
       stream: input.stream,
       availableQuotaBytes,
+      signal: input.signal,
     });
 
     try {
@@ -431,6 +433,7 @@ export class FsService {
       stream: ReadableStream<Uint8Array> | null;
       overwrite?: boolean;
       resolveTrailingParentId?: () => Promise<string | null>;
+      signal?: AbortSignal;
     }
   ): Promise<{ node: NodeDto; overwritten: boolean }> {
     const { ownerId, permission } = this.resolveTargetContainer(actorUserId, input.parentId);
@@ -451,6 +454,7 @@ export class FsService {
         mimeType: input.mimeType,
         contentLength: input.contentLength,
         stream: input.stream,
+        signal: input.signal,
       });
     }
 
@@ -501,6 +505,7 @@ export class FsService {
         noncePrefix: noncePrefixBytes,
         stream: input.stream,
         availableQuotaBytes,
+        signal: input.signal,
       });
     } catch (err) {
       this.db.deleteNodeRow(nodeId);
@@ -776,6 +781,7 @@ export class FsService {
     }
 
     try {
+      this.storage.assertNotIpBanned();
       await this.storage.chunkSemaphore.acquire(signal);
     } catch (err) {
       await cancelBody();
@@ -1675,7 +1681,8 @@ export class FsService {
     key: string,
     mimeType: string,
     stream: ReadableStream<Uint8Array> | null,
-    expectedMd5Hex?: string
+    expectedMd5Hex?: string,
+    signal?: AbortSignal
   ): Promise<{ node: NodeRecord; etag: string }> {
     const cancelStream = async (): Promise<void> => {
       await stream?.cancel().catch(() => {});
@@ -1770,6 +1777,7 @@ export class FsService {
         noncePrefix: noncePrefixBytes,
         stream,
         availableQuotaBytes,
+        signal,
       });
     } catch (err) {
       this.db.deleteNodeRow(stagingNodeId);

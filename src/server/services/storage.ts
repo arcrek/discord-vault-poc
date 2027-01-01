@@ -29,10 +29,11 @@ import {
 import {
   AsyncSemaphore,
   NoWebhookConfiguredError,
+  UpstreamRateLimitedError,
   WebhookScheduler,
 } from "./uploadScheduler.js";
 
-export { NoWebhookConfiguredError };
+export { NoWebhookConfiguredError, UpstreamRateLimitedError };
 
 const CDN_EXPIRY_BUFFER_MS = 60_000;
 
@@ -225,6 +226,13 @@ export class StorageService {
     this.webhookScheduler.assertWebhookAvailable(ownerId);
   }
 
+  assertNotIpBanned(): void {
+    const remainingMs = this.webhookScheduler.getIpBanRemainingMs();
+    if (remainingMs > 0) {
+      throw new UpstreamRateLimitedError(remainingMs);
+    }
+  }
+
   getRecommendedConcurrency(ownerId: string): number {
     return this.webhookScheduler.getRecommendedConcurrency(ownerId);
   }
@@ -281,6 +289,8 @@ export class StorageService {
     const maxRetryDelayMs = this.discord.getMaxRetryDelayMs();
     const excludeUrls = new Set<string>();
     let allAttemptsSafe = true;
+
+    this.assertNotIpBanned();
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       if (signal?.aborted) {
@@ -354,6 +364,16 @@ export class StorageService {
             err.retryAfterMs >= 0
               ? err.retryAfterMs
               : fallbackDelayMs;
+          if (err.isIpBan) {
+            const banMs =
+              err.retryAfterMs !== null &&
+              Number.isFinite(err.retryAfterMs) &&
+              err.retryAfterMs > 0
+                ? err.retryAfterMs
+                : Math.max(60_000, maxRetryDelayMs);
+            this.webhookScheduler.reportIpBan(banMs);
+            throw new UpstreamRateLimitedError(banMs);
+          }
           const needsReport =
             published429DelayMs === null ||
             retryMs > published429DelayMs ||
@@ -406,9 +426,16 @@ export class StorageService {
     noncePrefix: Uint8Array;
     stream: ReadableStream<Uint8Array> | null;
     availableQuotaBytes: number;
+    signal?: AbortSignal;
   }): Promise<StreamUploadResult> {
-    const { nodeId, generation, ownerId, noncePrefix, stream, availableQuotaBytes } = params;
+    const { nodeId, generation, ownerId, noncePrefix, stream, availableQuotaBytes, signal } =
+      params;
     this.assertWebhookAvailable(ownerId);
+    this.assertNotIpBanned();
+    if (signal?.aborted) {
+      await stream?.cancel().catch(() => {});
+      throw createAbortError(signal);
+    }
 
     const effectiveCryptoId = params.cryptoFileId ?? nodeId;
     const fileKey = deriveFileKey(this.config.masterKey, effectiveCryptoId);
@@ -574,6 +601,22 @@ export class StorageService {
     };
 
     const reader = stream?.getReader() ?? null;
+    let onExternalAbort: (() => void) | null = null;
+    if (signal) {
+      onExternalAbort = () => {
+        const abortErr = createAbortError(signal);
+        if (firstError === null) {
+          firstError = abortErr;
+        }
+        markAborted(abortErr);
+        void reader?.cancel().catch(() => {});
+      };
+      if (signal.aborted) {
+        onExternalAbort();
+      } else {
+        signal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
     try {
       let totalSeenBytes = 0;
 
@@ -649,6 +692,9 @@ export class StorageService {
       await rollbackGeneration();
       throw err;
     } finally {
+      if (signal && onExternalAbort) {
+        signal.removeEventListener("abort", onExternalAbort);
+      }
       reader?.releaseLock();
     }
   }
@@ -898,6 +944,9 @@ export class StorageService {
    * Failed deletions remain queued for retry on subsequent passes / CleanupService runs.
    */
   async drainPendingDiscordDeletes(limit = 200): Promise<{ deleted: number; failed: number }> {
+    if (this.webhookScheduler.getIpBanRemainingMs() > 0) {
+      return { deleted: 0, failed: 0 };
+    }
     const pending = this.db.listPendingDiscordDeletes(limit);
     let deleted = 0;
     let failed = 0;
@@ -911,6 +960,19 @@ export class StorageService {
         failed++;
         const msg = err instanceof Error ? err.message : "Delete failed";
         this.db.markPendingDiscordDeleteAttemptFailed(item.id, msg);
+        if (err instanceof DiscordRateLimitError) {
+          if (err.isIpBan) {
+            const banMs =
+              err.retryAfterMs !== null &&
+              Number.isFinite(err.retryAfterMs) &&
+              err.retryAfterMs > 0
+                ? err.retryAfterMs
+                : Math.max(60_000, this.discord.getMaxRetryDelayMs());
+            this.webhookScheduler.reportIpBan(banMs);
+          }
+          // Stop draining immediately on 429 so we do not amplify rate limits across hundreds of rows
+          break;
+        }
       }
     }
     return { deleted, failed };
