@@ -3208,6 +3208,23 @@ describe("Server Review Regression Suite: Strict Caps, Cooldowns, Transport Hard
       zeroTimeoutClient.uploadChunkSingleAttempt(WEBHOOK_1, Buffer.from("t"), "t.enc")
     ).rejects.toThrow(/timed out after 0ms/);
 
+    // 429 with 1s header and 5s JSON body preserves the longer 5s delay
+    const longerBodyClient = new DiscordClient({
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ retry_after: 5 }), {
+          status: 429,
+          headers: { "Content-Type": "application/json", "Retry-After": "1" },
+        }),
+    });
+    let longerErr: unknown;
+    try {
+      await longerBodyClient.uploadChunkSingleAttempt(WEBHOOK_1, Buffer.from("lb"), "lb.enc");
+    } catch (err) {
+      longerErr = err;
+    }
+    expect(longerErr).toBeInstanceOf(DiscordRateLimitError);
+    expect((longerErr as DiscordRateLimitError).retryAfterMs).toBe(5_000);
+
     // 3. Stalled 429 with ONLY X-RateLimit-Reset-After: 5 immediately sets per-webhook cooldown & maxRetryDelayMs=0 does not 1ms-poll scheduler
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dv-round4-edge-"));
     const db = new VaultDb(path.join(tmpDir, "vault.sqlite"), parseMasterKey(TEST_MASTER_KEY_HEX));

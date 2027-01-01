@@ -940,11 +940,16 @@ export class DiscordClient {
           );
         }
 
-        const delayMs = retryAfterHeaderMs ?? headerInfo.resetAfterMs ?? jsonRetryAfterMs;
+        const candidateDelays = [
+          retryAfterHeaderMs,
+          headerInfo.resetAfterMs,
+          jsonRetryAfterMs,
+        ].filter((v): v is number => v !== null);
+        const delayMs = candidateDelays.length > 0 ? Math.max(...candidateDelays) : null;
         const isGlobal = headerInfo.isGlobal || jsonGlobal;
         const rateLimit: DiscordRateLimitInfo = {
           ...headerInfo,
-          resetAfterMs: headerInfo.resetAfterMs ?? delayMs,
+          resetAfterMs: delayMs ?? headerInfo.resetAfterMs,
           isGlobal,
         };
         throw new DiscordRateLimitError(delayMs, "uploadChunk", {

@@ -308,7 +308,7 @@ export class StorageService {
             onRateLimitHeaders: (info, retryAfterHeaderMs, isRateLimitResponse) => {
               rateLimitHeadersPublished = true;
               this.webhookScheduler.reportResponseRateLimit(lease.url, info);
-              const headerDelayMs = retryAfterHeaderMs ?? info.resetAfterMs ?? 0;
+              const headerDelayMs = Math.max(retryAfterHeaderMs ?? 0, info.resetAfterMs ?? 0);
               if (
                 headerDelayMs > 0 &&
                 (isRateLimitResponse || retryAfterHeaderMs !== null || info.isGlobal)
