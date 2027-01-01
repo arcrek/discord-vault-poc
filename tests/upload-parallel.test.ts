@@ -6,9 +6,14 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/server/app.js";
 import {
+  DEFAULT_DISCORD_UPLOAD_TIMEOUT_MS,
   DEFAULT_MIN_CHUNK_SIZE_BYTES,
   DEFAULT_UPLOAD_MAX_CONCURRENT_CHUNKS,
+  DEFAULT_UPLOAD_MAX_CONCURRENT_PER_WEBHOOK,
+  MAX_DISCORD_UPLOAD_TIMEOUT_MS,
   MAX_UPLOAD_MAX_CONCURRENT_CHUNKS,
+  MAX_UPLOAD_MAX_CONCURRENT_PER_WEBHOOK,
+  MIN_DISCORD_UPLOAD_TIMEOUT_MS,
   loadConfig,
   type ServerConfig,
 } from "../src/server/config.js";
@@ -21,7 +26,15 @@ import {
   parseMasterKey,
 } from "../src/server/crypto.js";
 import { VaultDb } from "../src/server/db.js";
-import { DiscordClient } from "../src/server/discord.js";
+import {
+  DiscordClient,
+  DiscordRateLimitError,
+  DiscordTransientError,
+  MAX_PARSED_RATE_LIMIT_DELAY_MS,
+  parseRetryAfterHeaderMs,
+  parseSecondsHeaderMs,
+} from "../src/server/discord.js";
+import { StorageService } from "../src/server/services/storage.js";
 import { AsyncSemaphore, WebhookScheduler } from "../src/server/services/uploadScheduler.js";
 import { parseStreamingMultipartFile } from "../src/server/utils/multipart.js";
 import type {
@@ -52,13 +65,30 @@ class ParallelMockDiscord {
   readonly messages = new Map<string, MockMessage>();
   readonly cdnMap = new Map<string, string>();
   readonly uploadWebhookUrls: string[] = [];
+  readonly attemptedWebhookUrls: string[] = [];
+  readonly currentInFlightByUrl = new Map<string, number>();
+  readonly peakInFlightByUrl = new Map<string, number>();
   readonly deletedMessageIds: string[] = [];
-  readonly rateLimitUrls = new Map<string, { remaining: number; retryAfterSec: number }>();
+  readonly rateLimitUrls = new Map<
+    string,
+    { remaining: number; retryAfterSec: number; isGlobal?: boolean; headerGlobal?: boolean }
+  >();
+  readonly scriptedErrorsByUrl = new Map<
+    string,
+    Array<
+      | { kind: "http"; status: number }
+      | { kind: "network"; message?: string }
+      | { kind: "hang" }
+    >
+  >();
+  readonly responseHeadersByUrl = new Map<string, Array<Record<string, string>>>();
+  rateLimitHits = 0;
 
   uploadDelayMs = 0;
   currentInFlight = 0;
   peakInFlight = 0;
   failOnUploadCallNumber: number | null = null;
+  failOnUploadStatus = 500;
   totalUploadCalls = 0;
 
   private makeCdnUrl(messageId: string, filename: string): string {
@@ -108,10 +138,17 @@ class ParallelMockDiscord {
       const baseWebhook = whMatch[1]!;
       this.totalUploadCalls += 1;
       const callNum = this.totalUploadCalls;
+      this.attemptedWebhookUrls.push(baseWebhook);
 
       this.currentInFlight += 1;
       if (this.currentInFlight > this.peakInFlight) {
         this.peakInFlight = this.currentInFlight;
+      }
+      const nextUrlInFlight = (this.currentInFlightByUrl.get(baseWebhook) ?? 0) + 1;
+      this.currentInFlightByUrl.set(baseWebhook, nextUrlInFlight);
+      const prevUrlPeak = this.peakInFlightByUrl.get(baseWebhook) ?? 0;
+      if (nextUrlInFlight > prevUrlPeak) {
+        this.peakInFlightByUrl.set(baseWebhook, nextUrlInFlight);
       }
 
       try {
@@ -120,20 +157,54 @@ class ParallelMockDiscord {
         }
 
         if (this.failOnUploadCallNumber !== null && callNum === this.failOnUploadCallNumber) {
-          return new Response("Internal Server Error", { status: 500 });
+          return new Response("Forced Upload Error", { status: this.failOnUploadStatus });
+        }
+
+        const scriptedQueue = this.scriptedErrorsByUrl.get(baseWebhook);
+        if (scriptedQueue && scriptedQueue.length > 0) {
+          const scripted = scriptedQueue.shift()!;
+          if (scripted.kind === "http") {
+            return new Response(`HTTP ${scripted.status}`, { status: scripted.status });
+          }
+          if (scripted.kind === "network") {
+            throw new TypeError(scripted.message ?? "fetch failed: ECONNRESET");
+          }
+          if (scripted.kind === "hang") {
+            await new Promise<void>((_resolve, reject) => {
+              const signal = init?.signal;
+              if (signal?.aborted) {
+                reject(signal.reason ?? new Error("Aborted"));
+                return;
+              }
+              signal?.addEventListener(
+                "abort",
+                () => reject(signal.reason ?? new Error("Aborted")),
+                { once: true }
+              );
+            });
+          }
         }
 
         const rl = this.rateLimitUrls.get(baseWebhook);
         if (rl && rl.remaining > 0) {
           rl.remaining -= 1;
+          this.rateLimitHits += 1;
+          const headers: Record<string, string> = {
+            "Content-Type": "application/json",
+            "Retry-After": String(rl.retryAfterSec),
+          };
+          if (rl.headerGlobal) {
+            headers["X-RateLimit-Global"] = "true";
+          }
           return new Response(
-            JSON.stringify({ message: "You are being rate limited.", retry_after: rl.retryAfterSec }),
+            JSON.stringify({
+              message: "You are being rate limited.",
+              retry_after: rl.retryAfterSec,
+              ...(rl.isGlobal ? { global: true } : {}),
+            }),
             {
               status: 429,
-              headers: {
-                "Content-Type": "application/json",
-                "Retry-After": String(rl.retryAfterSec),
-              },
+              headers,
             }
           );
         }
@@ -158,12 +229,19 @@ class ParallelMockDiscord {
           deleted: false,
         });
 
+        const extraHeaders = this.responseHeadersByUrl.get(baseWebhook)?.shift() ?? {};
         return new Response(JSON.stringify({ id, attachments: [{ url: cdnUrl }] }), {
           status: 200,
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", ...extraHeaders },
         });
       } finally {
         this.currentInFlight -= 1;
+        const curUrlInFlight = this.currentInFlightByUrl.get(baseWebhook) ?? 1;
+        if (curUrlInFlight <= 1) {
+          this.currentInFlightByUrl.delete(baseWebhook);
+        } else {
+          this.currentInFlightByUrl.set(baseWebhook, curUrlInFlight - 1);
+        }
       }
     }
 
@@ -232,7 +310,9 @@ function createHarness(overrides: Partial<ServerConfig> = {}): Harness {
     chunkSizeBytes: 8_192,
     minChunkSizeBytes: 4_096,
     maxChunkSizeBytes: 9_961_472,
-    uploadMaxConcurrentChunks: 4,
+    uploadMaxConcurrentChunks: DEFAULT_UPLOAD_MAX_CONCURRENT_CHUNKS,
+    uploadMaxConcurrentPerWebhook: DEFAULT_UPLOAD_MAX_CONCURRENT_PER_WEBHOOK,
+    discordUploadTimeoutMs: DEFAULT_DISCORD_UPLOAD_TIMEOUT_MS,
     dbPath: ":memory:",
     masterKey,
     webhookUrls: [WEBHOOK_1, WEBHOOK_2, WEBHOOK_3],
@@ -257,9 +337,28 @@ function createHarness(overrides: Partial<ServerConfig> = {}): Harness {
   const sleeps: number[] = [];
   const discord = new DiscordClient({
     fetchImpl: mockDiscord.fetchImpl,
-    sleepImpl: async (ms) => {
+    sleepImpl: async (ms, signal) => {
       sleeps.push(ms);
+      if (signal?.aborted) {
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        throw err;
+      }
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          clearTimeout(timer);
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        };
+        const timer = setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve();
+        }, Math.max(0, ms));
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
     },
+    uploadTimeoutMs: config.discordUploadTimeoutMs,
   });
 
   const { app, cleanup, fsService, storage } = createApp({ config, db, discord });
@@ -343,10 +442,16 @@ async function createMember(
   return { jar, user };
 }
 
-describe("Config: 8 MiB min chunk default & UPLOAD_MAX_CONCURRENT_CHUNKS", () => {
-  it("defaults minChunkSizeBytes to 8 MiB and uploadMaxConcurrentChunks to 4, validates bounds", () => {
+describe("Config: 8 MiB min chunk default, upload concurrency, per-webhook pipelining & timeout", () => {
+  it("defaults minChunkSizeBytes to 8 MiB, uploadMaxConcurrentChunks to 12, perWebhook to 2, timeout to 60s, and validates bounds", () => {
     expect(DEFAULT_MIN_CHUNK_SIZE_BYTES).toBe(8 * 1024 * 1024);
-    expect(DEFAULT_UPLOAD_MAX_CONCURRENT_CHUNKS).toBe(4);
+    expect(DEFAULT_UPLOAD_MAX_CONCURRENT_CHUNKS).toBe(12);
+    expect(MAX_UPLOAD_MAX_CONCURRENT_CHUNKS).toBe(64);
+    expect(DEFAULT_UPLOAD_MAX_CONCURRENT_PER_WEBHOOK).toBe(2);
+    expect(MAX_UPLOAD_MAX_CONCURRENT_PER_WEBHOOK).toBe(4);
+    expect(DEFAULT_DISCORD_UPLOAD_TIMEOUT_MS).toBe(60_000);
+    expect(MIN_DISCORD_UPLOAD_TIMEOUT_MS).toBe(5_000);
+    expect(MAX_DISCORD_UPLOAD_TIMEOUT_MS).toBe(600_000);
 
     const emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), "dv-cfg-par-"));
     try {
@@ -355,16 +460,22 @@ describe("Config: 8 MiB min chunk default & UPLOAD_MAX_CONCURRENT_CHUNKS", () =>
         env: { VAULT_MASTER_KEY: TEST_MASTER_KEY_HEX },
       });
       expect(defaults.minChunkSizeBytes).toBe(8 * 1024 * 1024);
-      expect(defaults.uploadMaxConcurrentChunks).toBe(4);
+      expect(defaults.uploadMaxConcurrentChunks).toBe(12);
+      expect(defaults.uploadMaxConcurrentPerWebhook).toBe(2);
+      expect(defaults.discordUploadTimeoutMs).toBe(60_000);
 
       const custom = loadConfig({
         cwd: emptyDir,
         env: {
           VAULT_MASTER_KEY: TEST_MASTER_KEY_HEX,
-          UPLOAD_MAX_CONCURRENT_CHUNKS: "12",
+          UPLOAD_MAX_CONCURRENT_CHUNKS: "64",
+          UPLOAD_MAX_CONCURRENT_PER_WEBHOOK: "4",
+          DISCORD_UPLOAD_TIMEOUT_MS: "120000",
         },
       });
-      expect(custom.uploadMaxConcurrentChunks).toBe(12);
+      expect(custom.uploadMaxConcurrentChunks).toBe(64);
+      expect(custom.uploadMaxConcurrentPerWebhook).toBe(4);
+      expect(custom.discordUploadTimeoutMs).toBe(120_000);
 
       expect(() =>
         loadConfig({
@@ -395,6 +506,66 @@ describe("Config: 8 MiB min chunk default & UPLOAD_MAX_CONCURRENT_CHUNKS", () =>
           },
         })
       ).toThrow(/Invalid integer for UPLOAD_MAX_CONCURRENT_CHUNKS/);
+
+      expect(() =>
+        loadConfig({
+          cwd: emptyDir,
+          env: {
+            VAULT_MASTER_KEY: TEST_MASTER_KEY_HEX,
+            UPLOAD_MAX_CONCURRENT_PER_WEBHOOK: "0",
+          },
+        })
+      ).toThrow(/UPLOAD_MAX_CONCURRENT_PER_WEBHOOK/);
+
+      expect(() =>
+        loadConfig({
+          cwd: emptyDir,
+          env: {
+            VAULT_MASTER_KEY: TEST_MASTER_KEY_HEX,
+            UPLOAD_MAX_CONCURRENT_PER_WEBHOOK: String(MAX_UPLOAD_MAX_CONCURRENT_PER_WEBHOOK + 1),
+          },
+        })
+      ).toThrow(/UPLOAD_MAX_CONCURRENT_PER_WEBHOOK/);
+
+      expect(() =>
+        loadConfig({
+          cwd: emptyDir,
+          env: {
+            VAULT_MASTER_KEY: TEST_MASTER_KEY_HEX,
+            UPLOAD_MAX_CONCURRENT_PER_WEBHOOK: "two",
+          },
+        })
+      ).toThrow(/Invalid integer for UPLOAD_MAX_CONCURRENT_PER_WEBHOOK/);
+
+      expect(() =>
+        loadConfig({
+          cwd: emptyDir,
+          env: {
+            VAULT_MASTER_KEY: TEST_MASTER_KEY_HEX,
+            DISCORD_UPLOAD_TIMEOUT_MS: String(MIN_DISCORD_UPLOAD_TIMEOUT_MS - 1),
+          },
+        })
+      ).toThrow(/DISCORD_UPLOAD_TIMEOUT_MS/);
+
+      expect(() =>
+        loadConfig({
+          cwd: emptyDir,
+          env: {
+            VAULT_MASTER_KEY: TEST_MASTER_KEY_HEX,
+            DISCORD_UPLOAD_TIMEOUT_MS: String(MAX_DISCORD_UPLOAD_TIMEOUT_MS + 1),
+          },
+        })
+      ).toThrow(/DISCORD_UPLOAD_TIMEOUT_MS/);
+
+      expect(() =>
+        loadConfig({
+          cwd: emptyDir,
+          env: {
+            VAULT_MASTER_KEY: TEST_MASTER_KEY_HEX,
+            DISCORD_UPLOAD_TIMEOUT_MS: "fast",
+          },
+        })
+      ).toThrow(/Invalid integer for DISCORD_UPLOAD_TIMEOUT_MS/);
     } finally {
       fs.rmSync(emptyDir, { recursive: true, force: true });
     }
@@ -474,32 +645,32 @@ describe("WebhookScheduler: caching, invalidation, least-in-flight, 429 failover
     h.storage.webhookScheduler.releaseWebhook(held1);
     h.storage.webhookScheduler.releaseWebhook(nextIdle);
 
-    // Admin adds webhook #3 -> cache invalidated -> recommendedConcurrency increases to 3
-    expect(h.storage.getRecommendedConcurrency(admin.id)).toBe(2);
+    // Admin adds webhook #3 -> cache invalidated -> recommendedConcurrency increases from 4 (2*2) to 6 (3*2)
+    expect(h.storage.getRecommendedConcurrency(admin.id)).toBe(4);
     const addRes = await h.req(adminJar, "POST", "/api/admin/webhooks", {
       json: { label: "Hook 3", url: WEBHOOK_3, enabled: true },
     });
     expect(addRes.status).toBe(201);
     const addedId = ((await addRes.json()) as { webhook: { id: string } }).webhook.id;
-    expect(h.storage.getRecommendedConcurrency(admin.id)).toBe(3);
+    expect(h.storage.getRecommendedConcurrency(admin.id)).toBe(6);
     expect(decryptSpy).toHaveBeenCalledTimes(2);
 
-    // Admin disables webhook #3 -> cache invalidated -> drops back to 2
+    // Admin disables webhook #3 -> cache invalidated -> drops back to 4
     expect(
       (await h.req(adminJar, "PATCH", `/api/admin/webhooks/${addedId}`, { json: { enabled: false } }))
         .status
     ).toBe(200);
-    expect(h.storage.getRecommendedConcurrency(admin.id)).toBe(2);
+    expect(h.storage.getRecommendedConcurrency(admin.id)).toBe(4);
     expect(decryptSpy).toHaveBeenCalledTimes(3);
 
     // Admin deletes webhook #3 -> cache invalidated
     expect((await h.req(adminJar, "DELETE", `/api/admin/webhooks/${addedId}`)).status).toBe(200);
-    expect(h.storage.getRecommendedConcurrency(admin.id)).toBe(2);
+    expect(h.storage.getRecommendedConcurrency(admin.id)).toBe(4);
     expect(decryptSpy).toHaveBeenCalledTimes(4);
 
     // Direct DB add also auto-invalidates cache via webhookPoolVersion
     h.db.addWebhook("Direct DB Hook", WEBHOOK_3, true);
-    expect(h.storage.getRecommendedConcurrency(admin.id)).toBe(3);
+    expect(h.storage.getRecommendedConcurrency(admin.id)).toBe(6);
     expect(decryptSpy).toHaveBeenCalledTimes(5);
 
     // User BYO webhook -> recommendedConcurrency = 1 and routes exclusively to BYO
@@ -1041,6 +1212,7 @@ describe("Concurrent StorageService.uploadStreamToNode (legacy /api/nodes/upload
     const { jar: adminJar } = await setupAdmin(h);
     h.mockDiscord.uploadDelayMs = 15;
     h.mockDiscord.failOnUploadCallNumber = 3;
+    h.mockDiscord.failOnUploadStatus = 403;
 
     const payload = crypto.randomBytes(32_000);
     const res = await h.req(adminJar, "POST", "/api/nodes/upload?name=will-fail.bin", {
@@ -1290,7 +1462,8 @@ describe("5-Webhook Pool Distribution, Duplicate Guard & Routing Telemetry", () 
   it("distributes chunks across all 5 admin webhooks, reports per-webhook chunk counts, rejects duplicate URLs/IDs, and exposes BYO override telemetry", async () => {
     const h = createHarness({
       webhookUrls: [WEBHOOK_1],
-      uploadMaxConcurrentChunks: 4,
+      uploadMaxConcurrentChunks: DEFAULT_UPLOAD_MAX_CONCURRENT_CHUNKS,
+      uploadMaxConcurrentPerWebhook: DEFAULT_UPLOAD_MAX_CONCURRENT_PER_WEBHOOK,
       minChunkSizeBytes: 2_048,
       chunkSizeBytes: 4_096,
     });
@@ -1320,7 +1493,7 @@ describe("5-Webhook Pool Distribution, Duplicate Guard & Routing Telemetry", () 
     });
     expect(dupId.status).toBe(409);
 
-    // Inspect routing telemetry before upload -> pool mode with 5 webhooks, effectiveConcurrency = min(4, 5) = 4
+    // Inspect routing telemetry before upload -> pool mode with 5 webhooks, effectiveConcurrency = min(12, 5*2) = 10
     const listBeforeRes = await h.req(adminJar, "GET", "/api/admin/webhooks");
     expect(listBeforeRes.status).toBe(200);
     const listBefore = (await listBeforeRes.json()) as {
@@ -1331,8 +1504,8 @@ describe("5-Webhook Pool Distribution, Duplicate Guard & Routing Telemetry", () 
     expect(listBefore.routing).toMatchObject({
       mode: "pool",
       enabledPoolCount: 5,
-      maxConcurrentChunks: 4,
-      effectiveConcurrency: 4,
+      maxConcurrentChunks: 12,
+      effectiveConcurrency: 10,
       byoOverrideActive: false,
     });
 
@@ -1343,7 +1516,7 @@ describe("5-Webhook Pool Distribution, Duplicate Guard & Routing Telemetry", () 
     });
     expect(initRes.status).toBe(201);
     const session = (await initRes.json()) as InitUploadSessionResponse;
-    expect(session.recommendedConcurrency).toBe(4);
+    expect(session.recommendedConcurrency).toBe(10);
     expect(session.chunks.length).toBeGreaterThanOrEqual(10);
 
     await Promise.all(
@@ -1404,6 +1577,1788 @@ describe("5-Webhook Pool Distribution, Duplicate Guard & Routing Telemetry", () 
     };
     expect(listCleared.routing.byoOverrideActive).toBe(false);
     expect(listCleared.routing.mode).toBe("pool");
-    expect(listCleared.routing.effectiveConcurrency).toBe(4);
+    expect(listCleared.routing.effectiveConcurrency).toBe(10);
+  });
+});
+
+describe("Proactive Rate-Limit Tracking, Global Cooldown, Per-Webhook Pipelining & Transient Failover", () => {
+  const WEBHOOK_4 = "https://discord.com/api/webhooks/700000000000000004/TOKEN_FOUR_SECRET_DDD";
+  const WEBHOOK_5 = "https://discord.com/api/webhooks/700000000000000005/TOKEN_FIVE_SECRET_EEE";
+  const WEBHOOK_6 = "https://discord.com/api/webhooks/700000000000000006/TOKEN_SIX_SECRET_FFF";
+  const WEBHOOK_7 = "https://discord.com/api/webhooks/700000000000000007/TOKEN_SEVEN_SECRET_GGG";
+
+  it("proactively switches away from webhook #1 on 200 OK with X-RateLimit-Remaining: 0 (0 HTTP 429s)", async () => {
+    const h = createHarness({
+      webhookUrls: [WEBHOOK_1, WEBHOOK_2],
+      minChunkSizeBytes: 2_048,
+      chunkSizeBytes: 4_096,
+    });
+    const { jar: adminJar } = await setupAdmin(h);
+
+    // First 200 OK from WEBHOOK_1 reports remaining=0 with a 10s reset window
+    h.mockDiscord.responseHeadersByUrl.set(WEBHOOK_1, [
+      {
+        "X-RateLimit-Limit": "5",
+        "X-RateLimit-Remaining": "0",
+        "X-RateLimit-Reset-After": "10",
+        "X-RateLimit-Bucket": "bucket-hook-1",
+      },
+    ]);
+    // WEBHOOK_2 always reports healthy remaining quota
+    h.mockDiscord.responseHeadersByUrl.set(WEBHOOK_2, [
+      { "X-RateLimit-Limit": "5", "X-RateLimit-Remaining": "4", "X-RateLimit-Reset-After": "2" },
+      { "X-RateLimit-Limit": "5", "X-RateLimit-Remaining": "3", "X-RateLimit-Reset-After": "2" },
+      { "X-RateLimit-Limit": "5", "X-RateLimit-Remaining": "2", "X-RateLimit-Reset-After": "2" },
+      { "X-RateLimit-Limit": "5", "X-RateLimit-Remaining": "1", "X-RateLimit-Reset-After": "2" },
+    ]);
+
+    const payload = crypto.randomBytes(16_000);
+    const initRes = await h.req(adminJar, "POST", "/api/uploads/init", {
+      json: { parentId: null, name: "proactive-rl.bin", size: payload.byteLength },
+    });
+    expect(initRes.status).toBe(201);
+    const session = (await initRes.json()) as InitUploadSessionResponse;
+    expect(session.chunks.length).toBeGreaterThanOrEqual(4);
+
+    // Upload sequentially so WEBHOOK_1's proactive remaining=0 header is observed before chunks 1..N
+    for (const c of session.chunks) {
+      const putRes = await h.req(
+        adminJar,
+        "PUT",
+        `/api/uploads/${session.uploadId}/chunks/${c.chunkIndex}`,
+        { body: payload.subarray(c.offset, c.offset + c.size) }
+      );
+      expect(putRes.status).toBe(200);
+    }
+
+    const completeRes = await h.req(adminJar, "POST", `/api/uploads/${session.uploadId}/complete`);
+    expect(completeRes.status).toBe(201);
+    const completed = (await completeRes.json()) as CompleteUploadSessionResponse;
+
+    // Zero HTTP 429s and zero sleeps!
+    expect(h.mockDiscord.rateLimitHits).toBe(0);
+    expect(h.sleeps).toEqual([]);
+    // WEBHOOK_1 handled only the initial chunk before proactively switching all remaining chunks to WEBHOOK_2
+    expect(h.mockDiscord.uploadWebhookUrls[0]).toBe(WEBHOOK_1);
+    expect(h.mockDiscord.uploadWebhookUrls.slice(1).every((u) => u === WEBHOOK_2)).toBe(true);
+    expect(h.storage.webhookScheduler.getCooldownRemainingMs(WEBHOOK_1)).toBeGreaterThan(0);
+
+    // Decrypted download matches byte-for-byte
+    const dlRes = await h.req(adminJar, "GET", `/api/nodes/${completed.node.id}/content`);
+    expect(dlRes.status).toBe(200);
+    expect(Buffer.from(await dlRes.arrayBuffer()).equals(payload)).toBe(true);
+  });
+
+  it("applies X-RateLimit-Global across all webhooks on 200 OK headers and 429 global responses", async () => {
+    const masterKey = parseMasterKey(TEST_MASTER_KEY_HEX);
+    const db = new VaultDb(":memory:", masterKey);
+    try {
+      db.addWebhook("W1", WEBHOOK_1, true);
+      db.addWebhook("W2", WEBHOOK_2, true);
+      let fakeNow = 50_000;
+      const scheduler = new WebhookScheduler(db, {
+        maxConcurrentChunks: 12,
+        maxConcurrentPerWebhook: 2,
+        nowImpl: () => fakeNow,
+      });
+
+      // Global rate-limit header reported via 200 OK response
+      scheduler.reportResponseRateLimit(WEBHOOK_1, {
+        limit: 50,
+        remaining: 0,
+        resetAfterMs: 3_500,
+        bucket: null,
+        isGlobal: true,
+      });
+
+      // Both W1 and W2 observe the global cooldown waitMs
+      const l1 = scheduler.acquireWebhook("u1");
+      expect(l1.waitMs).toBe(3_500);
+      const l2 = scheduler.acquireWebhook("u1");
+      expect(l2.waitMs).toBe(3_500);
+      expect(scheduler.getCooldownRemainingMs(WEBHOOK_2)).toBe(3_500);
+      scheduler.releaseWebhook(l1);
+      scheduler.releaseWebhook(l2);
+
+      // Advance past expiry -> global cooldown clears
+      fakeNow = 54_000;
+      const l3 = scheduler.acquireWebhook("u1");
+      expect(l3.waitMs).toBe(0);
+      scheduler.releaseWebhook(l3);
+
+      // Global 429 via reportRateLimit(..., true) also applies to all webhooks
+      scheduler.reportRateLimit(WEBHOOK_1, 6_000, true);
+      const l4 = scheduler.acquireWebhook("u1", new Set([WEBHOOK_1]));
+      expect(l4.url).toBe(WEBHOOK_2);
+      expect(l4.waitMs).toBe(6_000);
+      scheduler.releaseWebhook(l4);
+    } finally {
+      db.close();
+    }
+
+    // Integration check: DiscordClient parses 429 JSON global:true and X-RateLimit-Global header,
+    // and StorageService sleeps for the global cooldown and succeeds on retry
+    const h = createHarness({ webhookUrls: [WEBHOOK_1, WEBHOOK_2] });
+    const { user: admin } = await setupAdmin(h);
+    h.mockDiscord.rateLimitUrls.set(WEBHOOK_1, {
+      remaining: 1,
+      retryAfterSec: 0.05,
+      isGlobal: true,
+      headerGlobal: true,
+    });
+
+    const singleErrClient = new DiscordClient({
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ retry_after: 1.2, global: true }), {
+          status: 429,
+          headers: {
+            "Content-Type": "application/json",
+            "Retry-After": "1.2",
+            "X-RateLimit-Global": "true",
+            "X-RateLimit-Limit": "50",
+            "X-RateLimit-Remaining": "0",
+            "X-RateLimit-Reset-After": "1.2",
+            "X-RateLimit-Bucket": "global-bkt",
+          },
+        }),
+    });
+    let caught: unknown;
+    try {
+      await singleErrClient.uploadChunkSingleAttempt(WEBHOOK_1, Buffer.from("abc"), "c.enc");
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(DiscordRateLimitError);
+    const rlErr = caught as DiscordRateLimitError;
+    expect(rlErr.isGlobal).toBe(true);
+    expect(rlErr.retryAfterMs).toBe(1_200);
+    expect(rlErr.rateLimit).toEqual({
+      limit: 50,
+      remaining: 0,
+      resetAfterMs: 1_200,
+      bucket: "global-bkt",
+      isGlobal: true,
+    });
+
+    // Failover path on global 429 waits for global cooldown rather than zero-wait hammering another webhook
+    const result = await h.storage.uploadCiphertextWithFailover(
+      admin.id,
+      Buffer.from("global-rl-payload"),
+      "global.enc"
+    );
+    expect(result.uploaded.messageId).toBeTruthy();
+    expect(h.sleeps.length).toBeGreaterThanOrEqual(1);
+    expect(h.sleeps[0]).toBeGreaterThan(0);
+    expect(h.storage.webhookScheduler.getInFlightCount(WEBHOOK_1)).toBe(0);
+    expect(h.storage.webhookScheduler.getInFlightCount(WEBHOOK_2)).toBe(0);
+  });
+
+  it("pipelines per-webhook (5 webhooks -> 10, capped at 12, BYO=1), fills idle webhooks first, and prevents over-pipelining when remaining <= inFlight", async () => {
+    // 1. 5 webhooks with default maxConcurrentChunks=12 & maxConcurrentPerWebhook=2 -> effectiveConcurrency = 10
+    const h = createHarness({
+      webhookUrls: [WEBHOOK_1, WEBHOOK_2, WEBHOOK_3, WEBHOOK_4, WEBHOOK_5],
+    });
+    const { jar: adminJar, user: admin } = await setupAdmin(h);
+    const { jar: bobJar, user: bob } = await createMember(h, adminJar, "bob");
+
+    expect(h.storage.maxConcurrentChunks).toBe(12);
+    expect(h.storage.maxConcurrentPerWebhook).toBe(2);
+    expect(h.storage.getRecommendedConcurrency(admin.id)).toBe(10);
+
+    const routingRes = await h.req(adminJar, "GET", "/api/admin/webhooks");
+    expect(routingRes.status).toBe(200);
+    const routingBody = (await routingRes.json()) as { routing: WebhookPoolRoutingInfo };
+    expect(routingBody.routing).toMatchObject({
+      mode: "pool",
+      enabledPoolCount: 5,
+      maxConcurrentChunks: 12,
+      effectiveConcurrency: 10,
+      byoOverrideActive: false,
+    });
+
+    // Adding 2 more webhooks (7 total -> 7*2 = 14) caps at maxConcurrentChunks = 12
+    h.db.addWebhook("W6", WEBHOOK_6, true);
+    h.db.addWebhook("W7", WEBHOOK_7, true);
+    expect(h.storage.getRecommendedConcurrency(admin.id)).toBe(12);
+
+    // BYO user stays at concurrency 1
+    expect(
+      (await h.req(bobJar, "PUT", "/api/account/byo-webhook", { json: { webhookUrl: BYO_WEBHOOK } }))
+        .status
+    ).toBe(200);
+    expect(h.storage.getRecommendedConcurrency(bob.id)).toBe(1);
+
+    // 2. Scheduler unit checks: idle webhooks filled before pipelining 2nd chunk, and remaining <= inFlight prevents over-pipelining
+    const masterKey = parseMasterKey(TEST_MASTER_KEY_HEX);
+    const db = new VaultDb(":memory:", masterKey);
+    try {
+      db.addWebhook("W1", WEBHOOK_1, true);
+      db.addWebhook("W2", WEBHOOK_2, true);
+      db.addWebhook("W3", WEBHOOK_3, true);
+      let fakeNow = 100_000;
+      const scheduler = new WebhookScheduler(db, {
+        maxConcurrentChunks: 12,
+        maxConcurrentPerWebhook: 2,
+        nowImpl: () => fakeNow,
+      });
+
+      // Acquire 3 leases -> all 3 idle webhooks get 1 each before any gets a 2nd
+      const firstWave = [
+        scheduler.acquireWebhook("u1"),
+        scheduler.acquireWebhook("u1"),
+        scheduler.acquireWebhook("u1"),
+      ];
+      expect(new Set(firstWave.map((l) => l.url))).toEqual(
+        new Set([WEBHOOK_1, WEBHOOK_2, WEBHOOK_3])
+      );
+      expect(scheduler.getInFlightCount(WEBHOOK_1)).toBe(1);
+      expect(scheduler.getInFlightCount(WEBHOOK_2)).toBe(1);
+      expect(scheduler.getInFlightCount(WEBHOOK_3)).toBe(1);
+
+      // Acquire 4th lease -> pipelines a 2nd chunk onto one of the 3 webhooks
+      const fourth = scheduler.acquireWebhook("u1");
+      expect(fourth.waitMs).toBe(0);
+      expect(scheduler.getInFlightCount(fourth.url)).toBe(2);
+
+      for (const l of [...firstWave, fourth]) {
+        scheduler.releaseWebhook(l);
+      }
+
+      // Proactive saturation guard: W1 reports remaining=1 with 5s reset
+      scheduler.reportResponseRateLimit(WEBHOOK_1, {
+        limit: 5,
+        remaining: 1,
+        resetAfterMs: 5_000,
+        bucket: "b1",
+        isGlobal: false,
+      });
+      // Also make W3 cooldown so we test W1 vs W2 deterministically
+      scheduler.reportRateLimit(WEBHOOK_3, 10_000);
+
+      // Force W1 to be acquired first (exclude W2), leaving W1 with inFlight=1 and remaining=1
+      const w1First = scheduler.acquireWebhook("u1", new Set([WEBHOOK_2]));
+      expect(w1First.url).toBe(WEBHOOK_1);
+      expect(w1First.waitMs).toBe(0);
+      expect(scheduler.getInFlightCount(WEBHOOK_1)).toBe(1);
+
+      // Now even if W2 already has inFlight=1 (both at inFlight=1), W1 has remaining (1) <= inFlight (1),
+      // so scheduler MUST NOT pipeline a 2nd chunk onto W1; it picks W2 instead!
+      const w2First = scheduler.acquireWebhook("u1");
+      expect(w2First.url).toBe(WEBHOOK_2);
+      expect(w2First.waitMs).toBe(0);
+
+      const nextPick = scheduler.acquireWebhook("u1");
+      expect(nextPick.url).toBe(WEBHOOK_2);
+      expect(nextPick.waitMs).toBe(0);
+      expect(scheduler.getInFlightCount(WEBHOOK_1)).toBe(1);
+      expect(scheduler.getInFlightCount(WEBHOOK_2)).toBe(2);
+
+      // If W2 is ALSO saturated (remaining=2 <= inFlight=2), next acquire sees all saturated and returns waitMs
+      scheduler.reportResponseRateLimit(WEBHOOK_2, {
+        limit: 5,
+        remaining: 2,
+        resetAfterMs: 8_000,
+        bucket: "b2",
+        isGlobal: false,
+      });
+      const saturatedPick = scheduler.acquireWebhook("u1");
+      expect(saturatedPick.url).toBe(WEBHOOK_1); // earliest resetAtMs (5_000 < 8_000 < 10_000)
+      expect(saturatedPick.waitMs).toBe(5_000);
+
+      scheduler.releaseWebhook(w1First);
+      scheduler.releaseWebhook(w2First);
+      scheduler.releaseWebhook(nextPick);
+      scheduler.releaseWebhook(saturatedPick);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("fails over cleanly on Discord 502, 503, network error, and uploadTimeoutMs timeout with verified DV3 bytes and zero leaked semaphore slots", async () => {
+    const h = createHarness({
+      webhookUrls: [WEBHOOK_1, WEBHOOK_2],
+      minChunkSizeBytes: 2_048,
+      chunkSizeBytes: 4_096,
+      discordUploadTimeoutMs: 40,
+    });
+    const { jar: adminJar } = await setupAdmin(h);
+
+    // Inject 502, 503, network failure, and a hung socket (timeout) on WEBHOOK_1; WEBHOOK_2 stays healthy
+    h.mockDiscord.scriptedErrorsByUrl.set(WEBHOOK_1, [
+      { kind: "http", status: 502 },
+      { kind: "http", status: 503 },
+      { kind: "network", message: "fetch failed: socket hang up" },
+      { kind: "hang" },
+    ]);
+
+    const payload = crypto.randomBytes(20_000);
+    const initRes = await h.req(adminJar, "POST", "/api/uploads/init", {
+      json: { parentId: null, name: "resilient-failover.bin", size: payload.byteLength },
+    });
+    expect(initRes.status).toBe(201);
+    const session = (await initRes.json()) as InitUploadSessionResponse;
+    expect(session.chunks.length).toBeGreaterThanOrEqual(5);
+
+    // Upload chunks — every transient error on WEBHOOK_1 fails over to WEBHOOK_2
+    await Promise.all(
+      session.chunks.map(async (c) => {
+        const putRes = await h.req(
+          adminJar,
+          "PUT",
+          `/api/uploads/${session.uploadId}/chunks/${c.chunkIndex}`,
+          { body: payload.subarray(c.offset, c.offset + c.size) }
+        );
+        expect(putRes.status).toBe(200);
+      })
+    );
+
+    const completeRes = await h.req(adminJar, "POST", `/api/uploads/${session.uploadId}/complete`);
+    expect(completeRes.status).toBe(201);
+    const completed = (await completeRes.json()) as CompleteUploadSessionResponse;
+
+    // Zero leaked semaphore slots or webhook leases
+    expect(h.storage.chunkSemaphore.activeCount).toBe(0);
+    expect(h.storage.chunkSemaphore.waitingCount).toBe(0);
+    expect(h.storage.webhookScheduler.getInFlightCount(WEBHOOK_1)).toBe(0);
+    expect(h.storage.webhookScheduler.getInFlightCount(WEBHOOK_2)).toBe(0);
+
+    // Full download decrypts DV3 chunks identically
+    const dlRes = await h.req(adminJar, "GET", `/api/nodes/${completed.node.id}/content`);
+    expect(dlRes.status).toBe(200);
+    expect(Buffer.from(await dlRes.arrayBuffer()).equals(payload)).toBe(true);
+
+    // Direct DiscordClient streaming timeout check: hung request aborts cleanly, cancels stream, throws DiscordTransientError(isTimeout=true)
+    let receivedSignal: AbortSignal | undefined;
+    let streamReadThrew = false;
+    const timeoutClient = new DiscordClient({
+      useStreamingMultipart: true,
+      uploadTimeoutMs: 35,
+      fetchImpl: async (_input, init) => {
+        receivedSignal = init?.signal ?? undefined;
+        const body = init?.body as ReadableStream<Uint8Array>;
+        const reader = body.getReader();
+        // Read just the first chunk (header) and then stall until aborted
+        await reader.read();
+        await new Promise<void>((_resolve, reject) => {
+          receivedSignal?.addEventListener(
+            "abort",
+            () => {
+              // Confirm subsequent pull on stream rejects once aborted
+              reader.read().catch(() => {
+                streamReadThrew = true;
+              });
+              reject(receivedSignal?.reason ?? new Error("Aborted"));
+            },
+            { once: true }
+          );
+        });
+        return new Response("never", { status: 200 });
+      },
+    });
+
+    let timeoutCaught: unknown;
+    try {
+      await timeoutClient.uploadChunkSingleAttempt(
+        WEBHOOK_1,
+        crypto.randomBytes(300_000),
+        "hung.enc"
+      );
+    } catch (err) {
+      timeoutCaught = err;
+    }
+    expect(receivedSignal?.aborted).toBe(true);
+    expect(timeoutCaught).toBeInstanceOf(DiscordTransientError);
+    expect((timeoutCaught as DiscordTransientError).retryable).toBe(true);
+    expect((timeoutCaught as DiscordTransientError).status).toBeNull();
+    expect((timeoutCaught as DiscordTransientError).isTimeout).toBe(true);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(streamReadThrew).toBe(true);
+  });
+
+  it("fails immediately without retrying on non-retryable HTTP 400 and 403 errors", async () => {
+    for (const status of [400, 403] as const) {
+      const h = createHarness({ webhookUrls: [WEBHOOK_1, WEBHOOK_2] });
+      const { user: admin } = await setupAdmin(h);
+      h.mockDiscord.scriptedErrorsByUrl.set(WEBHOOK_1, [{ kind: "http", status }]);
+      h.mockDiscord.scriptedErrorsByUrl.set(WEBHOOK_2, [{ kind: "http", status }]);
+
+      let caught: unknown;
+      try {
+        await h.storage.uploadCiphertextWithFailover(
+          admin.id,
+          Buffer.from("bad-request-payload"),
+          `fail-${status}.enc`
+        );
+      } catch (err) {
+        caught = err;
+      }
+
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught).not.toBeInstanceOf(DiscordTransientError);
+      expect(caught).not.toBeInstanceOf(DiscordRateLimitError);
+      expect((caught as Error).message).toContain(`HTTP ${status}`);
+      // Failed fast on the very first attempt — zero retries, zero sleeps, zero leaked leases
+      expect(h.mockDiscord.totalUploadCalls).toBe(1);
+      expect(h.sleeps).toEqual([]);
+      expect(h.storage.webhookScheduler.getInFlightCount(WEBHOOK_1)).toBe(0);
+      expect(h.storage.webhookScheduler.getInFlightCount(WEBHOOK_2)).toBe(0);
+      expect(h.storage.chunkSemaphore.activeCount).toBe(0);
+    }
+  });
+});
+
+describe("Server Review Regression Suite: Strict Caps, Cooldowns, Transport Hardening & Cancellation", () => {
+  const WEBHOOK_4 = "https://discord.com/api/webhooks/700000000000000004/TOKEN_FOUR_SECRET_DDD";
+  const WEBHOOK_5 = "https://discord.com/api/webhooks/700000000000000005/TOKEN_FIVE_SECRET_EEE";
+
+  it("strictly enforces per-webhook concurrency cap (<=2 across 5 webhooks with 12 concurrent uploads) and BYO cap (<=1 with 3 concurrent uploads)", async () => {
+    const h = createHarness({
+      webhookUrls: [WEBHOOK_1, WEBHOOK_2, WEBHOOK_3, WEBHOOK_4, WEBHOOK_5],
+      uploadMaxConcurrentChunks: 12,
+      uploadMaxConcurrentPerWebhook: 2,
+    });
+    const { jar: adminJar, user: admin } = await setupAdmin(h);
+    const { jar: bobJar, user: bob } = await createMember(h, adminJar, "bob");
+
+    h.mockDiscord.uploadDelayMs = 25;
+
+    // 12 concurrent uploads across 5 admin webhooks (cap = 2/webhook => max 10 simultaneous)
+    const adminResults = await Promise.all(
+      Array.from({ length: 12 }, (_, idx) =>
+        h.storage.uploadCiphertextWithFailover(
+          admin.id,
+          Buffer.from(`admin-chunk-${idx}`),
+          `admin-${idx}.enc`
+        )
+      )
+    );
+    expect(adminResults).toHaveLength(12);
+    expect(h.mockDiscord.peakInFlight).toBeLessThanOrEqual(10);
+    expect(h.mockDiscord.peakInFlight).toBeGreaterThan(5);
+    for (const url of [WEBHOOK_1, WEBHOOK_2, WEBHOOK_3, WEBHOOK_4, WEBHOOK_5]) {
+      expect(h.mockDiscord.peakInFlightByUrl.get(url) ?? 0).toBeLessThanOrEqual(2);
+      expect(h.storage.webhookScheduler.getInFlightCount(url)).toBe(0);
+    }
+
+    // Configure BYO webhook for Bob and fire 3 concurrent uploads -> peak on BYO MUST stay <= 1
+    expect(
+      (await h.req(bobJar, "PUT", "/api/account/byo-webhook", { json: { webhookUrl: BYO_WEBHOOK } }))
+        .status
+    ).toBe(200);
+    const byoResults = await Promise.all(
+      Array.from({ length: 3 }, (_, idx) =>
+        h.storage.uploadCiphertextWithFailover(
+          bob.id,
+          Buffer.from(`byo-chunk-${idx}`),
+          `byo-${idx}.enc`
+        )
+      )
+    );
+    expect(byoResults).toHaveLength(3);
+    expect(byoResults.every((r) => r.webhookUrl === BYO_WEBHOOK)).toBe(true);
+    expect(h.mockDiscord.peakInFlightByUrl.get(BYO_WEBHOOK)).toBe(1);
+    expect(h.storage.webhookScheduler.getInFlightCount(BYO_WEBHOOK)).toBe(0);
+  });
+
+  it("never bypasses global 429, proactive global cooldown, or extended cooldown (waits full duration across bounded chunks without consuming retries)", async () => {
+    const masterKey = parseMasterKey(TEST_MASTER_KEY_HEX);
+    const db = new VaultDb(":memory:", masterKey);
+    try {
+      db.addWebhook("W1", WEBHOOK_1, true);
+      db.addWebhook("W2", WEBHOOK_2, true);
+
+      let fakeNow = 1_000_000;
+      const sleeps: number[] = [];
+      let callCount = 0;
+      let extendCooldownOnSleepNum: number | null = null;
+      let schedulerRef: WebhookScheduler | null = null;
+
+      let scenario: "global429" | "proactiveGlobal" | "extended" = "global429";
+      const sentAtTimes: number[] = [];
+
+      const fetchImpl: typeof globalThis.fetch = async (input) => {
+        callCount += 1;
+        sentAtTimes.push(fakeNow);
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const exHex = Math.floor(Date.now() / 1000 + 86_400).toString(16);
+
+        if (scenario === "global429" && callCount === 1) {
+          return new Response(JSON.stringify({ retry_after: 60, global: true }), {
+            status: 429,
+            headers: {
+              "Content-Type": "application/json",
+              "Retry-After": "60",
+              "X-RateLimit-Global": "true",
+            },
+          });
+        }
+
+        if (scenario === "proactiveGlobal" && callCount === 1) {
+          return new Response(
+            JSON.stringify({
+              id: "proactive_1",
+              attachments: [{ url: `https://cdn.discordapp.com/attachments/1/proactive_1/a.enc?ex=${exHex}` }],
+            }),
+            {
+              status: 200,
+              headers: {
+                "Content-Type": "application/json",
+                "X-RateLimit-Global": "true",
+                "X-RateLimit-Remaining": "0",
+                "X-RateLimit-Reset-After": "60",
+              },
+            }
+          );
+        }
+
+        if (scenario === "extended" && callCount === 1) {
+          return new Response(JSON.stringify({ retry_after: 40, global: true }), {
+            status: 429,
+            headers: {
+              "Content-Type": "application/json",
+              "Retry-After": "40",
+              "X-RateLimit-Global": "true",
+            },
+          });
+        }
+
+        return new Response(
+          JSON.stringify({
+            id: `ok_${callCount}_${url.slice(-3)}`,
+            attachments: [{ url: `https://cdn.discordapp.com/attachments/1/ok_${callCount}/a.enc?ex=${exHex}` }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      };
+
+      const discord = new DiscordClient({
+        fetchImpl,
+        maxRetries: 1, // Only 1 retry allowed -> proves waiting across multiple 30s chunks does NOT consume retries!
+        maxRetryDelayMs: 30_000,
+        sleepImpl: async (ms) => {
+          sleeps.push(ms);
+          fakeNow += ms;
+          if (extendCooldownOnSleepNum !== null && sleeps.length === extendCooldownOnSleepNum) {
+            // Another concurrent response extended global cooldown by +20s from current fakeNow
+            schedulerRef?.reportRateLimit(WEBHOOK_2, 35_000, true);
+          }
+        },
+      });
+
+      const config: ServerConfig = {
+        port: 0,
+        host: "127.0.0.1",
+        chunkSizeBytes: 8_192,
+        minChunkSizeBytes: 4_096,
+        maxChunkSizeBytes: 9_961_472,
+        uploadMaxConcurrentChunks: 4,
+        uploadMaxConcurrentPerWebhook: 2,
+        discordUploadTimeoutMs: 60_000,
+        dbPath: ":memory:",
+        masterKey,
+        webhookUrls: [WEBHOOK_1, WEBHOOK_2],
+        defaultQuotaBytes: 1024 * 1024,
+        sessionTtlDays: 7,
+        trashRetentionDays: 30,
+        orphanUploadHours: 6,
+        cleanupIntervalMs: 0,
+        cookieSecure: "false",
+        adminUsername: null,
+        adminPassword: null,
+      };
+      const storage = new StorageService(db, discord, config, { nowImpl: () => fakeNow });
+      schedulerRef = storage.webhookScheduler;
+
+      // 1. 60s global 429 waits full 60s across two 30s chunks and succeeds with maxRetries=1
+      const t0 = fakeNow;
+      const res1 = await storage.uploadCiphertextWithFailover("u1", Buffer.from("p1"), "p1.enc");
+      expect(res1.uploaded.messageId).toBeTruthy();
+      expect(callCount).toBe(2);
+      expect(sleeps).toEqual([30_000, 30_000]);
+      expect(sentAtTimes).toEqual([t0, t0 + 60_000]);
+
+      // 2. 60s proactive global cooldown waits full 60s before next request is sent
+      scenario = "proactiveGlobal";
+      callCount = 0;
+      sleeps.length = 0;
+      sentAtTimes.length = 0;
+      const t1 = fakeNow;
+      await storage.uploadCiphertextWithFailover("u1", Buffer.from("p2a"), "p2a.enc");
+      await storage.uploadCiphertextWithFailover("u1", Buffer.from("p2b"), "p2b.enc");
+      expect(callCount).toBe(2);
+      expect(sleeps).toEqual([30_000, 30_000]);
+      expect(sentAtTimes).toEqual([t1, t1 + 60_000]);
+
+      // 3. Cooldown extended while sleeping waits the additional time before sending
+      scenario = "extended";
+      callCount = 0;
+      sleeps.length = 0;
+      sentAtTimes.length = 0;
+      extendCooldownOnSleepNum = 1; // After 1st 30s sleep (fakeNow=t2+30s), extends global cooldown to t2+65s (+35s remaining)
+      const t2 = fakeNow;
+      const res3 = await storage.uploadCiphertextWithFailover("u1", Buffer.from("p3"), "p3.enc");
+      expect(res3.uploaded.messageId).toBeTruthy();
+      expect(callCount).toBe(2);
+      expect(sleeps).toEqual([30_000, 30_000, 5_000]);
+      expect(sentAtTimes).toEqual([t2, t2 + 65_000]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("handles body-read network failures, stalled 429 bodies preserving global headers, and malformed 200 JSON without retrying", async () => {
+    const masterKey = parseMasterKey(TEST_MASTER_KEY_HEX);
+
+    // 1. HTTP 200 whose body stream throws TypeError: terminated -> fails over to healthy WEBHOOK_2 and succeeds
+    {
+      const db = new VaultDb(":memory:", masterKey);
+      try {
+        db.addWebhook("W1", WEBHOOK_1, true);
+        db.addWebhook("W2", WEBHOOK_2, true);
+        const attempted: string[] = [];
+        const exHex = Math.floor(Date.now() / 1000 + 86_400).toString(16);
+
+        const discord = new DiscordClient({
+          fetchImpl: async (input) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+            attempted.push(url);
+            if (url.startsWith(WEBHOOK_1)) {
+              const brokenBody = new ReadableStream<Uint8Array>({
+                start(controller) {
+                  controller.error(new TypeError(`terminated while talking to ${WEBHOOK_1}`));
+                },
+              });
+              return new Response(brokenBody, {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
+            return new Response(
+              JSON.stringify({
+                id: "recovered_body_err",
+                attachments: [{ url: `https://cdn.discordapp.com/attachments/1/recovered_body_err/a.enc?ex=${exHex}` }],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+          },
+        });
+        const config: ServerConfig = {
+          port: 0,
+          host: "127.0.0.1",
+          chunkSizeBytes: 8_192,
+          minChunkSizeBytes: 4_096,
+          maxChunkSizeBytes: 9_961_472,
+          uploadMaxConcurrentChunks: 4,
+          uploadMaxConcurrentPerWebhook: 2,
+          discordUploadTimeoutMs: 5_000,
+          dbPath: ":memory:",
+          masterKey,
+          webhookUrls: [WEBHOOK_1, WEBHOOK_2],
+          defaultQuotaBytes: 1024 * 1024,
+          sessionTtlDays: 7,
+          trashRetentionDays: 30,
+          orphanUploadHours: 6,
+          cleanupIntervalMs: 0,
+          cookieSecure: "false",
+          adminUsername: null,
+          adminPassword: null,
+        };
+        const storage = new StorageService(db, discord, config);
+        const res = await storage.uploadCiphertextWithFailover("u1", Buffer.from("abc"), "body-err.enc");
+        expect(res.uploaded.messageId).toBe("recovered_body_err");
+        expect(res.webhookUrl).toBe(WEBHOOK_2);
+        expect(attempted).toHaveLength(2);
+        expect(attempted[0]).toContain(WEBHOOK_1);
+        expect(attempted[1]).toContain(WEBHOOK_2);
+        expect(storage.webhookScheduler.getInFlightCount(WEBHOOK_1)).toBe(0);
+        expect(storage.webhookScheduler.getInFlightCount(WEBHOOK_2)).toBe(0);
+      } finally {
+        db.close();
+      }
+    }
+
+    // 2. HTTP 429 with X-RateLimit-Global: true & Retry-After: 5 whose JSON body stalls -> STILL records global cooldown
+    {
+      const db = new VaultDb(":memory:", masterKey);
+      try {
+        db.addWebhook("W1", WEBHOOK_1, true);
+        db.addWebhook("W2", WEBHOOK_2, true);
+        let fakeNow = 500_000;
+        const sleeps: number[] = [];
+        let calls = 0;
+        const exHex = Math.floor(Date.now() / 1000 + 86_400).toString(16);
+
+        const discord = new DiscordClient({
+          uploadTimeoutMs: 30,
+          sleepImpl: async (ms) => {
+            sleeps.push(ms);
+            fakeNow += ms;
+          },
+          fetchImpl: async () => {
+            calls += 1;
+            if (calls === 1) {
+              const stalledStream = new ReadableStream<Uint8Array>({
+                start() {
+                  // Never enqueues or closes -> stalls response.text() until uploadTimeoutMs
+                },
+              });
+              return new Response(stalledStream, {
+                status: 429,
+                headers: {
+                  "Content-Type": "application/json",
+                  "X-RateLimit-Global": "true",
+                  "Retry-After": "5",
+                },
+              });
+            }
+            return new Response(
+              JSON.stringify({
+                id: "after_stalled_429",
+                attachments: [{ url: `https://cdn.discordapp.com/attachments/1/after_stalled_429/a.enc?ex=${exHex}` }],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } }
+            );
+          },
+        });
+        const config: ServerConfig = {
+          port: 0,
+          host: "127.0.0.1",
+          chunkSizeBytes: 8_192,
+          minChunkSizeBytes: 4_096,
+          maxChunkSizeBytes: 9_961_472,
+          uploadMaxConcurrentChunks: 4,
+          uploadMaxConcurrentPerWebhook: 2,
+          discordUploadTimeoutMs: 30,
+          dbPath: ":memory:",
+          masterKey,
+          webhookUrls: [WEBHOOK_1, WEBHOOK_2],
+          defaultQuotaBytes: 1024 * 1024,
+          sessionTtlDays: 7,
+          trashRetentionDays: 30,
+          orphanUploadHours: 6,
+          cleanupIntervalMs: 0,
+          cookieSecure: "false",
+          adminUsername: null,
+          adminPassword: null,
+        };
+        const storage = new StorageService(db, discord, config, { nowImpl: () => fakeNow });
+        const startNow = fakeNow;
+        const res = await storage.uploadCiphertextWithFailover("u1", Buffer.from("abc"), "stalled-429.enc");
+        expect(res.uploaded.messageId).toBe("after_stalled_429");
+        expect(calls).toBe(2);
+        // Preserved 5s global cooldown instead of bypassing it!
+        expect(sleeps).toEqual([5_000]);
+        expect(fakeNow).toBe(startNow + 5_000);
+      } finally {
+        db.close();
+      }
+    }
+
+    // 3. Malformed JSON on HTTP 200 fails fast without retrying
+    {
+      const db = new VaultDb(":memory:", masterKey);
+      try {
+        db.addWebhook("W1", WEBHOOK_1, true);
+        db.addWebhook("W2", WEBHOOK_2, true);
+        let calls = 0;
+        const discord = new DiscordClient({
+          fetchImpl: async () => {
+            calls += 1;
+            return new Response("{not-valid-json", {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          },
+        });
+        const config: ServerConfig = {
+          port: 0,
+          host: "127.0.0.1",
+          chunkSizeBytes: 8_192,
+          minChunkSizeBytes: 4_096,
+          maxChunkSizeBytes: 9_961_472,
+          uploadMaxConcurrentChunks: 4,
+          uploadMaxConcurrentPerWebhook: 2,
+          discordUploadTimeoutMs: 5_000,
+          dbPath: ":memory:",
+          masterKey,
+          webhookUrls: [WEBHOOK_1, WEBHOOK_2],
+          defaultQuotaBytes: 1024 * 1024,
+          sessionTtlDays: 7,
+          trashRetentionDays: 30,
+          orphanUploadHours: 6,
+          cleanupIntervalMs: 0,
+          cookieSecure: "false",
+          adminUsername: null,
+          adminPassword: null,
+        };
+        const storage = new StorageService(db, discord, config);
+        let caught: unknown;
+        try {
+          await storage.uploadCiphertextWithFailover("u1", Buffer.from("abc"), "bad-json.enc");
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(Error);
+        expect(caught).not.toBeInstanceOf(DiscordTransientError);
+        expect((caught as Error).message).toContain("invalid JSON");
+        expect(calls).toBe(1);
+        expect(storage.webhookScheduler.getInFlightCount(WEBHOOK_1)).toBe(0);
+      } finally {
+        db.close();
+      }
+    }
+  });
+
+  it("enforces unified timeout when response.body.cancel() wedges on HTTP 503 and enforces uploadTimeoutMs in uploadChunk()", async () => {
+    const masterKey = parseMasterKey(TEST_MASTER_KEY_HEX);
+    const db = new VaultDb(":memory:", masterKey);
+    try {
+      db.addWebhook("W1", WEBHOOK_1, true);
+      db.addWebhook("W2", WEBHOOK_2, true);
+      const exHex = Math.floor(Date.now() / 1000 + 86_400).toString(16);
+
+      const discord = new DiscordClient({
+        uploadTimeoutMs: 40,
+        fetchImpl: async (input) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          if (url.startsWith(WEBHOOK_1)) {
+            const fakeWedgedResponse = {
+              ok: false,
+              status: 503,
+              headers: new Headers(),
+              body: {
+                cancel: () => new Promise<void>(() => {}), // Never resolves!
+              },
+            } as unknown as Response;
+            return fakeWedgedResponse;
+          }
+          return new Response(
+            JSON.stringify({
+              id: "recovered_from_wedged_cancel",
+              attachments: [{ url: `https://cdn.discordapp.com/attachments/1/recovered_from_wedged_cancel/a.enc?ex=${exHex}` }],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        },
+      });
+
+      const config: ServerConfig = {
+        port: 0,
+        host: "127.0.0.1",
+        chunkSizeBytes: 8_192,
+        minChunkSizeBytes: 4_096,
+        maxChunkSizeBytes: 9_961_472,
+        uploadMaxConcurrentChunks: 4,
+        uploadMaxConcurrentPerWebhook: 2,
+        discordUploadTimeoutMs: 40,
+        dbPath: ":memory:",
+        masterKey,
+        webhookUrls: [WEBHOOK_1, WEBHOOK_2],
+        defaultQuotaBytes: 1024 * 1024,
+        sessionTtlDays: 7,
+        trashRetentionDays: 30,
+        orphanUploadHours: 6,
+        cleanupIntervalMs: 0,
+        cookieSecure: "false",
+        adminUsername: null,
+        adminPassword: null,
+      };
+      const storage = new StorageService(db, discord, config);
+      const t0 = Date.now();
+      const res = await storage.uploadCiphertextWithFailover("u1", Buffer.from("abc"), "wedged.enc");
+      const elapsed = Date.now() - t0;
+      expect(res.uploaded.messageId).toBe("recovered_from_wedged_cancel");
+      expect(res.webhookUrl).toBe(WEBHOOK_2);
+      expect(elapsed).toBeLessThan(1_000);
+      expect(storage.webhookScheduler.getInFlightCount(WEBHOOK_1)).toBe(0);
+      expect(storage.webhookScheduler.getInFlightCount(WEBHOOK_2)).toBe(0);
+    } finally {
+      db.close();
+    }
+
+    // uploadChunk() itself enforces uploadTimeoutMs
+    const hangingClient = new DiscordClient({
+      uploadTimeoutMs: 35,
+      fetchImpl: async (_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            "abort",
+            () => reject(init.signal?.reason ?? new Error("Aborted")),
+            { once: true }
+          );
+        }),
+    });
+    let caught: unknown;
+    try {
+      await hangingClient.uploadChunk(WEBHOOK_1, Buffer.from("hang"), "hang.enc");
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(DiscordTransientError);
+    expect((caught as DiscordTransientError).isTimeout).toBe(true);
+  });
+
+  it("propagates AbortSignal cancellation through uploadSessionChunk and uploadCiphertextWithFailover without issuing further retries or leaking leases", async () => {
+    const h = createHarness({
+      webhookUrls: [WEBHOOK_1, WEBHOOK_2],
+      minChunkSizeBytes: 2_048,
+      chunkSizeBytes: 4_096,
+      discordUploadTimeoutMs: 5_000,
+    });
+    const { jar: adminJar, user: admin } = await setupAdmin(h);
+
+    // 1. Direct uploadCiphertextWithFailover abort mid-flight stops immediately with 0 retries
+    h.mockDiscord.scriptedErrorsByUrl.set(WEBHOOK_1, [{ kind: "hang" }]);
+    const ac1 = new AbortController();
+    const p1 = h.storage.uploadCiphertextWithFailover(
+      admin.id,
+      Buffer.from("abort-direct"),
+      "abort-direct.enc",
+      ac1.signal
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    expect(h.mockDiscord.totalUploadCalls).toBe(1);
+    ac1.abort(new Error("client disconnected"));
+
+    let caught1: unknown;
+    try {
+      await p1;
+    } catch (err) {
+      caught1 = err;
+    }
+    expect(caught1).toBeInstanceOf(Error);
+    expect((caught1 as Error).name).toBe("AbortError");
+    expect(caught1).not.toBeInstanceOf(DiscordTransientError);
+    // Zero additional upstream requests after abort!
+    expect(h.mockDiscord.totalUploadCalls).toBe(1);
+    expect(h.storage.webhookScheduler.getInFlightCount(WEBHOOK_1)).toBe(0);
+    expect(h.storage.webhookScheduler.getInFlightCount(WEBHOOK_2)).toBe(0);
+
+    // 2. FsService.uploadSessionChunk abort mid-flight stops upstream request & releases semaphore + webhook lease
+    const payload = crypto.randomBytes(6_000);
+    const initRes = await h.req(adminJar, "POST", "/api/uploads/init", {
+      json: { parentId: null, name: "abort-session-chunk.bin", size: payload.byteLength },
+    });
+    expect(initRes.status).toBe(201);
+    const session = (await initRes.json()) as InitUploadSessionResponse;
+    const c0 = session.chunks[0]!;
+
+    h.mockDiscord.scriptedErrorsByUrl.set(WEBHOOK_1, [{ kind: "hang" }]);
+    h.mockDiscord.scriptedErrorsByUrl.set(WEBHOOK_2, [{ kind: "hang" }]);
+    const callsBefore = h.mockDiscord.totalUploadCalls;
+    const ac2 = new AbortController();
+    const chunkStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(payload.subarray(c0.offset, c0.offset + c0.size));
+        controller.close();
+      },
+    });
+    const p2 = h.fsService.uploadSessionChunk(
+      admin.id,
+      session.uploadId,
+      c0.chunkIndex,
+      chunkStream,
+      String(c0.size),
+      ac2.signal
+    );
+
+    await new Promise((r) => setTimeout(r, 15));
+    expect(h.mockDiscord.totalUploadCalls).toBe(callsBefore + 1);
+    expect(h.storage.chunkSemaphore.activeCount).toBe(1);
+    ac2.abort();
+
+    let caught2: unknown;
+    try {
+      await p2;
+    } catch (err) {
+      caught2 = err;
+    }
+    expect(caught2).toBeInstanceOf(Error);
+    expect((caught2 as Error).name).toBe("AbortError");
+    expect(h.mockDiscord.totalUploadCalls).toBe(callsBefore + 1);
+    expect(h.storage.chunkSemaphore.activeCount).toBe(0);
+    expect(h.storage.webhookScheduler.getInFlightCount(WEBHOOK_1)).toBe(0);
+    expect(h.storage.webhookScheduler.getInFlightCount(WEBHOOK_2)).toBe(0);
+
+    // 3. StorageService.uploadStreamToNode aborts sibling in-flight uploads when one chunk fails
+    const hStream = createHarness({
+      webhookUrls: [WEBHOOK_1, WEBHOOK_2],
+      uploadMaxConcurrentChunks: 2,
+      minChunkSizeBytes: 2_048,
+      chunkSizeBytes: 4_096,
+      discordUploadTimeoutMs: 5_000,
+    });
+    const { jar: streamAdminJar } = await setupAdmin(hStream);
+    // Chunk 1 on WEBHOOK_1 hangs until aborted; Chunk 2 on WEBHOOK_2 fails with non-retryable 403
+    hStream.mockDiscord.scriptedErrorsByUrl.set(WEBHOOK_1, [{ kind: "hang" }]);
+    hStream.mockDiscord.scriptedErrorsByUrl.set(WEBHOOK_2, [{ kind: "http", status: 403 }]);
+    const streamPayload = crypto.randomBytes(12_000);
+    const tStart = Date.now();
+    const streamRes = await hStream.req(streamAdminJar, "POST", "/api/nodes/upload?name=abort-sibling.bin", {
+      body: streamPayload,
+    });
+    const streamElapsed = Date.now() - tStart;
+    expect(streamRes.status).toBe(500);
+    // Settled quickly via streamAbortController.abort() rather than waiting 5000ms for WEBHOOK_1 hang!
+    expect(streamElapsed).toBeLessThan(1_000);
+    expect(hStream.storage.chunkSemaphore.activeCount).toBe(0);
+    expect(hStream.storage.webhookScheduler.getInFlightCount(WEBHOOK_1)).toBe(0);
+    expect(hStream.storage.webhookScheduler.getInFlightCount(WEBHOOK_2)).toBe(0);
+  });
+
+  it("enforces strict rate-limit header parsing (rejects -1 and 1e308, clamps large delays, decimal-only reset-after) and treats HTTP 522 as transient", async () => {
+    // Unit checks on header parsers
+    expect(parseRetryAfterHeaderMs("-1")).toBeNull();
+    expect(parseRetryAfterHeaderMs("-0.5")).toBeNull();
+    expect(parseRetryAfterHeaderMs("1e308")).toBeNull();
+    expect(parseRetryAfterHeaderMs("1e5")).toBeNull();
+    expect(parseRetryAfterHeaderMs("+5")).toBeNull();
+    expect(parseRetryAfterHeaderMs("garbage 1")).toBeNull();
+    expect(parseRetryAfterHeaderMs("not-a-date 2027")).toBeNull();
+    expect(parseRetryAfterHeaderMs("2.5")).toBe(2_500);
+    expect(parseRetryAfterHeaderMs("9999999")).toBe(MAX_PARSED_RATE_LIMIT_DELAY_MS);
+    expect(parseSecondsHeaderMs("-1")).toBeNull();
+    expect(parseSecondsHeaderMs("1e308")).toBeNull();
+    expect(parseSecondsHeaderMs("Wed, 21 Oct 2099 07:28:00 GMT")).toBeNull();
+    expect(parseSecondsHeaderMs("12.25")).toBe(12_250);
+    expect(parseSecondsHeaderMs("9999999")).toBe(MAX_PARSED_RATE_LIMIT_DELAY_MS);
+
+    // Valid future HTTP-date on Retry-After is clamped to MAX_PARSED_RATE_LIMIT_DELAY_MS
+    const farFutureDate = new Date(Date.now() + 86_400_000).toUTCString();
+    expect(parseRetryAfterHeaderMs(farFutureDate)).toBe(MAX_PARSED_RATE_LIMIT_DELAY_MS);
+
+    // 429 with Retry-After: -1 does NOT override valid JSON retry_after: 3.5
+    const negHeaderClient = new DiscordClient({
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ retry_after: 3.5 }), {
+          status: 429,
+          headers: {
+            "Content-Type": "application/json",
+            "Retry-After": "-1",
+            "X-RateLimit-Reset-After": "1e308",
+          },
+        }),
+    });
+    let caughtRl: unknown;
+    try {
+      await negHeaderClient.uploadChunkSingleAttempt(WEBHOOK_1, Buffer.from("x"), "x.enc");
+    } catch (err) {
+      caughtRl = err;
+    }
+    expect(caughtRl).toBeInstanceOf(DiscordRateLimitError);
+    expect((caughtRl as DiscordRateLimitError).retryAfterMs).toBe(3_500);
+
+    // HTTP 522 Cloudflare timeout is classified as DiscordTransientError
+    const cf522Client = new DiscordClient({
+      fetchImpl: async () => new Response("Connection Timed Out", { status: 522 }),
+    });
+    let caught522: unknown;
+    try {
+      await cf522Client.uploadChunkSingleAttempt(WEBHOOK_1, Buffer.from("x"), "x.enc");
+    } catch (err) {
+      caught522 = err;
+    }
+    expect(caught522).toBeInstanceOf(DiscordTransientError);
+    expect((caught522 as DiscordTransientError).status).toBe(522);
+  });
+
+  it.each([
+    { label: "HTTP 502", fault: { kind: "http" as const, status: 502 } },
+    { label: "HTTP 503", fault: { kind: "http" as const, status: 503 } },
+    { label: "HTTP 522", fault: { kind: "http" as const, status: 522 } },
+    { label: "network error", fault: { kind: "network" as const, message: "fetch failed: ECONNRESET" } },
+    { label: "timeout", fault: { kind: "hang" as const } },
+  ])(
+    "isolated transient failover ($label): consumes fault, fails over WEBHOOK_1 -> WEBHOOK_2, preserves DV3 bytes, leaks 0 slots",
+    async ({ fault }) => {
+      const h = createHarness({
+        webhookUrls: [WEBHOOK_1, WEBHOOK_2],
+        minChunkSizeBytes: 2_048,
+        chunkSizeBytes: 4_096,
+        discordUploadTimeoutMs: 40,
+      });
+      const { jar: adminJar } = await setupAdmin(h);
+
+      h.mockDiscord.scriptedErrorsByUrl.set(WEBHOOK_1, [fault]);
+
+      // Small single-chunk payload for deterministic sequence assertion: attempt 1 on WEBHOOK_1 -> fails over to WEBHOOK_2
+      const payload = crypto.randomBytes(1_500);
+      const initRes = await h.req(adminJar, "POST", "/api/uploads/init", {
+        json: { parentId: null, name: "param-failover.bin", size: payload.byteLength },
+      });
+      expect(initRes.status).toBe(201);
+      const session = (await initRes.json()) as InitUploadSessionResponse;
+      expect(session.chunks).toHaveLength(1);
+
+      const c0 = session.chunks[0]!;
+      const putRes = await h.req(
+        adminJar,
+        "PUT",
+        `/api/uploads/${session.uploadId}/chunks/${c0.chunkIndex}`,
+        { body: payload.subarray(c0.offset, c0.offset + c0.size) }
+      );
+      expect(putRes.status).toBe(200);
+
+      const completeRes = await h.req(adminJar, "POST", `/api/uploads/${session.uploadId}/complete`);
+      expect(completeRes.status).toBe(201);
+      const completed = (await completeRes.json()) as CompleteUploadSessionResponse;
+
+      // Fault was actually consumed
+      expect(h.mockDiscord.scriptedErrorsByUrl.get(WEBHOOK_1)).toHaveLength(0);
+      // Exact attempted webhook sequence: WEBHOOK_1 failed -> WEBHOOK_2 succeeded
+      expect(h.mockDiscord.attemptedWebhookUrls).toEqual([WEBHOOK_1, WEBHOOK_2]);
+      expect(h.mockDiscord.uploadWebhookUrls).toEqual([WEBHOOK_2]);
+
+      // Decrypted output matches byte-for-byte
+      const dlRes = await h.req(adminJar, "GET", `/api/nodes/${completed.node.id}/content`);
+      expect(dlRes.status).toBe(200);
+      expect(Buffer.from(await dlRes.arrayBuffer()).equals(payload)).toBe(true);
+
+      // Final clean state: zero active semaphore slots and zero in-flight webhook leases
+      expect(h.storage.chunkSemaphore.activeCount).toBe(0);
+      expect(h.storage.chunkSemaphore.waitingCount).toBe(0);
+      expect(h.storage.webhookScheduler.getInFlightCount(WEBHOOK_1)).toBe(0);
+      expect(h.storage.webhookScheduler.getInFlightCount(WEBHOOK_2)).toBe(0);
+    }
+  );
+
+  it("enforces canonical webhook identity and restrictive BYO cap across overlapping admin/BYO and hostname variants", async () => {
+    const h = createHarness({
+      webhookUrls: [WEBHOOK_1],
+      uploadMaxConcurrentChunks: 6,
+      uploadMaxConcurrentPerWebhook: 2,
+    });
+    const { jar: adminJar, user: admin } = await setupAdmin(h);
+    const { jar: bobJar, user: bob } = await createMember(h, adminJar, "bob-byo");
+    const { jar: carolJar, user: carol } = await createMember(h, adminJar, "carol-byo");
+
+    // Bob configures BYO pointing to the SAME webhook as admin pool (WEBHOOK_1),
+    // Carol configures BYO pointing to canary.discord.com variant of the SAME webhook ID!
+    const WEBHOOK_1_CANARY = WEBHOOK_1.replace("https://discord.com/", "https://canary.discord.com/");
+    expect(
+      (await h.req(bobJar, "PUT", "/api/account/byo-webhook", { json: { webhookUrl: WEBHOOK_1 } }))
+        .status
+    ).toBe(200);
+    expect(
+      (
+        await h.req(carolJar, "PUT", "/api/account/byo-webhook", {
+          json: { webhookUrl: WEBHOOK_1_CANARY },
+        })
+      ).status
+    ).toBe(200);
+
+    // 1. Bob acquires BYO lease -> admin pool MUST wait rather than admitting concurrently on same webhook
+    const byoLease = await h.storage.webhookScheduler.acquireWebhookAsync(bob.id);
+    expect(byoLease.isByo).toBe(true);
+    expect(h.storage.webhookScheduler.getInFlightCount(WEBHOOK_1)).toBe(1);
+    expect(h.storage.webhookScheduler.getInFlightCount(WEBHOOK_1_CANARY)).toBe(1);
+
+    let adminAdmitted = false;
+    const adminLeasePromise = h.storage.webhookScheduler.acquireWebhookAsync(admin.id).then((l) => {
+      adminAdmitted = true;
+      return l;
+    });
+    let carolAdmitted = false;
+    const carolLeasePromise = h.storage.webhookScheduler.acquireWebhookAsync(carol.id).then((l) => {
+      carolAdmitted = true;
+      return l;
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    expect(adminAdmitted).toBe(false);
+    expect(carolAdmitted).toBe(false);
+
+    // Release Bob's lease -> next waiter (admin) is admitted while Carol still waits on canonical key
+    h.storage.webhookScheduler.releaseWebhook(byoLease);
+    const adminLease = await adminLeasePromise;
+    expect(adminAdmitted).toBe(true);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(carolAdmitted).toBe(false);
+
+    // Release admin's lease -> Carol is admitted cleanly
+    h.storage.webhookScheduler.releaseWebhook(adminLease);
+    const carolLease = await carolLeasePromise;
+    expect(carolAdmitted).toBe(true);
+    h.storage.webhookScheduler.releaseWebhook(carolLease);
+
+    expect(h.storage.webhookScheduler.getInFlightCount(WEBHOOK_1)).toBe(0);
+  });
+
+  it("publishes 429 and proactive 2xx rate-limit headers immediately before body completes and sleeps full delay in uploadChunk()", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dv-header-imm-"));
+    const db = new VaultDb(path.join(tmpDir, "vault.sqlite"), parseMasterKey(TEST_MASTER_KEY_HEX));
+    try {
+      db.addWebhook("Hook 1", WEBHOOK_1, true);
+    db.addWebhook("Hook 2", WEBHOOK_2, true);
+    const admin = db.createUser({
+      username: "admin",
+      passwordHash: "hash",
+      role: "admin",
+      quotaBytes: 1024 * 1024,
+    });
+
+    let fakeNow = 500_000;
+    const sleeps: number[] = [];
+    let releaseStalledBody!: () => void;
+    const stalledBodyGate = new Promise<void>((resolve) => {
+      releaseStalledBody = resolve;
+    });
+    let callIdx = 0;
+
+    const discord = new DiscordClient({
+      uploadTimeoutMs: 5_000,
+      maxRetryDelayMs: 30_000,
+      sleepImpl: async (ms, signal) => {
+        if (signal?.aborted) throw new Error("Aborted");
+        sleeps.push(ms);
+        fakeNow += ms;
+      },
+      fetchImpl: async () => {
+        callIdx += 1;
+        if (callIdx === 1) {
+          // Stalled global 429 response body with headers already delivered
+          const res = new Response(null, {
+            status: 429,
+            headers: {
+              "X-RateLimit-Global": "true",
+              "Retry-After": "5",
+            },
+          });
+          Object.defineProperty(res, "text", {
+            value: async () => {
+              await stalledBodyGate;
+              return JSON.stringify({ global: true, retry_after: 5 });
+            },
+          });
+          return res;
+        }
+        return new Response(
+          JSON.stringify({
+            id: `msg-${callIdx}`,
+            attachments: [{ url: `https://cdn.discordapp.com/attachments/1/msg-${callIdx}/x.enc` }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      },
+    });
+
+    const config: ServerConfig = {
+      port: 0,
+      host: "127.0.0.1",
+      chunkSizeBytes: 4_096,
+      minChunkSizeBytes: 2_048,
+      maxChunkSizeBytes: 4_096,
+      uploadMaxConcurrentChunks: 4,
+      uploadMaxConcurrentPerWebhook: 2,
+      dbPath: path.join(tmpDir, "vault.sqlite"),
+      masterKey: parseMasterKey(TEST_MASTER_KEY_HEX),
+      webhookUrls: [],
+      defaultQuotaBytes: 1024 * 1024,
+      sessionTtlDays: 7,
+      trashRetentionDays: 30,
+      orphanUploadHours: 6,
+      cleanupIntervalMs: 60_000,
+      cookieSecure: "false",
+      adminUsername: null,
+      adminPassword: null,
+    };
+
+    const storage = new StorageService(db, discord, config, { nowImpl: () => fakeNow });
+    const ac = new AbortController();
+    const firstUpload = storage.uploadCiphertextWithFailover(
+      admin.id,
+      Buffer.from("stalled-429"),
+      "stalled-429.enc",
+      ac.signal
+    );
+
+    // Wait one macrotask so headers are delivered while body is still stalled
+    await new Promise((r) => setTimeout(r, 15));
+    // Global cooldown MUST ALREADY be published before body resolves!
+    expect(storage.webhookScheduler.getGlobalCooldownRemainingMs()).toBe(5_000);
+
+    // Even if caller cancels during body stall, global cooldown remains intact for other uploads
+    ac.abort();
+    await expect(firstUpload).rejects.toThrow();
+    expect(storage.webhookScheduler.getGlobalCooldownRemainingMs()).toBe(5_000);
+
+    releaseStalledBody();
+
+    // Direct uploadChunk() preserves full 60s validated delay across bounded 30s sleep chunks
+    const directSleeps: number[] = [];
+    let directAttempt = 0;
+    const directClient = new DiscordClient({
+      maxRetryDelayMs: 30_000,
+      sleepImpl: async (ms) => {
+        directSleeps.push(ms);
+      },
+      fetchImpl: async () => {
+        directAttempt += 1;
+        if (directAttempt === 1) {
+          return new Response(JSON.stringify({ global: true, retry_after: 60 }), {
+            status: 429,
+            headers: {
+              "Content-Type": "application/json",
+              "X-RateLimit-Global": "true",
+              "Retry-After": "60",
+            },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            id: "msg-direct-60s",
+            attachments: [{ url: "https://cdn.discordapp.com/attachments/1/msg-direct-60s/x.enc" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      },
+    });
+    const directRes = await directClient.uploadChunk(WEBHOOK_1, Buffer.from("direct"), "direct.enc");
+    expect(directRes.messageId).toBe("msg-direct-60s");
+    expect(directSleeps).toEqual([30_000, 30_000]);
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enqueues deferred Discord delete when a 200 OK body completes after sibling cancellation", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dv-late-orphan-"));
+    const db = new VaultDb(path.join(tmpDir, "vault.sqlite"), parseMasterKey(TEST_MASTER_KEY_HEX));
+    try {
+      db.addWebhook("Hook 1", WEBHOOK_1, true);
+    db.addWebhook("Hook 2", WEBHOOK_2, true);
+    const admin = db.createUser({
+      username: "admin",
+      passwordHash: "hash",
+      role: "admin",
+      quotaBytes: 1024 * 1024,
+    });
+
+    let releaseLateBody!: () => void;
+    const lateBodyGate = new Promise<void>((resolve) => {
+      releaseLateBody = resolve;
+    });
+    let callNum = 0;
+
+    const discord = new DiscordClient({
+      uploadTimeoutMs: 5_000,
+      fetchImpl: async () => {
+        callNum += 1;
+        if (callNum === 1) {
+          // Headers already arrived (200 OK), body finishes AFTER sibling fails with 403
+          const res = new Response(null, { status: 200 });
+          Object.defineProperty(res, "text", {
+            value: async () => {
+              await lateBodyGate;
+              return JSON.stringify({
+                id: "late-orphan-msg-999",
+                attachments: [
+                  { url: "https://cdn.discordapp.com/attachments/1/late-orphan-msg-999/c0.enc" },
+                ],
+              });
+            },
+          });
+          return res;
+        }
+        return new Response("Forbidden", { status: 403 });
+      },
+    });
+
+    const config: ServerConfig = {
+      port: 0,
+      host: "127.0.0.1",
+      chunkSizeBytes: 4_096,
+      minChunkSizeBytes: 2_048,
+      maxChunkSizeBytes: 4_096,
+      uploadMaxConcurrentChunks: 2,
+      uploadMaxConcurrentPerWebhook: 1,
+      dbPath: path.join(tmpDir, "vault.sqlite"),
+      masterKey: parseMasterKey(TEST_MASTER_KEY_HEX),
+      webhookUrls: [],
+      defaultQuotaBytes: 1024 * 1024,
+      sessionTtlDays: 7,
+      trashRetentionDays: 30,
+      orphanUploadHours: 6,
+      cleanupIntervalMs: 60_000,
+      cookieSecure: "false",
+      adminUsername: null,
+      adminPassword: null,
+    };
+
+    const storage = new StorageService(db, discord, config);
+    const nodeId = crypto.randomUUID();
+    const noncePrefix = generateNoncePrefix();
+    db.createNode({
+      id: nodeId,
+      ownerId: admin.id,
+      parentId: null,
+      name: "late-orphan.bin",
+      type: "file",
+      mimeType: "application/octet-stream",
+      size: 0,
+      chunkSize: 0,
+      totalChunks: 0,
+      noncePrefix: Buffer.from(noncePrefix).toString("base64url"),
+      activeGeneration: 1,
+      status: "uploading",
+    });
+
+    const payload = crypto.randomBytes(10_000);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(payload);
+        controller.close();
+      },
+    });
+
+    await expect(
+      storage.uploadStreamToNode({
+        nodeId,
+        generation: 1,
+        ownerId: admin.id,
+        noncePrefix,
+        stream,
+        availableQuotaBytes: 1024 * 1024,
+      })
+    ).rejects.toThrow(/HTTP 403/);
+
+    // Release the late 200 OK body after cancellation -> must persist into pending_discord_deletes!
+    releaseLateBody();
+    await new Promise((r) => setTimeout(r, 25));
+
+    const pending = db.listPendingDiscordDeletes(50);
+    expect(pending.some((p) => p.messageId === "late-orphan-msg-999")).toBe(true);
+    expect(storage.chunkSemaphore.activeCount).toBe(0);
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers on previously attempted webhook A after short cooldown instead of stalling on webhook B 10-minute cooldown", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dv-recover-failover-"));
+    const db = new VaultDb(path.join(tmpDir, "vault.sqlite"), parseMasterKey(TEST_MASTER_KEY_HEX));
+    try {
+      db.addWebhook("Hook 1", WEBHOOK_1, true);
+    db.addWebhook("Hook 2", WEBHOOK_2, true);
+    const admin = db.createUser({
+      username: "admin",
+      passwordHash: "hash",
+      role: "admin",
+      quotaBytes: 1024 * 1024,
+    });
+
+    let fakeNow = 900_000;
+    const sleeps: number[] = [];
+    const attempts: string[] = [];
+
+    const discord = new DiscordClient({
+      maxRetryDelayMs: 30_000,
+      sleepImpl: async (ms) => {
+        sleeps.push(ms);
+        fakeNow += ms;
+      },
+      fetchImpl: async (input) => {
+        const url = String(input).split("?")[0]!;
+        attempts.push(url);
+        if (attempts.length === 1) {
+          return new Response("Service Unavailable", { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({
+            id: "msg-recovered-a",
+            attachments: [{ url: "https://cdn.discordapp.com/attachments/1/msg-recovered-a/x.enc" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      },
+    });
+
+    const config: ServerConfig = {
+      port: 0,
+      host: "127.0.0.1",
+      chunkSizeBytes: 4_096,
+      minChunkSizeBytes: 2_048,
+      maxChunkSizeBytes: 4_096,
+      uploadMaxConcurrentChunks: 4,
+      uploadMaxConcurrentPerWebhook: 2,
+      dbPath: path.join(tmpDir, "vault.sqlite"),
+      masterKey: parseMasterKey(TEST_MASTER_KEY_HEX),
+      webhookUrls: [],
+      defaultQuotaBytes: 1024 * 1024,
+      sessionTtlDays: 7,
+      trashRetentionDays: 30,
+      orphanUploadHours: 6,
+      cleanupIntervalMs: 60_000,
+      cookieSecure: "false",
+      adminUsername: null,
+      adminPassword: null,
+    };
+
+    const storage = new StorageService(db, discord, config, { nowImpl: () => fakeNow });
+    // Put WEBHOOK_2 into a 10-minute cooldown before upload starts
+    storage.webhookScheduler.reportRateLimit(WEBHOOK_2, 600_000, false);
+
+    const res = await storage.uploadCiphertextWithFailover(
+      admin.id,
+      Buffer.from("recover-a"),
+      "recover-a.enc"
+    );
+    expect(res.uploaded.messageId).toBe("msg-recovered-a");
+    // Attempt 1 hit WEBHOOK_1 (503 -> 1s cooldown), then waited ONLY 1s for WEBHOOK_1 to recover (NOT 600s for WEBHOOK_2!)
+    expect(attempts).toEqual([WEBHOOK_1, WEBHOOK_1]);
+    expect(sleeps).toEqual([1_000]);
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("publishes stalled 429 with only X-RateLimit-Reset-After immediately, recovers empty-attachment orphans, prevents maxRetryDelayMs=0 spin, and parses strict UTC HTTP-dates", async () => {
+    // 1. Strict UTC HTTP-date parser: impossible dates rejected, leap day accepted, RFC 850 & UTC asctime parsed accurately
+    expect(parseRetryAfterHeaderMs("Wed, 31 Feb 2027 00:00:00 GMT")).toBeNull();
+    expect(parseRetryAfterHeaderMs("Thu, 29 Feb 2027 00:00:00 GMT")).toBeNull();
+    expect(parseRetryAfterHeaderMs("Sun, 00 Jan 2027 00:00:00 GMT")).toBeNull();
+    expect(parseRetryAfterHeaderMs("Wed, 01 Jan 2027 24:00:00 GMT")).toBeNull();
+    expect(parseRetryAfterHeaderMs("Wed, 01 Jan 2027 23:59:60 GMT")).toBeNull();
+    expect(parseRetryAfterHeaderMs("Tue, 29 Feb 2028 00:00:00 GMT")).toBe(
+      MAX_PARSED_RATE_LIMIT_DELAY_MS
+    );
+    expect(parseRetryAfterHeaderMs("Sun Nov  6 08:49:37 1994")).toBe(0);
+    expect(parseRetryAfterHeaderMs("Sunday, 06-Nov-94 08:49:37 GMT")).toBe(0);
+    // Future UTC asctime ~5 seconds ahead must parse in UTC regardless of host TZ
+    const futureUtc = new Date(Date.now() + 5_000);
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const dayStr = String(futureUtc.getUTCDate()).padStart(2, " ");
+    const hh = String(futureUtc.getUTCHours()).padStart(2, "0");
+    const mm = String(futureUtc.getUTCMinutes()).padStart(2, "0");
+    const ss = String(futureUtc.getUTCSeconds()).padStart(2, "0");
+    const futureAsctime = `${days[futureUtc.getUTCDay()]} ${months[futureUtc.getUTCMonth()]} ${dayStr} ${hh}:${mm}:${ss} ${futureUtc.getUTCFullYear()}`;
+    const parsedAsctimeMs = parseRetryAfterHeaderMs(futureAsctime);
+    expect(parsedAsctimeMs).not.toBeNull();
+    expect(parsedAsctimeMs!).toBeGreaterThanOrEqual(2_500);
+    expect(parsedAsctimeMs!).toBeLessThanOrEqual(7_500);
+
+    // 2. maxRetryDelayMs: 0 does NOT spin infinitely in uploadChunk() (both with Retry-After: 60 and without Retry-After)
+    const zeroDelaySleeps: number[] = [];
+    let zeroAttempt = 0;
+    const zeroClient = new DiscordClient({
+      maxRetryDelayMs: 0,
+      sleepImpl: async (ms) => {
+        zeroDelaySleeps.push(ms);
+      },
+      fetchImpl: async () => {
+        zeroAttempt += 1;
+        if (zeroAttempt === 1) {
+          return new Response(JSON.stringify({ retry_after: 60 }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "60" },
+          });
+        }
+        if (zeroAttempt === 2) {
+          return new Response("{}", { status: 429 });
+        }
+        return new Response(
+          JSON.stringify({
+            id: "msg-zero-delay",
+            attachments: [{ url: "https://cdn.discordapp.com/attachments/1/msg-zero-delay/x.enc" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      },
+    });
+    const zeroRes = await zeroClient.uploadChunk(WEBHOOK_1, Buffer.from("z"), "z.enc");
+    expect(zeroRes.messageId).toBe("msg-zero-delay");
+    expect(zeroDelaySleeps).toEqual([0, 0]);
+
+    // Fractional maxRetries: 0.5 normalizes to 1 (allows 1 retry) and uploadTimeoutMs: 0 preserves immediate 0ms timeout
+    let fracAttempt = 0;
+    const fracRetriesClient = new DiscordClient({
+      maxRetries: 0.5,
+      maxRetryDelayMs: 0,
+      sleepImpl: async () => {},
+      fetchImpl: async () => {
+        fracAttempt += 1;
+        if (fracAttempt === 1) {
+          return new Response("{}", { status: 429, headers: { "Retry-After": "1" } });
+        }
+        return new Response(
+          JSON.stringify({
+            id: "msg-frac-retry",
+            attachments: [{ url: "https://cdn.discordapp.com/attachments/1/msg-frac-retry/x.enc" }],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      },
+    });
+    expect(fracRetriesClient.getMaxRetries()).toBe(1);
+    const fracRes = await fracRetriesClient.uploadChunk(WEBHOOK_1, Buffer.from("f"), "f.enc");
+    expect(fracRes.messageId).toBe("msg-frac-retry");
+
+    const zeroTimeoutClient = new DiscordClient({
+      uploadTimeoutMs: 0,
+      fetchImpl: async () => {
+        await new Promise((r) => setTimeout(r, 20));
+        return new Response("{}", { status: 200 });
+      },
+    });
+    await expect(
+      zeroTimeoutClient.uploadChunkSingleAttempt(WEBHOOK_1, Buffer.from("t"), "t.enc")
+    ).rejects.toThrow(/timed out after 0ms/);
+
+    // 429 with 1s header and 5s JSON body preserves the longer 5s delay
+    const longerBodyClient = new DiscordClient({
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ retry_after: 5 }), {
+          status: 429,
+          headers: { "Content-Type": "application/json", "Retry-After": "1" },
+        }),
+    });
+    let longerErr: unknown;
+    try {
+      await longerBodyClient.uploadChunkSingleAttempt(WEBHOOK_1, Buffer.from("lb"), "lb.enc");
+    } catch (err) {
+      longerErr = err;
+    }
+    expect(longerErr).toBeInstanceOf(DiscordRateLimitError);
+    expect((longerErr as DiscordRateLimitError).retryAfterMs).toBe(5_000);
+
+    // 3. Stalled 429 with ONLY X-RateLimit-Reset-After: 5 immediately sets per-webhook cooldown & maxRetryDelayMs=0 does not 1ms-poll scheduler
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "dv-round4-edge-"));
+    const db = new VaultDb(path.join(tmpDir, "vault.sqlite"), parseMasterKey(TEST_MASTER_KEY_HEX));
+    try {
+      db.addWebhook("Hook 1", WEBHOOK_1, true);
+      const admin = db.createUser({
+        username: "admin",
+        passwordHash: "hash",
+        role: "admin",
+        quotaBytes: 1024 * 1024,
+      });
+
+      let fakeNow = 1_200_000;
+      const schedSleeps: number[] = [];
+      let release429Body!: () => void;
+      const body429Gate = new Promise<void>((resolve) => {
+        release429Body = resolve;
+      });
+      let reqNum = 0;
+
+      const edgeDiscord = new DiscordClient({
+        maxRetryDelayMs: 0,
+        uploadTimeoutMs: 5_000,
+        sleepImpl: async (ms, signal) => {
+          if (signal?.aborted) throw new Error("Aborted");
+          schedSleeps.push(ms);
+          fakeNow += ms;
+        },
+        fetchImpl: async () => {
+          reqNum += 1;
+          if (reqNum === 1) {
+            // Stalled 429 with ONLY X-RateLimit-Reset-After: 5
+            const res = new Response(null, {
+              status: 429,
+              headers: { "X-RateLimit-Reset-After": "5" },
+            });
+            Object.defineProperty(res, "text", {
+              value: async () => {
+                await body429Gate;
+                return "{}";
+              },
+            });
+            return res;
+          }
+          if (reqNum === 2) {
+            // Normal 200 OK with valid messageId and empty attachments -> orphan must be enqueued before throwing
+            return new Response(JSON.stringify({ id: "orphan-normal-200", attachments: [] }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          // Late 200 OK after abort with empty attachments -> orphan must be enqueued, invalid id ignored
+          const res = new Response(null, { status: 200 });
+          Object.defineProperty(res, "text", {
+            value: async () =>
+              new Promise<string>((resolve) =>
+                setTimeout(
+                  () =>
+                    resolve(
+                      JSON.stringify({
+                        id: reqNum === 3 ? "orphan-late-empty-att" : "../bad-id",
+                        attachments: [],
+                      })
+                    ),
+                  15
+                )
+              ),
+          });
+          return res;
+        },
+      });
+
+      const config: ServerConfig = {
+        port: 0,
+        host: "127.0.0.1",
+        chunkSizeBytes: 4_096,
+        minChunkSizeBytes: 2_048,
+        maxChunkSizeBytes: 4_096,
+        uploadMaxConcurrentChunks: 4,
+        uploadMaxConcurrentPerWebhook: 2,
+        dbPath: path.join(tmpDir, "vault.sqlite"),
+        masterKey: parseMasterKey(TEST_MASTER_KEY_HEX),
+        webhookUrls: [],
+        defaultQuotaBytes: 1024 * 1024,
+        sessionTtlDays: 7,
+        trashRetentionDays: 30,
+        orphanUploadHours: 6,
+        cleanupIntervalMs: 60_000,
+        cookieSecure: "false",
+        adminUsername: null,
+        adminPassword: null,
+      };
+
+      const storage = new StorageService(db, edgeDiscord, config, { nowImpl: () => fakeNow });
+
+      // Start req #1 (stalled 429 with ONLY X-RateLimit-Reset-After: 5)
+      const ac1 = new AbortController();
+      const p1 = storage.uploadCiphertextWithFailover(admin.id, Buffer.from("a"), "a.enc", ac1.signal);
+      await new Promise((r) => setTimeout(r, 15));
+      expect(storage.webhookScheduler.getCooldownRemainingMs(WEBHOOK_1)).toBe(5_000);
+      ac1.abort();
+      await expect(p1).rejects.toThrow();
+      expect(storage.webhookScheduler.getCooldownRemainingMs(WEBHOOK_1)).toBe(5_000);
+      release429Body();
+
+      // Req #2 waits a SINGLE 5000ms chunk (NOT 5000x 1ms sleeps despite maxRetryDelayMs=0!) and then fails on missing attachment while enqueuing orphan-normal-200
+      await expect(
+        storage.uploadCiphertextWithFailover(admin.id, Buffer.from("b"), "b.enc")
+      ).rejects.toThrow(/missing message id or attachment URL/);
+      expect(schedSleeps).toEqual([5_000]);
+
+      // Req #3: late 200 after abort with empty attachments enqueues orphan-late-empty-att
+      const ac3 = new AbortController();
+      const p3 = storage.uploadCiphertextWithFailover(admin.id, Buffer.from("c"), "c.enc", ac3.signal);
+      await new Promise((r) => setTimeout(r, 5));
+      ac3.abort();
+      await expect(p3).rejects.toThrow();
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Req #4: late 200 after abort with invalid message id "../bad-id" is NOT enqueued
+      const ac4 = new AbortController();
+      const p4 = storage.uploadCiphertextWithFailover(admin.id, Buffer.from("d"), "d.enc", ac4.signal);
+      await new Promise((r) => setTimeout(r, 5));
+      ac4.abort();
+      await expect(p4).rejects.toThrow();
+      await new Promise((r) => setTimeout(r, 30));
+
+      const pendingIds = db.listPendingDiscordDeletes(50).map((p) => p.messageId);
+      expect(pendingIds).toContain("orphan-normal-200");
+      expect(pendingIds).toContain("orphan-late-empty-att");
+      expect(pendingIds).not.toContain("../bad-id");
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

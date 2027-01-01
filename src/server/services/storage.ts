@@ -6,6 +6,7 @@ import {
 } from "../../shared/crypto.js";
 import {
   DEFAULT_UPLOAD_MAX_CONCURRENT_CHUNKS,
+  DEFAULT_UPLOAD_MAX_CONCURRENT_PER_WEBHOOK,
   type ServerConfig,
 } from "../config.js";
 import {
@@ -19,8 +20,11 @@ import type { ChunkRecord, NodeRecord, VaultDb } from "../db.js";
 import {
   type DiscordClient,
   DiscordRateLimitError,
+  DiscordTransientError,
   type ResignedAttachmentResult,
   type UploadedChunkResult,
+  createAbortError,
+  isAbortError,
 } from "../discord.js";
 import {
   AsyncSemaphore,
@@ -172,7 +176,12 @@ export class StorageService {
   private readonly chunkBufferPool: Buffer[] = [];
   private readonly inflightResigns = new Map<string, Promise<ResignedAttachmentResult>>();
 
-  constructor(db: VaultDb, discord: DiscordClient, config: ServerConfig) {
+  constructor(
+    db: VaultDb,
+    discord: DiscordClient,
+    config: ServerConfig,
+    options?: { nowImpl?: () => number }
+  ) {
     this.db = db;
     this.discord = discord;
     this.config = config;
@@ -180,9 +189,15 @@ export class StorageService {
       1,
       config.uploadMaxConcurrentChunks ?? DEFAULT_UPLOAD_MAX_CONCURRENT_CHUNKS
     );
+    const maxPerWebhook = Math.max(
+      1,
+      config.uploadMaxConcurrentPerWebhook ?? DEFAULT_UPLOAD_MAX_CONCURRENT_PER_WEBHOOK
+    );
     this.chunkSemaphore = new AsyncSemaphore(maxConcurrent);
     this.webhookScheduler = new WebhookScheduler(db, {
       maxConcurrentChunks: maxConcurrent,
+      maxConcurrentPerWebhook: maxPerWebhook,
+      nowImpl: options?.nowImpl,
     });
   }
 
@@ -196,6 +211,10 @@ export class StorageService {
 
   get maxConcurrentChunks(): number {
     return this.chunkSemaphore.maxConcurrency;
+  }
+
+  get maxConcurrentPerWebhook(): number {
+    return this.webhookScheduler.maxPerWebhook;
   }
 
   invalidateWebhookCache(): void {
@@ -250,7 +269,8 @@ export class StorageService {
   async uploadCiphertextWithFailover(
     ownerId: string,
     ciphertext: Uint8Array,
-    attachmentName: string
+    attachmentName: string,
+    signal?: AbortSignal
   ): Promise<{
     uploaded: UploadedChunkResult;
     webhookId: string | null;
@@ -263,16 +283,55 @@ export class StorageService {
     let allAttemptsSafe = true;
 
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      const lease = this.webhookScheduler.acquireWebhook(ownerId, excludeUrls);
+      if (signal?.aborted) {
+        throw createAbortError(signal);
+      }
+      const lease = await this.webhookScheduler.acquireWebhookAsync(ownerId, {
+        excludeUrls,
+        signal,
+        sleepImpl: (ms, sig) => this.discord.sleep(ms, sig),
+        maxWaitChunkMs: maxRetryDelayMs > 0 ? maxRetryDelayMs : undefined,
+      });
+      let rateLimitHeadersPublished = false;
+      let published429DelayMs: number | null = null;
+      let published429IsGlobal = false;
       try {
-        if (lease.waitMs > 0) {
-          await this.discord.sleep(Math.min(maxRetryDelayMs, lease.waitMs));
+        if (signal?.aborted) {
+          throw createAbortError(signal);
         }
         const uploaded = await this.discord.uploadChunkSingleAttempt(
           lease.url,
           ciphertext,
-          attachmentName
+          attachmentName,
+          signal,
+          {
+            onRateLimitHeaders: (info, retryAfterHeaderMs, isRateLimitResponse) => {
+              rateLimitHeadersPublished = true;
+              this.webhookScheduler.reportResponseRateLimit(lease.url, info);
+              const headerDelayMs = Math.max(retryAfterHeaderMs ?? 0, info.resetAfterMs ?? 0);
+              if (
+                headerDelayMs > 0 &&
+                (isRateLimitResponse || retryAfterHeaderMs !== null || info.isGlobal)
+              ) {
+                this.webhookScheduler.reportRateLimit(lease.url, headerDelayMs, info.isGlobal);
+                if (isRateLimitResponse) {
+                  published429DelayMs = Math.max(published429DelayMs ?? 0, headerDelayMs);
+                  published429IsGlobal = published429IsGlobal || info.isGlobal;
+                }
+              }
+            },
+            onLateUploadedMessage: (lateUploaded) => {
+              try {
+                this.db.enqueuePendingDiscordDeleteRaw(lateUploaded.messageId, lease.url);
+              } catch {
+                // Ignore if database was already closed during shutdown
+              }
+            },
+          }
         );
+        if (!rateLimitHeadersPublished && uploaded.rateLimit) {
+          this.webhookScheduler.reportResponseRateLimit(lease.url, uploaded.rateLimit);
+        }
         if (uploaded.bufferSafeToReuse === false) {
           allAttemptsSafe = false;
         }
@@ -284,18 +343,40 @@ export class StorageService {
         };
       } catch (err) {
         allAttemptsSafe = false;
+        if (signal?.aborted || isAbortError(err)) {
+          throw signal?.aborted ? createAbortError(signal) : err;
+        }
         if (err instanceof DiscordRateLimitError) {
-          const fallbackDelayMs = 500 * Math.pow(2, attempt);
-          const retryMs = Math.min(
-            maxRetryDelayMs,
-            Math.max(0, err.retryAfterMs ?? fallbackDelayMs)
-          );
-          this.webhookScheduler.reportRateLimit(lease.url, retryMs);
-          excludeUrls.add(lease.url);
+          const fallbackDelayMs = Math.min(maxRetryDelayMs, 500 * Math.pow(2, attempt));
+          const retryMs =
+            err.retryAfterMs !== null &&
+            Number.isFinite(err.retryAfterMs) &&
+            err.retryAfterMs >= 0
+              ? err.retryAfterMs
+              : fallbackDelayMs;
+          const needsReport =
+            published429DelayMs === null ||
+            retryMs > published429DelayMs ||
+            (err.isGlobal && !published429IsGlobal);
+          if (needsReport) {
+            this.webhookScheduler.reportRateLimit(lease.url, retryMs, err.isGlobal);
+          }
+          if (!err.isGlobal) {
+            excludeUrls.add(lease.url);
+          }
           if (attempt >= maxRetries) {
             throw new Error(
               `Discord API rate limited (429) during uploadChunk after ${maxRetries} retries`
             );
+          }
+          continue;
+        }
+        if (err instanceof DiscordTransientError) {
+          const cooldownMs = Math.min(5_000, 1_000 * Math.pow(2, attempt));
+          this.webhookScheduler.reportTransientFailure(lease.url, cooldownMs);
+          excludeUrls.add(lease.url);
+          if (attempt >= maxRetries) {
+            throw err;
           }
           continue;
         }
@@ -344,6 +425,13 @@ export class StorageService {
     const inFlight = new Set<Promise<void>>();
     let firstError: unknown = null;
     let aborted = false;
+    const streamAbortController = new AbortController();
+    const markAborted = (reason?: unknown): void => {
+      aborted = true;
+      if (!streamAbortController.signal.aborted) {
+        streamAbortController.abort(reason);
+      }
+    };
 
     const takeBytesInto = (dest: Buffer, count: number): void => {
       let written = 0;
@@ -370,7 +458,14 @@ export class StorageService {
       if (firstError !== null) {
         throw firstError;
       }
-      await this.chunkSemaphore.acquire();
+      try {
+        await this.chunkSemaphore.acquire(streamAbortController.signal);
+      } catch (acqErr) {
+        if (firstError !== null) {
+          throw firstError;
+        }
+        throw acqErr;
+      }
       if (firstError !== null) {
         this.chunkSemaphore.release();
         throw firstError;
@@ -424,7 +519,12 @@ export class StorageService {
             webhookId,
             webhookUrl,
             bufferSafeToReuse: uploadSafe,
-          } = await this.uploadCiphertextWithFailover(ownerId, ciphertext, attachmentName);
+          } = await this.uploadCiphertextWithFailover(
+            ownerId,
+            ciphertext,
+            attachmentName,
+            streamAbortController.signal
+          );
           bufferSafeToReuse = uploadSafe;
           if (aborted) {
             this.db.enqueuePendingDiscordDeleteRaw(uploaded.messageId, webhookUrl);
@@ -453,7 +553,7 @@ export class StorageService {
           if (firstError === null) {
             firstError = err;
           }
-          aborted = true;
+          markAborted(err);
         } finally {
           if (bufferSafeToReuse) {
             this.releaseChunkBuffer(leasedBuf);
@@ -489,8 +589,10 @@ export class StorageService {
 
           totalSeenBytes += value.byteLength;
           if (totalSeenBytes > availableQuotaBytes) {
+            const quotaErr = new QuotaExceededError();
+            markAborted(quotaErr);
             await reader.cancel().catch(() => {});
-            throw new QuotaExceededError();
+            throw quotaErr;
           }
 
           md5.update(value);
@@ -537,7 +639,7 @@ export class StorageService {
         md5Hex: md5.digest("hex"),
       };
     } catch (err) {
-      aborted = true;
+      markAborted(err);
       if (reader) {
         await reader.cancel().catch(() => {});
       }

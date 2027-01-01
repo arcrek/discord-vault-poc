@@ -12,7 +12,9 @@ function main(): void {
     trashRetentionDays: config.trashRetentionDays,
     orphanUploadHours: config.orphanUploadHours,
   });
-  const discord = new DiscordClient();
+  const discord = new DiscordClient({
+    uploadTimeoutMs: config.discordUploadTimeoutMs,
+  });
 
   const staticDir =
     process.env.STATIC_DIR && process.env.STATIC_DIR.trim() !== ""
@@ -37,7 +39,7 @@ function main(): void {
     (info) => {
       const enabledWebhooks = db.listEnabledWebhooksDecrypted().length;
       console.log(
-        `[discord-vault] listening on http://${info.address}:${info.port} (webhooks=${enabledWebhooks}, chunkRange=${config.minChunkSizeBytes}-${config.chunkSizeBytes}, maxConcurrentChunks=${config.uploadMaxConcurrentChunks}, db=${config.dbPath})`
+        `[discord-vault] listening on http://${info.address}:${info.port} (webhooks=${enabledWebhooks}, chunkRange=${config.minChunkSizeBytes}-${config.chunkSizeBytes}, maxConcurrentChunks=${config.uploadMaxConcurrentChunks}, maxPerWebhook=${config.uploadMaxConcurrentPerWebhook}, db=${config.dbPath})`
       );
     }
   );
